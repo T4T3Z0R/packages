@@ -33,6 +33,8 @@ concurrency:
   cancel-in-progress: false
   queue: max
 
+cache-mode: none
+
 jobs:
   reconcile:
     name: Verify and close published candidates

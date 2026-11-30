@@ -826,8 +826,8 @@ APPROVED_ACTIONS = frozenset({
 })
 
 APPROVED_ARCH_IMAGE = (
-    "docker.io/library/archlinux@sha256:"
-    "375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d"
+    "docker.io/archlinux/archlinux@sha256:"
+    "b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c"
 )
 
 
@@ -981,11 +981,12 @@ class WorkflowDependencyTests(unittest.TestCase):
     def test_mutable_and_unapproved_images_rejected(self):
         for image in (
             "archlinux:latest",
+            "docker.io/library/archlinux@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d",
             "docker.io/library/archlinux:latest",
-            "docker.io/library/archlinux@sha256:" + "a" * 64,
+            "docker.io/archlinux/archlinux@sha256:" + "a" * 64,
             APPROVED_ARCH_IMAGE.replace(
-                "docker.io/library/",
-                "example.invalid/library/",
+                "docker.io/archlinux/",
+                "example.invalid/archlinux/",
             ),
             None,
         ):
@@ -1039,6 +1040,230 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.assertTrue(
             dependency_violations(document)
         )
+
+
+
+
+# W01-D6: Explicit cache authority policy.
+CACHE_WRITE_EXCEPTION = None
+
+
+def cache_authority_violations(name, document):
+    violations = []
+
+    if document.get("cache-mode") != "none":
+        violations.append("workflow cache authority must be none")
+
+    for job_name, job in document.get("jobs", {}).items():
+        approved = (name, job_name) == CACHE_WRITE_EXCEPTION
+
+        if approved:
+            if job.get("cache-mode") != "write":
+                violations.append("approved cache mode missing")
+        elif "cache-mode" in job:
+            violations.append("unauthorized job cache override")
+
+        cache_steps = [
+            step for step in job.get("steps", [])
+            if str(step.get("uses", "")).lower().startswith(
+                "actions/cache"
+            )
+        ]
+
+        if not approved:
+            if cache_steps:
+                violations.append("unauthorized cache consumer")
+            continue
+
+        expected = [
+            {
+                "name": "Restore ccache",
+                "uses": (
+                    "actions/cache/restore@"
+                    "0057852bfaa89a56745cba8c7296529d2fc39830"
+                ),
+                "with": {
+                    "path": ".ccache",
+                    "key": "ccache-arch-${{ github.sha }}",
+                    "restore-keys": "ccache-arch-",
+                },
+            },
+            {
+                "name": "Save ccache",
+                "if": "github.event_name == 'push'",
+                "uses": (
+                    "actions/cache/save@"
+                    "0057852bfaa89a56745cba8c7296529d2fc39830"
+                ),
+                "with": {
+                    "path": ".ccache",
+                    "key": "ccache-arch-${{ github.sha }}",
+                },
+            },
+        ]
+
+        if cache_steps != expected:
+            violations.append("approved cache consumer mismatch")
+
+        if job.get("environment") is not None:
+            violations.append("cache consumer uses protected environment")
+
+        permissions = job.get(
+            "permissions", document.get("permissions")
+        )
+
+        if permissions != {"contents": "read"}:
+            violations.append("cache consumer permissions mismatch")
+
+    return violations
+
+
+class CacheAuthorityTests(unittest.TestCase):
+
+    def test_all_workflow_cache_authority(self):
+        root = Path(__file__).resolve().parents[2]
+        directory = root / ".github/workflows"
+
+        paths = sorted(
+            path for path in directory.iterdir()
+            if path.suffix in {".yml", ".yaml"}
+        )
+
+        self.assertTrue(paths)
+
+        for path in paths:
+            with self.subTest(workflow=path.name):
+                document = load_workflow(path.read_text())
+
+                self.assertEqual(
+                    cache_authority_violations(
+                        path.name, document
+                    ),
+                    [],
+                )
+
+    def test_default_cache_denial_accepted(self):
+        document = {
+            "cache-mode": "none",
+            "jobs": {"test": {"steps": []}},
+        }
+
+        self.assertEqual(
+            cache_authority_violations("fixture.yml", document),
+            [],
+        )
+
+    def test_missing_or_invalid_cache_mode_rejected(self):
+        for mode in (None, "read", "write", True, [], {}):
+            with self.subTest(mode=mode):
+                document = {
+                    "jobs": {"test": {"steps": []}},
+                }
+
+                if mode is not None:
+                    document["cache-mode"] = mode
+
+                self.assertTrue(
+                    cache_authority_violations(
+                        "fixture.yml", document
+                    )
+                )
+
+    def test_unauthorized_job_overrides_rejected(self):
+        for mode in ("none", "read", "write", True, None):
+            with self.subTest(mode=mode):
+                document = {
+                    "cache-mode": "none",
+                    "jobs": {
+                        "publish": {
+                            "cache-mode": mode,
+                            "steps": [],
+                        },
+                    },
+                }
+
+                self.assertTrue(
+                    cache_authority_violations(
+                        "fixture.yml", document
+                    )
+                )
+
+    def test_unauthorized_cache_consumers_rejected(self):
+        for action in (
+            "actions/cache@v4",
+            "actions/cache/restore@v4",
+            "actions/cache/save@v4",
+            "Actions/Cache@v4",
+        ):
+            with self.subTest(action=action):
+                document = {
+                    "cache-mode": "none",
+                    "jobs": {
+                        "build-fedora": {
+                            "steps": [{"uses": action}],
+                        },
+                    },
+                }
+
+                self.assertTrue(
+                    cache_authority_violations(
+                        "ci.yml", document
+                    )
+                )
+
+    def test_approved_cache_exception_cannot_expand(self):
+        import copy
+
+        if CACHE_WRITE_EXCEPTION is None:
+            return
+
+        root = Path(__file__).resolve().parents[2]
+
+        name, job = CACHE_WRITE_EXCEPTION
+
+        document = load_workflow(
+            (root / ".github/workflows" / name).read_text()
+        )
+
+        self.assertEqual(
+            cache_authority_violations(name, document),
+            [],
+        )
+
+        for mutation in (
+            "missing-mode",
+            "protected-environment",
+            "write-permission",
+            "unconditional-save",
+            "foreign-cache-key",
+        ):
+            with self.subTest(mutation=mutation):
+                changed = copy.deepcopy(document)
+                target = changed["jobs"][job]
+
+                if mutation == "missing-mode":
+                    del target["cache-mode"]
+
+                elif mutation == "protected-environment":
+                    target["environment"] = "protected"
+
+                elif mutation == "write-permission":
+                    target["permissions"] = {"contents": "write"}
+
+                else:
+                    save = next(
+                        step for step in target["steps"]
+                        if step.get("name") == "Save ccache"
+                    )
+
+                    if mutation == "unconditional-save":
+                        del save["if"]
+                    else:
+                        save["with"]["key"] = "foreign-cache"
+
+                self.assertTrue(
+                    cache_authority_violations(name, changed)
+                )
 
 
 if __name__ == "__main__":
