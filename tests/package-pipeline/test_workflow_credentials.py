@@ -816,5 +816,230 @@ class NotificationCredentialTests(unittest.TestCase):
 
 
 
+
+# W01-D: Reviewed immutable workflow dependency boundary.
+# Update these identities only through reviewed dependency changes.
+APPROVED_ACTIONS = frozenset({
+    "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
+    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+})
+
+APPROVED_ARCH_IMAGE = (
+    "docker.io/library/archlinux@sha256:"
+    "375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d"
+)
+
+
+def dependency_violations(document):
+    violations = []
+
+    for job_name, job in document["jobs"].items():
+        if "uses" in job:
+            violations.append(
+                (job_name, "unreviewed reusable workflow")
+            )
+
+        for index, step in enumerate(
+            job.get("steps", []), start=1
+        ):
+            if "uses" not in step:
+                continue
+
+            action = step["uses"]
+
+            if (
+                not isinstance(action, str)
+                or action not in APPROVED_ACTIONS
+            ):
+                violations.append(
+                    (job_name, index, "unapproved action")
+                )
+
+        if "container" in job:
+            container = job["container"]
+
+            if isinstance(container, dict):
+                image = container.get("image")
+            else:
+                image = container
+
+            if image != APPROVED_ARCH_IMAGE:
+                violations.append(
+                    (job_name, "unapproved job image")
+                )
+
+            if not any(
+                isinstance(step.get("run"), str)
+                and re.search(
+                    r"\bpacman\s+-Syu\b",
+                    step["run"],
+                )
+                for step in job.get("steps", [])
+            ):
+                violations.append(
+                    (job_name, "rolling upgrade missing")
+                )
+
+        if "services" in job:
+            violations.append(
+                (job_name, "unreviewed service containers")
+            )
+
+    return violations
+
+
+class WorkflowDependencyTests(unittest.TestCase):
+    @staticmethod
+    def fixture():
+        return {
+            "jobs": {
+                "validate": {
+                    "container": {
+                        "image": APPROVED_ARCH_IMAGE,
+                    },
+                    "steps": [
+                        {
+                            "run": (
+                                "pacman -Syu --noconfirm "
+                                "--needed git"
+                            ),
+                        },
+                        {
+                            "uses": (
+                                "actions/checkout@"
+                                "d23441a48e516b6c34aea4fa41551a30e30af803"
+                            ),
+                            "with": {
+                                "persist-credentials": False,
+                            },
+                        },
+                    ],
+                },
+            },
+        }
+
+    def test_all_workflow_dependencies_approved(self):
+        paths = sorted(
+            path for path in WORKFLOWS.iterdir()
+            if path.suffix in {".yml", ".yaml"}
+        )
+
+        self.assertTrue(paths)
+
+        actions = 0
+        containers = 0
+
+        for path in paths:
+            with self.subTest(workflow=path.name):
+                document = load_workflow(path.read_text())
+
+                self.assertEqual(
+                    dependency_violations(document),
+                    [],
+                )
+
+                for job in document["jobs"].values():
+                    containers += int("container" in job)
+                    actions += sum(
+                        "uses" in step
+                        for step in job.get("steps", [])
+                    )
+
+        self.assertGreater(actions, 0)
+        self.assertGreater(containers, 0)
+
+    def test_reviewed_dependencies_accepted(self):
+        self.assertEqual(
+            dependency_violations(self.fixture()),
+            [],
+        )
+
+    def test_mutable_and_unapproved_actions_rejected(self):
+        for action in (
+            "actions/checkout@v6",
+            "actions/checkout@main",
+            "actions/checkout@" + "a" * 40,
+            "other/checkout@"
+            "d23441a48e516b6c34aea4fa41551a30e30af803",
+            "./.github/actions/unknown",
+            "docker://archlinux:latest",
+            None,
+            [],
+        ):
+            with self.subTest(action=action):
+                document = self.fixture()
+
+                document["jobs"]["validate"]["steps"][1][
+                    "uses"
+                ] = action
+
+                self.assertTrue(
+                    dependency_violations(document)
+                )
+
+    def test_mutable_and_unapproved_images_rejected(self):
+        for image in (
+            "archlinux:latest",
+            "docker.io/library/archlinux:latest",
+            "docker.io/library/archlinux@sha256:" + "a" * 64,
+            APPROVED_ARCH_IMAGE.replace(
+                "docker.io/library/",
+                "example.invalid/library/",
+            ),
+            None,
+        ):
+            with self.subTest(image=image):
+                document = self.fixture()
+
+                document["jobs"]["validate"]["container"] = {
+                    "image": image,
+                }
+
+                self.assertTrue(
+                    dependency_violations(document)
+                )
+
+    def test_unreviewed_reusable_workflow_rejected(self):
+        document = {
+            "jobs": {
+                "external": {
+                    "uses": (
+                        "other/repository/"
+                        ".github/workflows/build.yml@main"
+                    ),
+                },
+            },
+        }
+
+        self.assertTrue(
+            dependency_violations(document)
+        )
+
+    def test_unreviewed_services_rejected(self):
+        document = self.fixture()
+
+        document["jobs"]["validate"]["services"] = {
+            "database": {
+                "image": "postgres:latest",
+            },
+        }
+
+        self.assertTrue(
+            dependency_violations(document)
+        )
+
+    def test_rolling_upgrade_removal_rejected(self):
+        document = self.fixture()
+
+        document["jobs"]["validate"]["steps"][0][
+            "run"
+        ] = "pacman -Sy --noconfirm git"
+
+        self.assertTrue(
+            dependency_violations(document)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

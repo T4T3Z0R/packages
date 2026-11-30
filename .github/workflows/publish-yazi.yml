@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d
     defaults:
       run:
         shell: bash
@@ -44,7 +44,7 @@ jobs:
             libgcc lua oniguruma
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -181,7 +181,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned candidate and evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: yazi-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
@@ -228,7 +228,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d
     defaults:
       run:
         shell: bash
@@ -241,7 +241,7 @@ jobs:
             git github-cli gnupg python libarchive diffutils zstd
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -255,7 +255,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Download exact validated candidate
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yazi-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: validated

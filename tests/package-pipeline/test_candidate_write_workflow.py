@@ -274,7 +274,9 @@ class CandidateWriteWorkflowTests(unittest.TestCase):
 
     def test_checkout_credentials_disabled(self):
         self.assertIn(
-            "uses: actions/checkout@v6", self.source
+            "uses: actions/checkout@"
+            "d23441a48e516b6c34aea4fa41551a30e30af803",
+            self.source,
         )
         self.assertIn(
             "persist-credentials: false", self.source
