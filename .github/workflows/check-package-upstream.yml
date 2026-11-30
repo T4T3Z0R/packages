@@ -151,6 +151,7 @@ jobs:
           retention-days: 7
 
   write-reviews:
+    environment: packages-notifications
     name: Create and verify scheduled candidate reviews
     if: ${{ github.repository == 'T4T3Z0R/packages' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule') }}
     needs: discover

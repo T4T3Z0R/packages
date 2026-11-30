@@ -561,5 +561,260 @@ class WorkflowPermissionTests(unittest.TestCase):
             )
 
 
+
+NOTIFICATION_ENVIRONMENT = "packages-notifications"
+
+NOTIFICATION_JOBS = {
+    (name, "approval-ready")
+    for name in PUBLISHERS
+} | {
+    ("check-package-upstream.yml", "write-reviews"),
+    ("create-package-candidate-review.yml", "create-review"),
+}
+
+NOTIFICATION_SECRETS = {
+    "PUSHOVER_APP_TOKEN",
+    "PUSHOVER_USER_KEY",
+}
+
+NOTIFICATION_PATTERN = re.compile(
+    r"""(?i)\bsecrets\s*(?:\.\s*"""
+    r"""(PUSHOVER_APP_TOKEN|PUSHOVER_USER_KEY)\b|"""
+    r"""\[\s*['"](PUSHOVER_APP_TOKEN|PUSHOVER_USER_KEY)['"]\s*\])"""
+)
+
+
+def notification_refs(value):
+    if isinstance(value, dict):
+        found = set()
+
+        for key, item in value.items():
+            found |= notification_refs(key)
+            found |= notification_refs(item)
+
+        return found
+
+    if isinstance(value, list):
+        found = set()
+
+        for item in value:
+            found |= notification_refs(item)
+
+        return found
+
+    if isinstance(value, str):
+        return {
+            (a or b).upper()
+            for a, b in NOTIFICATION_PATTERN.findall(value)
+        }
+
+    return set()
+
+
+def notification_violations(filename, document):
+    violations = []
+
+    root = {
+        key: value
+        for key, value in document.items()
+        if key != "jobs"
+    }
+
+    if notification_refs(root):
+        violations.append(
+            "Unexpected workflow-level notification credentials"
+        )
+
+    for name, job in document["jobs"].items():
+        identity = (filename, name)
+        refs = notification_refs(job)
+
+        environment = job.get("environment")
+
+        if isinstance(environment, dict):
+            environment = environment.get("name")
+
+        if identity in NOTIFICATION_JOBS:
+            if refs != NOTIFICATION_SECRETS:
+                violations.append(
+                    f"{name}: incorrect notification credential pair"
+                )
+
+            if job.get("environment") != NOTIFICATION_ENVIRONMENT:
+                violations.append(
+                    f"{name}: incorrect notification environment"
+                )
+
+            if normalized_guard(job.get("if")) != expected_guard(identity):
+                violations.append(
+                    f"{name}: incorrect notification production guard"
+                )
+
+        else:
+            if refs:
+                violations.append(
+                    f"{name}: unauthorized notification credential consumer"
+                )
+
+            if environment == NOTIFICATION_ENVIRONMENT:
+                violations.append(
+                    f"{name}: unauthorized notification environment access"
+                )
+
+    return violations
+
+
+class NotificationCredentialTests(unittest.TestCase):
+    def test_notification_credential_policy(self):
+        observed = set()
+
+        paths = sorted(
+            path for path in WORKFLOWS.iterdir()
+            if path.suffix in {".yml", ".yaml"}
+        )
+
+        self.assertTrue(paths)
+
+        for path in paths:
+            document = load_workflow(path.read_text())
+
+            with self.subTest(workflow=path.name):
+                self.assertEqual(
+                    notification_violations(path.name, document),
+                    [],
+                )
+
+                for name, job in document["jobs"].items():
+                    if notification_refs(job):
+                        observed.add((path.name, name))
+
+        self.assertEqual(observed, NOTIFICATION_JOBS)
+        self.assertEqual(len(observed), 15)
+
+    @staticmethod
+    def fixture():
+        identity = ("publish-broot.yml", "approval-ready")
+
+        return {
+            "jobs": {
+                "approval-ready": {
+                    "environment": NOTIFICATION_ENVIRONMENT,
+                    "if": expected_guard(identity),
+                    "steps": [
+                        {
+                            "env": {
+                                "TOKEN": "${{ secrets.PUSHOVER_APP_TOKEN }}",
+                                "USER": "${{ secrets['PUSHOVER_USER_KEY'] }}",
+                            },
+                            "run": "notify",
+                        }
+                    ],
+                },
+            },
+        }
+
+    def test_expected_notification_consumer_accepted(self):
+        self.assertEqual(
+            notification_violations(
+                "publish-broot.yml", self.fixture()
+            ),
+            [],
+        )
+
+    def test_incorrect_notification_environment_rejected(self):
+        for value in (
+            None,
+            "arch-repo-publish",
+            "unprotected",
+            "${{ inputs.environment }}",
+            {"name": NOTIFICATION_ENVIRONMENT},
+        ):
+            with self.subTest(value=value):
+                document = self.fixture()
+                document["jobs"]["approval-ready"]["environment"] = value
+
+                self.assertTrue(
+                    notification_violations(
+                        "publish-broot.yml", document
+                    )
+                )
+
+    def test_missing_notification_credential_rejected(self):
+        document = self.fixture()
+
+        del document["jobs"]["approval-ready"]["steps"][0]["env"]["USER"]
+
+        self.assertTrue(
+            notification_violations(
+                "publish-broot.yml", document
+            )
+        )
+
+    def test_incorrect_notification_guard_rejected(self):
+        for condition in (
+            None,
+            "true",
+            PRODUCTION_GUARD,
+            expected_guard(
+                ("publish-broot.yml", "approval-ready")
+            ) + " || true",
+        ):
+            with self.subTest(condition=condition):
+                document = self.fixture()
+                document["jobs"]["approval-ready"]["if"] = condition
+
+                self.assertTrue(
+                    notification_violations(
+                        "publish-broot.yml", document
+                    )
+                )
+
+    def test_unapproved_notification_consumer_rejected(self):
+        document = {
+            "jobs": {
+                "build": {
+                    "env": {
+                        "TOKEN": "${{ secrets['pushover_app_token'] }}",
+                    },
+                },
+            },
+        }
+
+        self.assertTrue(
+            notification_violations("example.yml", document)
+        )
+
+    def test_unapproved_environment_access_rejected(self):
+        for environment in (
+            NOTIFICATION_ENVIRONMENT,
+            {"name": NOTIFICATION_ENVIRONMENT},
+        ):
+            with self.subTest(environment=environment):
+                document = {
+                    "jobs": {
+                        "build": {
+                            "environment": environment,
+                        },
+                    },
+                }
+
+                self.assertTrue(
+                    notification_violations("example.yml", document)
+                )
+
+    def test_workflow_level_notification_credentials_rejected(self):
+        document = {
+            "env": {
+                "TOKEN": "${{ secrets.PUSHOVER_APP_TOKEN }}",
+            },
+            "jobs": {},
+        }
+
+        self.assertTrue(
+            notification_violations("example.yml", document)
+        )
+
+
+
 if __name__ == "__main__":
     unittest.main()

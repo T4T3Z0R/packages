@@ -707,6 +707,7 @@ jobs:
           retention-days: 7
 
   approval-ready:
+    environment: packages-notifications
     name: Notify signing approval ready
     needs:
       - detect

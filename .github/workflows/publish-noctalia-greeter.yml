@@ -446,6 +446,7 @@ jobs:
           retention-days: 7
 
   approval-ready:
+    environment: packages-notifications
     name: Notify signing approval ready
     needs: validate
     if: ${{ github.repository == 'T4T3Z0R/packages' && github.ref == 'refs/heads/main' && (inputs.publish == true) }}
