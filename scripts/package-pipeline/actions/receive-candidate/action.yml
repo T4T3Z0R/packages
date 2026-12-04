@@ -56,16 +56,22 @@ runs:
         )
         CHECK
 
-        mkdir -m 700 -- "$RUNNER_TEMP/package-direct"
+        test ! -L /tmp
+        test -d /tmp
+        test "$(stat -c '%u' /tmp)" = 0
+        test -k /tmp
+        mkdir -m 700 -- /tmp/w01-package-transport
+        test "$(stat -c '%u:%a' /tmp/w01-package-transport)" = "$(id -u):700"
+        mkdir -m 700 -- /tmp/w01-package-transport/package-direct
 
-        test ! -e validated
-        test ! -L validated
+        test ! -e /tmp/w01-package-transport/validated
+        test ! -L /tmp/w01-package-transport/validated
 
     - name: Download exact direct package artifacts
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
       with:
         artifact-ids: ${{ inputs.artifact_ids }}
-        path: ${{ runner.temp }}/package-direct
+        path: /tmp/w01-package-transport/package-direct
         merge-multiple: true
         skip-decompress: true
         digest-mismatch: error
@@ -87,8 +93,8 @@ runs:
           --version "$TRANSPORT_VERSION" \
           --run "$GITHUB_RUN_ID" \
           --attempt "$TRANSPORT_ATTEMPT" \
-          --source "$RUNNER_TEMP/package-direct" \
-          --destination validated \
+          --source "/tmp/w01-package-transport/package-direct" \
+          --destination /tmp/w01-package-transport/validated \
           --manifest-sha256 "$TRANSPORT_DIGEST" \
           --count "$TRANSPORT_COUNT" \
           --artifact-ids "$TRANSPORT_IDS"
