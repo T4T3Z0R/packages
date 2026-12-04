@@ -1,10 +1,9 @@
-name: Qualify native discovery artifact transport
+name: Qualify generated GameShell transport and consumer retry
 
 on:
   workflow_dispatch:
     inputs:
       expected_revision:
-        description: Exact qualification commit
         required: true
         type: string
 
@@ -14,15 +13,15 @@ permissions:
 cache-mode: none
 
 jobs:
-  discover:
+  detect:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      upstream_report_id: ${{ steps.upload-direct-upstream-report.outputs.artifact-id }}
-      candidate_review_id: ${{ steps.upload-direct-candidate-review.outputs.artifact-id }}
-      upstream_report_sha256: ${{ steps.prepare-discovery.outputs.upstream_report_sha256 }}
-      candidate_review_sha256: ${{ steps.prepare-discovery.outputs.candidate_review_sha256 }}
-      producer_attempt: ${{ steps.prepare-discovery.outputs.producer_attempt }}
+      source_ref: ${{ steps.resolve.outputs.source_ref }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      pkgver: ${{ steps.resolve.outputs.pkgver }}
+      pkgrel: ${{ steps.resolve.outputs.pkgrel }}
+      package_file: ${{ steps.resolve.outputs.package_file }}
     container:
       image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
     defaults:
@@ -32,7 +31,7 @@ jobs:
       - name: Install qualification tooling
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git
+          pacman -Syu --noconfirm --needed python git libarchive
       - name: Checkout exact qualification source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -45,79 +44,747 @@ jobs:
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
           test "$GITHUB_REF" = refs/heads/qualification/w01-d6-direct-transport
-          test "$GITHUB_RUN_ATTEMPT" = 1
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
-      - name: Create controlled discovery documents
+      - name: Create deterministic controlled GameShell source
         shell: bash
         run: |
           set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_AUTHOR_NAME=Fixture
+          export GIT_COMMITTER_NAME=Fixture
+          export GIT_AUTHOR_EMAIL=fixture@example.invalid
+          export GIT_COMMITTER_EMAIL=fixture@example.invalid
+          export GIT_AUTHOR_DATE=2026-01-01T00:00:00Z
+          export GIT_COMMITTER_DATE=2026-01-01T00:00:00Z
+          export GIT_ALLOW_PROTOCOL=file
+          export GIT_TERMINAL_PROMPT=0
+          python3 -B - <<'PY_FIXTURE'
+          from pathlib import Path
+          import os
+          import subprocess
 
-          test ! -e upstream-report.json
-          test ! -L upstream-report.json
-          test ! -e candidate-review.json
-          test ! -L candidate-review.json
+          class ControlledSource:
+              def __init__(self):
+                  self.root = Path.cwd()
+                  self.upstream = self.root / "source/GameShell"
+                  self.upstream.mkdir(parents=True, exist_ok=False)
+                  self.command("git", "init", "-q", "-b", "fixture",
+                               str(self.upstream))
 
-          printf '%s\n' '[{"fixture":"upstream"}]' > upstream-report.json
-          printf '%s\n' '[{"fixture":"review"}]' > candidate-review.json
+              def command(self, *args):
+                  return subprocess.check_output(
+                      args, text=True, cwd=self.root,
+                  ).strip()
 
-          sha256sum upstream-report.json candidate-review.json
+              def source_file(self, name, content, mode=0o644):
+                      path = self.upstream / name
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      path.write_text(content)
+                      path.chmod(mode)
 
-          echo 'PASS: Controlled discovery documents created.'
-      - name: Prepare direct discovery transport
-        id: prepare-discovery
+              def fixture(self, invalid=False):
+                      for name, content in (
+                          ("LICENSE", "GameShell license fixture\n"),
+                          ("start.sh", "#!/bin/sh\nexit 0\n"),
+                          ("lib/profile.sh", "# fixture\n"),
+                          ("lib/header.sh", "#!/bin/sh\nexit 0\n"),
+                          ("scripts/example", "#!/bin/sh\nexit 0\n"),
+                          ("missions/default.idx", "group/01_mission\n"),
+                          (
+                              "missions/group/00_shared/init.sh",
+                              "# shared mission fixture\n",
+                          ),
+                      ):
+                          self.source_file(name, content)
+
+                      mission = (
+                          self.upstream / "missions/group/01_mission"
+                      )
+
+                      mission.mkdir()
+
+                      (mission / "init.sh").symlink_to(
+                          "../00_shared/init.sh"
+                      )
+
+                      generator = r'''#!/usr/bin/env bash
+              set -euo pipefail
+
+              test "$(id -u)" -ne 0
+              test -z "${GITHUB_WORKSPACE+set}"
+
+              test "$#" -eq 3
+              test "$1" = -z
+              test "$2" = -N
+
+              output="$3"
+
+              id -u > "$(dirname "$output")/generation-uid"
+
+              # Verify the actual generator cannot change trusted inputs.
+              workspace="$(cd "$(dirname "$output")/../.." && pwd)"
+
+              for protected in \
+                  "$workspace/arch/gameshell/PKGBUILD.in" \
+                  "$workspace/scripts/package-pipeline/gameshell_archive_intake.py" \
+                  "$workspace/source/GameShell/LICENSE" \
+                  "$workspace/evidence" \
+                  "$workspace/build/gameshell"
+              do
+                  test ! -w "$protected"
+              done
+
+              stage="$(mktemp -d "$(dirname "$output")/fixture.XXXXXXXX")"
+
+              trap 'rm -rf -- "$stage"' EXIT
+
+              mkdir "$stage/gameshell"
+
+              cp -RPp start.sh lib scripts missions "$stage/gameshell"
+
+              tar -zcf "$output.tgz" -C "$stage" gameshell
+
+              cat "$stage/gameshell/lib/header.sh" "$output.tgz" \
+                  > "$output.sh"
+
+              chmod 755 "$output.sh"
+              '''
+
+                      if invalid:
+                          generator += (
+                              '\nprintf "invalid suffix" >> "$output.sh"\n'
+                          )
+
+                      self.source_file(
+                          "utils/gameshell_archive.sh",
+                          generator,
+                          0o755,
+                      )
+
+                      self.command(
+                          "git", "-C", str(self.upstream),
+                          "add", ".",
+                      )
+
+                      self.command(
+                          "git", "-C", str(self.upstream),
+                          "-c", "commit.gpgsign=false",
+                          "commit", "-qm", "Controlled GameShell fixture",
+                      )
+
+                      return self.command(
+                          "git", "-C", str(self.upstream),
+                          "rev-parse", "HEAD",
+                      )
+
+          fixture = ControlledSource()
+          revision = fixture.fixture()
+          assert len(revision) == 40
+          print("Controlled source revision:", revision)
+          PY_FIXTURE
+      - name: Resolve controlled package identity
+        id: resolve
         run: |
           set -euo pipefail
 
-          test ! -L /tmp
-          test -d /tmp
-          test "$(stat -c '%u' /tmp)" = 0
-          test -k /tmp
-          mkdir -m 700 -- /tmp/w01-discovery-transport
-          test "$(stat -c '%u:%a' /tmp/w01-discovery-transport)" = "$(id -u):700"
-          mkdir -m 700 -- /tmp/w01-discovery-transport/source
+          source_sha="$(git -C source/GameShell rev-parse HEAD)"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
 
-          for report in upstream-report.json candidate-review.json; do
-            test -f "$report"
-            test ! -L "$report"
-            test "$(stat -c '%u:%h' "$report")" = "$(id -u):1"
-            install -m 600 -- "$report" "/tmp/w01-discovery-transport/source/$report"
+          pkgver=0.6.0
+          pkgrel="$(awk -F= '$1 == "pkgrel" {print $2; exit}' arch/gameshell/PKGBUILD.in)"
+          [[ "$pkgrel" =~ ^[1-9][0-9]*$ ]]
+
+          {
+            echo "source_ref=controlled-fixture"
+            echo "source_sha=$source_sha"
+            echo "pkgver=$pkgver"
+            echo "pkgrel=$pkgrel"
+            echo "package_file=gameshell-${pkgver}-${pkgrel}-any.pkg.tar.zst"
+          } >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      transport_ids: ${{ steps.direct-transport.outputs.artifact_ids }}
+      transport_count: ${{ steps.direct-transport.outputs.count }}
+      transport_digest: ${{ steps.direct-transport.outputs.manifest_sha256 }}
+      transport_attempt: ${{ steps.direct-transport.outputs.producer_attempt }}
+      transport_version: ${{ steps.direct-transport.outputs.transport_version }}
+    container:
+      image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install validation dependencies
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed \
+            base-devel bash gawk gettext git namcap python
+      - name: Checkout exact qualification source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify qualification identity
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
+          test "$GITHUB_REF" = refs/heads/qualification/w01-d6-direct-transport
+          test "$GITHUB_SHA" = "$EXPECTED_REVISION"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+      - name: Create deterministic controlled GameShell source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_AUTHOR_NAME=Fixture
+          export GIT_COMMITTER_NAME=Fixture
+          export GIT_AUTHOR_EMAIL=fixture@example.invalid
+          export GIT_COMMITTER_EMAIL=fixture@example.invalid
+          export GIT_AUTHOR_DATE=2026-01-01T00:00:00Z
+          export GIT_COMMITTER_DATE=2026-01-01T00:00:00Z
+          export GIT_ALLOW_PROTOCOL=file
+          export GIT_TERMINAL_PROMPT=0
+          python3 -B - <<'PY_FIXTURE'
+          from pathlib import Path
+          import os
+          import subprocess
+
+          class ControlledSource:
+              def __init__(self):
+                  self.root = Path.cwd()
+                  self.upstream = self.root / "source/GameShell"
+                  self.upstream.mkdir(parents=True, exist_ok=False)
+                  self.command("git", "init", "-q", "-b", "fixture",
+                               str(self.upstream))
+
+              def command(self, *args):
+                  return subprocess.check_output(
+                      args, text=True, cwd=self.root,
+                  ).strip()
+
+              def source_file(self, name, content, mode=0o644):
+                      path = self.upstream / name
+                      path.parent.mkdir(parents=True, exist_ok=True)
+                      path.write_text(content)
+                      path.chmod(mode)
+
+              def fixture(self, invalid=False):
+                      for name, content in (
+                          ("LICENSE", "GameShell license fixture\n"),
+                          ("start.sh", "#!/bin/sh\nexit 0\n"),
+                          ("lib/profile.sh", "# fixture\n"),
+                          ("lib/header.sh", "#!/bin/sh\nexit 0\n"),
+                          ("scripts/example", "#!/bin/sh\nexit 0\n"),
+                          ("missions/default.idx", "group/01_mission\n"),
+                          (
+                              "missions/group/00_shared/init.sh",
+                              "# shared mission fixture\n",
+                          ),
+                      ):
+                          self.source_file(name, content)
+
+                      mission = (
+                          self.upstream / "missions/group/01_mission"
+                      )
+
+                      mission.mkdir()
+
+                      (mission / "init.sh").symlink_to(
+                          "../00_shared/init.sh"
+                      )
+
+                      generator = r'''#!/usr/bin/env bash
+              set -euo pipefail
+
+              test "$(id -u)" -ne 0
+              test -z "${GITHUB_WORKSPACE+set}"
+
+              test "$#" -eq 3
+              test "$1" = -z
+              test "$2" = -N
+
+              output="$3"
+
+              id -u > "$(dirname "$output")/generation-uid"
+
+              # Verify the actual generator cannot change trusted inputs.
+              workspace="$(cd "$(dirname "$output")/../.." && pwd)"
+
+              for protected in \
+                  "$workspace/arch/gameshell/PKGBUILD.in" \
+                  "$workspace/scripts/package-pipeline/gameshell_archive_intake.py" \
+                  "$workspace/source/GameShell/LICENSE" \
+                  "$workspace/evidence" \
+                  "$workspace/build/gameshell"
+              do
+                  test ! -w "$protected"
+              done
+
+              stage="$(mktemp -d "$(dirname "$output")/fixture.XXXXXXXX")"
+
+              trap 'rm -rf -- "$stage"' EXIT
+
+              mkdir "$stage/gameshell"
+
+              cp -RPp start.sh lib scripts missions "$stage/gameshell"
+
+              tar -zcf "$output.tgz" -C "$stage" gameshell
+
+              cat "$stage/gameshell/lib/header.sh" "$output.tgz" \
+                  > "$output.sh"
+
+              chmod 755 "$output.sh"
+              '''
+
+                      if invalid:
+                          generator += (
+                              '\nprintf "invalid suffix" >> "$output.sh"\n'
+                          )
+
+                      self.source_file(
+                          "utils/gameshell_archive.sh",
+                          generator,
+                          0o755,
+                      )
+
+                      self.command(
+                          "git", "-C", str(self.upstream),
+                          "add", ".",
+                      )
+
+                      self.command(
+                          "git", "-C", str(self.upstream),
+                          "-c", "commit.gpgsign=false",
+                          "commit", "-qm", "Controlled GameShell fixture",
+                      )
+
+                      return self.command(
+                          "git", "-C", str(self.upstream),
+                          "rev-parse", "HEAD",
+                      )
+
+          fixture = ControlledSource()
+          revision = fixture.fixture()
+          assert len(revision) == 40
+          print("Controlled source revision:", revision)
+          PY_FIXTURE
+      - name: Verify deterministic source identity
+        env:
+          SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C source/GameShell rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          echo 'PASS: Deterministic source identity.'
+      - name: Trust checked-out repositories
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory \
+            "$GITHUB_WORKSPACE/source/GameShell"
+      - name: Generate package sources
+        env:
+          SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
+          PKGVER: ${{ needs.detect.outputs.pkgver }}
+        run: |
+          set -euo pipefail
+          trap 'printf "FAIL: Generation shell line %s, status %s\\n" "$LINENO" "$?" >&2' ERR
+
+          # Diagnose actual runner ownership before creating the build account.
+          echo '=== Runner identity and checkout ownership ==='
+          id
+          for directory in \
+            / \
+            "$(dirname "$(dirname "$GITHUB_WORKSPACE")")" \
+            "$(dirname "$GITHUB_WORKSPACE")" \
+            "$GITHUB_WORKSPACE" \
+            "$GITHUB_WORKSPACE/.git" \
+            "$GITHUB_WORKSPACE/.github" \
+            "$GITHUB_WORKSPACE/arch" \
+            "$GITHUB_WORKSPACE/scripts" \
+            "$GITHUB_WORKSPACE/source" \
+            "$GITHUB_WORKSPACE/source/GameShell" \
+            "$GITHUB_WORKSPACE/source/GameShell/.git"
+          do
+            stat -c '%n uid=%u gid=%g mode=%a type=%F' "$directory"
           done
 
-          python3 -B scripts/package-pipeline/discovery_transport.py prepare \
-            --source /tmp/w01-discovery-transport/source \
-            --destination "/tmp/w01-discovery-transport/discovery-direct" \
-            --run "$GITHUB_RUN_ID" \
-            --attempt "$GITHUB_RUN_ATTEMPT"
-      - name: Upload discovery report
+          echo '=== Existing workspace output paths ==='
+          for directory in build candidate evidence; do
+            if [[ -e "$directory" || -L "$directory" ]]; then
+              stat -c '%n uid=%u gid=%g mode=%a type=%F' "$directory"
+            else
+              printf '%s: absent\n' "$directory"
+            fi
+          done
+
+          echo '=== Protected parent setup ==='
+          # Establish protected parents before running upstream code.
+          test "$(id -u)" -eq 0
+          test "$(git -C source/GameShell rev-parse HEAD)" = "$SOURCE_SHA"
+
+          useradd -m builduser
+          echo '=== Allocated build identity ==='
+          id builduser
+          test "$(id -u builduser)" -ne 0
+
+          mkdir -m 0755 build candidate evidence
+          mkdir -m 0755 build/gameshell build/gameshell-generation
+
+          echo '=== Effective ownership before protected-directory assertions ==='
+          for directory in \
+            "$GITHUB_WORKSPACE" \
+            "$GITHUB_WORKSPACE/source" \
+            "$GITHUB_WORKSPACE/source/GameShell" \
+            "$GITHUB_WORKSPACE/build" \
+            "$GITHUB_WORKSPACE/build/gameshell" \
+            "$GITHUB_WORKSPACE/candidate" \
+            "$GITHUB_WORKSPACE/evidence"
+          do
+            stat -c '%n uid=%u gid=%g mode=%a type=%F' "$directory"
+            if runuser -u builduser -- test -w "$directory"; then
+              printf 'Builder write access: YES: %s\n' "$directory"
+            else
+              printf 'Builder write access: NO: %s\n' "$directory"
+            fi
+          done
+
+          echo '=== Enforce original protected-directory assertions ==='
+          for protected in \
+            "$GITHUB_WORKSPACE" \
+            "$GITHUB_WORKSPACE/source" \
+            "$GITHUB_WORKSPACE/source/GameShell" \
+            "$GITHUB_WORKSPACE/build" \
+            "$GITHUB_WORKSPACE/build/gameshell" \
+            "$GITHUB_WORKSPACE/candidate" \
+            "$GITHUB_WORKSPACE/evidence"
+          do
+            test -d "$protected"
+            test ! -L "$protected"
+            if [[ "$protected" == "$GITHUB_WORKSPACE" ]]; then
+              # GitHub mounts a host-owned workspace into the container.
+              # Its owner need not be root, but must not be the builder.
+              test "$(stat -c '%u' "$protected")" != "$(id -u builduser)"
+              runuser -u builduser -- test ! -w "$protected"
+              printf 'PASS: Mounted workspace protected from builder: %s\n' "$protected"
+            else
+              printf 'Checking root ownership: %s\n' "$protected"
+              test "$(stat -c '%u' "$protected")" = "$(id -u)"
+            fi
+          done
+
+          # Obtain trusted packaging inputs before upstream execution.
+          cp source/GameShell/LICENSE build/gameshell/LICENSE
+          cp arch/gameshell/gameshell-launcher \
+            build/gameshell/gameshell-launcher
+          cp arch/gameshell/README.md \
+            build/gameshell/README.packaging.md
+
+          git -C source/GameShell archive \
+            --format=tar.gz \
+            --prefix=GameShell-source/ \
+            "$SOURCE_SHA" \
+            > build/gameshell/GameShell-source.tar.gz
+
+          tar -tzf build/gameshell/GameShell-source.tar.gz \
+            > evidence/source-archive-files.txt
+
+          for required in \
+            GameShell-source/LICENSE \
+            GameShell-source/start.sh \
+            GameShell-source/lib/profile.sh \
+            GameShell-source/utils/gameshell_archive.sh
+          do
+            printf 'Checking required source archive member: %s\n' "$required"
+            grep -Fxq "$required" evidence/source-archive-files.txt
+          done
+
+          # Preserve Git history without copying checkout configuration.
+          git clone --no-local --no-checkout --template= \
+            "$GITHUB_WORKSPACE/source/GameShell" \
+            build/gameshell-generation/GameShell
+
+          chown -R builduser:builduser build/gameshell-generation
+
+          python3 -I scripts/package-pipeline/build_workspace_boundary.py \
+            --user builduser \
+            --workspace "$GITHUB_WORKSPACE" \
+            --writable build/gameshell-generation
+
+          runuser -u builduser -- \
+            env -i \
+            HOME=/home/builduser \
+            USER=builduser \
+            LOGNAME=builduser \
+            PATH=/usr/bin:/bin \
+            LANG=C.UTF-8 \
+            bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/gameshell-generate-package-sources-1.sh" "$GITHUB_WORKSPACE" \
+              "$GITHUB_WORKSPACE/build/gameshell-generation" \
+              "$SOURCE_SHA" \
+              "$(git -C source/GameShell describe --always --dirty)"
+
+          # Intake validates generated files without executing them.
+          python3 scripts/package-pipeline/gameshell_archive_intake.py \
+            --generated build/gameshell-generation \
+            --destination build/gameshell \
+            --evidence evidence
+
+          (
+            cd evidence
+            sha256sum --check --strict game-payload-SHA256SUMS
+          )
+
+          archive_sha256="$(
+            sha256sum build/gameshell/gameshell.sh | awk '{print $1}'
+          )"
+          launcher_sha256="$(
+            sha256sum build/gameshell/gameshell-launcher | awk '{print $1}'
+          )"
+          source_sha256="$(
+            sha256sum build/gameshell/GameShell-source.tar.gz | awk '{print $1}'
+          )"
+          license_sha256="$(
+            sha256sum build/gameshell/LICENSE | awk '{print $1}'
+          )"
+          readme_sha256="$(
+            sha256sum build/gameshell/README.packaging.md | awk '{print $1}'
+          )"
+
+          python3 scripts/package-pipeline/generated_recipe_metadata.py \
+            render --package gameshell \
+            --value "PKGVER=$PKGVER" \
+            --value "SOURCE_SHA=$SOURCE_SHA" \
+            --value "ARCHIVE_SHA256=$archive_sha256" \
+            --value "LAUNCHER_SHA256=$launcher_sha256" \
+            --value "SOURCE_SHA256=$source_sha256" \
+            --value "LICENSE_SHA256=$license_sha256" \
+            --value "README_SHA256=$readme_sha256" \
+            > build/gameshell/PKGBUILD
+
+          chmod 755 \
+            build/gameshell/gameshell.sh \
+            build/gameshell/gameshell-launcher
+
+          printf '%s  %s\n' \
+            "$archive_sha256" gameshell.sh \
+            > evidence/game-archive-SHA256SUMS
+          printf '%s  %s\n' \
+            "$source_sha256" GameShell-source.tar.gz \
+            > evidence/source-SHA256SUMS
+
+          (
+            cd build/gameshell
+            sha256sum --check --strict ../../evidence/game-archive-SHA256SUMS
+            sha256sum --check --strict ../../evidence/source-SHA256SUMS
+          )
+      - name: Build unsigned package
+        run: |
+          set -euo pipefail
+          test "$(id -u builduser)" -ne 0
+
+          # Transfer only the prepared package directory.
+          chown -R builduser:builduser build/gameshell
+
+          python3 -I scripts/package-pipeline/build_workspace_boundary.py \
+            --user builduser \
+            --workspace "$GITHUB_WORKSPACE" \
+            --writable build/gameshell-generation \
+            --writable build/gameshell
+
+          runuser -u builduser -- \
+            env -i \
+            HOME=/home/builduser \
+            USER=builduser \
+            LOGNAME=builduser \
+            PATH=/usr/bin:/bin \
+            LANG=C.UTF-8 \
+            bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/gameshell-build-unsigned-package-1.sh" "$GITHUB_WORKSPACE/build/gameshell" \
+              "$GITHUB_WORKSPACE"
+      - name: Inspect and smoke-test candidate
+        env:
+          SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
+          EXPECTED_PACKAGE: ${{ needs.detect.outputs.package_file }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p candidate evidence/package-root
+          pkg="build/gameshell/${EXPECTED_PACKAGE}"
+          test -f "$pkg"
+          cp "$pkg" candidate/
+
+          pacman -Qip "$pkg" | tee evidence/package-info.txt
+          bsdtar -tf "$pkg" \
+            | sed 's#^\./##' \
+            | tee evidence/package-files.txt
+          bsdtar -xOf "$pkg" .PKGINFO > evidence/PKGINFO
+
+          required_files=(
+            usr/bin/gameshell
+            usr/share/gameshell/gameshell.sh
+            "usr/share/gameshell/source/GameShell-${SOURCE_SHA}.tar.gz"
+            usr/share/licenses/gameshell/LICENSE
+            usr/share/doc/gameshell/README.packaging.md
+          )
+          for required in "${required_files[@]}"; do
+            grep -Fxq "$required" evidence/package-files.txt || {
+              echo "Required package file missing: $required" >&2
+              exit 1
+            }
+          done
+
+          grep -Fxq 'pkgname = gameshell' evidence/PKGINFO
+          grep -Fxq 'arch = any' evidence/PKGINFO
+          grep -Fxq 'license = GPL-3.0-only' evidence/PKGINFO
+
+          # Verify packaged source bytes against protected evidence.
+          # Read the staged candidate without extracting package files.
+          verify_packaged_source() {
+            local member="$1"
+            local checksum_file="$2"
+            local source_name="$3"
+            local expected actual
+            local -a records matches
+
+            mapfile -t records < "$checksum_file"
+            test "${#records[@]}" -eq 1
+
+            expected="${records[0]%% *}"
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+            test "${records[0]}" = "$expected  $source_name"
+
+            mapfile -t matches < <(
+              awk -v member="$member" '
+                $0 == member || $0 == "./" member { print }
+              ' evidence/package-members-raw.txt
+            )
+
+            test "${#matches[@]}" -eq 1
+
+            actual="$(
+              runuser -u builduser -- \
+                env -i \
+                HOME=/home/builduser \
+                PATH=/usr/bin:/bin \
+                LANG=C.UTF-8 \
+                bsdtar -xOf "$GITHUB_WORKSPACE/candidate/$EXPECTED_PACKAGE" \
+                  -- "${matches[0]}" |
+                sha256sum
+            )"
+
+            actual="${actual%% *}"
+            [[ "$actual" =~ ^[0-9a-f]{64}$ ]]
+
+            if [[ "$actual" != "$expected" ]]; then
+              printf 'FAIL: Packaged source checksum mismatch: %s\n' \
+                "$member" >&2
+              return 1
+            fi
+
+            printf '%s  %s\n' "$actual" "$member" \
+              >> evidence/packaged-source-SHA256SUMS
+
+            printf 'PASS: Packaged source checksum verified: %s\n' \
+              "$member"
+          }
+
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+          runuser -u builduser -- \
+            env -i \
+            HOME=/home/builduser \
+            PATH=/usr/bin:/bin \
+            LANG=C.UTF-8 \
+            bsdtar -tf "$GITHUB_WORKSPACE/candidate/$EXPECTED_PACKAGE" \
+              > evidence/package-members-raw.txt
+
+          : > evidence/packaged-source-SHA256SUMS
+
+          verify_packaged_source \
+            usr/share/gameshell/gameshell.sh \
+            evidence/game-archive-SHA256SUMS \
+            gameshell.sh
+
+          verify_packaged_source \
+            "usr/share/gameshell/source/GameShell-${SOURCE_SHA}.tar.gz" \
+            evidence/source-SHA256SUMS \
+            GameShell-source.tar.gz
+
+          test "$(wc -l < evidence/packaged-source-SHA256SUMS)" -eq 2
+
+          namcap build/gameshell/PKGBUILD \
+            > evidence/namcap-PKGBUILD.txt 2>&1 || true
+          namcap "$pkg" \
+            > evidence/namcap-package.txt 2>&1 || true
+          if grep -Eq ' E: ' \
+            evidence/namcap-PKGBUILD.txt \
+            evidence/namcap-package.txt
+          then
+            cat evidence/namcap-PKGBUILD.txt >&2
+            cat evidence/namcap-package.txt >&2
+            exit 1
+          fi
+
+          pacman -U --noconfirm "$pkg"
+          install -d -m700 -o builduser -g builduser \
+            /home/builduser/.local/share
+          runuser -u builduser -- \
+            bash "$GITHUB_WORKSPACE/scripts/package-pipeline/build/gameshell-smoke-test.sh"
+
+          package_sha256="$(sha256sum "$pkg" | awk '{print $1}')"
+          printf '%s  %s\n' \
+            "$package_sha256" "$EXPECTED_PACKAGE" \
+            > evidence/package-SHA256SUMS
+
+          {
+            echo "PACKAGE_FILE=$EXPECTED_PACKAGE"
+            echo "PACKAGE_SHA256=$package_sha256"
+          } >> "$GITHUB_ENV"
+      - name: Candidate summary
+        env:
+          SOURCE_REF: ${{ needs.detect.outputs.source_ref }}
+          SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
+        run: |
+          {
+            echo '## GameShell unsigned candidate'
+            echo
+            echo "- Upstream ref: \`$SOURCE_REF\`"
+            echo "- Source commit: \`$SOURCE_SHA\`"
+            echo "- Package: \`$PACKAGE_FILE\`"
+            echo "- Package SHA-256: \`$PACKAGE_SHA256\`"
+            echo '- Signed: **NO**'
+            echo '- Published: **NO**'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload verified package candidate
+        id: direct-transport
+        uses: ./scripts/package-pipeline/actions/upload-candidate
+        with:
+          family: gameshell
+          version: ${{ needs.detect.outputs.pkgver }}-${{ needs.detect.outputs.pkgrel }}
+      - name: Upload unsigned candidate and evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.prepare-discovery.outputs.diagnostic_name }}
+          name: gameshell-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
-            upstream-report.json
-            candidate-review.json
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload direct upstream report
-        id: upload-direct-upstream-report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          archive: false
-          path: /tmp/w01-discovery-transport/discovery-direct/${{ steps.prepare-discovery.outputs.upstream_report_filename }}
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload direct candidate review
-        id: upload-direct-candidate-review
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          archive: false
-          path: /tmp/w01-discovery-transport/discovery-direct/${{ steps.prepare-discovery.outputs.candidate_review_filename }}
+            candidate/
+            evidence/
           if-no-files-found: error
           retention-days: 7
 
   receive:
-    needs: discover
+    needs:
+      - detect
+      - validate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container:
@@ -129,7 +796,7 @@ jobs:
       - name: Install qualification tooling
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git
+          pacman -Syu --noconfirm --needed python git libarchive
       - name: Checkout exact qualification source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -142,138 +809,94 @@ jobs:
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
           test "$GITHUB_REF" = refs/heads/qualification/w01-d6-direct-transport
-          test "$GITHUB_RUN_ATTEMPT" = 1
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
-      - name: Require exact discovery artifact identities
-        env:
-          UPSTREAM_REPORT_ID: ${{ needs.discover.outputs.upstream_report_id }}
-          CANDIDATE_REVIEW_ID: ${{ needs.discover.outputs.candidate_review_id }}
-          UPSTREAM_REPORT_SHA256: ${{ needs.discover.outputs.upstream_report_sha256 }}
-          CANDIDATE_REVIEW_SHA256: ${{ needs.discover.outputs.candidate_review_sha256 }}
-          PRODUCER_ATTEMPT: ${{ needs.discover.outputs.producer_attempt }}
-        run: |
-          set -euo pipefail
-          [[ "$UPSTREAM_REPORT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
-          [[ "$CANDIDATE_REVIEW_ID" =~ ^[1-9][0-9]{0,19}$ ]]
-          test "$UPSTREAM_REPORT_ID" != "$CANDIDATE_REVIEW_ID"
-          [[ "$UPSTREAM_REPORT_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$CANDIDATE_REVIEW_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          test "$PRODUCER_ATTEMPT" = 1
-          test "$GITHUB_RUN_ATTEMPT" = 1
-
-          test ! -L /tmp
-          test -d /tmp
-          test "$(stat -c '%u' /tmp)" = 0
-          test -k /tmp
-          mkdir -m 700 -- /tmp/w01-discovery-transport
-          test "$(stat -c '%u:%a' /tmp/w01-discovery-transport)" = "$(id -u):700"
-          mkdir -m 700 -- "/tmp/w01-discovery-transport/discovery-direct"
-
-          test ! -e /tmp/w01-discovery-transport/scheduled-input
-          test ! -L /tmp/w01-discovery-transport/scheduled-input
-      - name: Download discovery evidence
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Receive verified package candidate
+        uses: ./scripts/package-pipeline/actions/receive-candidate
         with:
-          artifact-ids: ${{ needs.discover.outputs.upstream_report_id }},${{ needs.discover.outputs.candidate_review_id }}
-          path: /tmp/w01-discovery-transport/discovery-direct
-          merge-multiple: true
-          skip-decompress: true
-          digest-mismatch: error
-      - name: Verify discovery evidence exists
+          family: gameshell
+          version: ${{ needs.validate.outputs.transport_version }}
+          artifact_ids: ${{ needs.validate.outputs.transport_ids }}
+          count: ${{ needs.validate.outputs.transport_count }}
+          manifest_sha256: ${{ needs.validate.outputs.transport_digest }}
+          producer_attempt: ${{ needs.validate.outputs.transport_attempt }}
+      - name: Verify validated candidate
         env:
-          UPSTREAM_REPORT_SHA256: ${{ needs.discover.outputs.upstream_report_sha256 }}
-          CANDIDATE_REVIEW_SHA256: ${{ needs.discover.outputs.candidate_review_sha256 }}
-          PRODUCER_ATTEMPT: ${{ needs.discover.outputs.producer_attempt }}
+          EXPECTED_PACKAGE: ${{ needs.detect.outputs.package_file }}
+        run: |
+          set -euo pipefail
+          checksum_file=/tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
+          test -s "$checksum_file"
+          read -r expected_sha package_file < "$checksum_file"
+          [[ "$package_file" == "$EXPECTED_PACKAGE" ]]
+
+          pkg="/tmp/w01-package-transport/validated/candidate/${package_file}"
+          test -f "$pkg"
+          actual_sha="$(sha256sum "$pkg" | awk '{print $1}')"
+          [[ "$actual_sha" == "$expected_sha" ]]
+
+          mkdir -p package-output
+          cp "$pkg" package-output/
+          {
+            echo "PACKAGE_FILE=$package_file"
+            echo "PACKAGE_SHA256=$actual_sha"
+          } >> "$GITHUB_ENV"
+      - name: Verify generated package and retry identities
+        env:
+          EXPECTED_PACKAGE: ${{ needs.detect.outputs.package_file }}
+          EXPECTED_SOURCE: ${{ needs.detect.outputs.source_sha }}
+          ARTIFACT_IDS: ${{ needs.validate.outputs.transport_ids }}
+          PRODUCER_ATTEMPT: ${{ needs.validate.outputs.transport_attempt }}
+          MANIFEST_DIGEST: ${{ needs.validate.outputs.transport_digest }}
         run: |
           set -euo pipefail
 
-          python3 -B scripts/package-pipeline/discovery_transport.py receive \
-            --source "/tmp/w01-discovery-transport/discovery-direct" \
-            --destination /tmp/w01-discovery-transport/scheduled-input \
-            --run "$GITHUB_RUN_ID" \
-            --attempt "$PRODUCER_ATTEMPT" \
-            --upstream-report-sha256 "$UPSTREAM_REPORT_SHA256" \
-            --candidate-review-sha256 "$CANDIDATE_REVIEW_SHA256"
+          test "$PRODUCER_ATTEMPT" = 1
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[12]$ ]]
+          [[ "$ARTIFACT_IDS" =~ ^[1-9][0-9]*,[1-9][0-9]*$ ]]
+          [[ "$MANIFEST_DIGEST" =~ ^[0-9a-f]{64}$ ]]
 
-          cp /tmp/w01-discovery-transport/scheduled-input/upstream-report.json \
-            upstream-report.json
+          test "$PACKAGE_FILE" = "$EXPECTED_PACKAGE"
 
-          cp /tmp/w01-discovery-transport/scheduled-input/candidate-review.json \
-            prewrite-review.json
-      - name: Independently verify received discovery documents
-        shell: bash
-        run: |
-          set -euo pipefail
+          pkg="package-output/$PACKAGE_FILE"
+          test -f "$pkg"
 
-          python3 -B - <<'PY_VERIFY'
-          import hashlib
-          import os
-          from pathlib import Path
-          import stat
+          test "$(sha256sum "$pkg" | awk '{print $1}')" = "$PACKAGE_SHA256"
 
-          root = Path("/tmp/w01-discovery-transport")
-          direct = root / "discovery-direct"
-          received = root / "scheduled-input"
+          cmp -- "$pkg" "/tmp/w01-package-transport/validated/candidate/$PACKAGE_FILE"
 
-          expected = {
-              "upstream-report.json": b'[{"fixture":"upstream"}]\n',
-              "candidate-review.json": b'[{"fixture":"review"}]\n',
-          }
+          bsdtar -xOf "$pkg" .PKGINFO > received-PKGINFO.txt
+          grep -Fxq 'pkgname = gameshell' received-PKGINFO.txt
+          grep -Fxq 'arch = any' received-PKGINFO.txt
 
-          for directory in (root, direct, received):
-              info = directory.lstat()
+          bsdtar -tf "$pkg" > received-members.txt
+          sed -i 's#^\./##' received-members.txt
 
-              assert stat.S_ISDIR(info.st_mode)
-              assert info.st_uid == os.geteuid()
-              assert stat.S_IMODE(info.st_mode) == 0o700
+          grep -Fxq usr/share/gameshell/gameshell.sh received-members.txt
+          grep -Fxq "usr/share/gameshell/source/GameShell-${EXPECTED_SOURCE}.tar.gz" received-members.txt
 
-          assert {item.name for item in received.iterdir()} == set(expected)
-          assert len(list(direct.iterdir())) == 2
+          test "$(stat -c '%u:%a' /tmp/w01-package-transport)" = "$(id -u):700"
 
-          for name, payload in expected.items():
-              path = received / name
-              info = path.lstat()
-
-              assert stat.S_ISREG(info.st_mode)
-              assert info.st_uid == os.geteuid()
-              assert info.st_nlink == 1
-              assert stat.S_IMODE(info.st_mode) == 0o600
-              assert path.read_bytes() == payload
-
-              print("Verified SHA256:", hashlib.sha256(payload).hexdigest(), name)
-
-          assert Path("upstream-report.json").read_bytes() == expected[
-              "upstream-report.json"
-          ]
-
-          assert Path("prewrite-review.json").read_bytes() == expected[
-              "candidate-review.json"
-          ]
-
-          print("PASS: Exact discovery bytes and private filesystem boundaries.")
-          print("PASS: Original scheduled writer input interface preserved.")
-          PY_VERIFY
-
-          command -v runuser
           id nobody
+          runuser -u nobody -- id
 
-          if runuser -u nobody -- test -x /tmp/w01-discovery-transport; then
-              echo 'FAIL: Unprivileged traversal unexpectedly allowed.'
-              exit 1
+          if runuser -u nobody -- test -r "/tmp/w01-package-transport/validated/candidate/$PACKAGE_FILE"; then
+            echo 'FAIL: Unprivileged candidate access.'
+            exit 1
           fi
 
-          if runuser -u nobody -- test -r \
-              /tmp/w01-discovery-transport/scheduled-input/upstream-report.json
-          then
-              echo 'FAIL: Unprivileged report access unexpectedly allowed.'
-              exit 1
+          printf 'Producer attempt: %s\n' "$PRODUCER_ATTEMPT"
+          printf 'Consumer attempt: %s\n' "$GITHUB_RUN_ATTEMPT"
+          printf 'Exact immutable artifact IDs: %s\n' "$ARTIFACT_IDS"
+          printf 'Manifest digest: %s\n' "$MANIFEST_DIGEST"
+          printf 'Received package digest: %s\n' "$PACKAGE_SHA256"
+
+          echo 'PASS: Generated GameShell publication candidate verified.'
+
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            echo 'EXPECTED RETRY CONTROL: Verified consumer intentionally failed.'
+            exit 42
           fi
 
-          if runuser -u nobody -- test -w /tmp/w01-discovery-transport; then
-              echo 'FAIL: Unprivileged transport write unexpectedly allowed.'
-              exit 1
-          fi
-
-          echo 'PASS: Unprivileged discovery access denied.'
+          echo 'PASS: Consumer retry retained original producer artifacts.'
