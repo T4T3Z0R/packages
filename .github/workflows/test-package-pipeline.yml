@@ -796,7 +796,12 @@ jobs:
       - name: Install qualification tooling
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git libarchive
+          pacman -Syu --noconfirm --needed \
+            git github-cli gnupg python libarchive diffutils
+          for tool in cmp sha256sum awk sed grep bsdtar stat id runuser; do
+            command -v "$tool" >/dev/null
+          done
+          echo 'PASS: Receiver verification tooling available.'
       - name: Checkout exact qualification source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
