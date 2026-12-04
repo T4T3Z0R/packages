@@ -122,15 +122,92 @@ class ScheduledCandidateWorkflowTests(unittest.TestCase):
         self.assertIn("digest-mismatch: error", self.job)
         self.assertIn('test "$PRODUCER_ATTEMPT" = 1', self.job)
         self.assertIn(
-            "scheduled-input/upstream-report.json",
+            "/tmp/w01-discovery-transport/scheduled-input/upstream-report.json",
             self.job,
         )
         self.assertIn(
-            "scheduled-input/candidate-review.json",
+            "/tmp/w01-discovery-transport/scheduled-input/candidate-review.json",
             self.job,
         )
         self.assertIn(
             'branches/main', self.job
+        )
+
+    def test_private_discovery_transport_boundaries(self):
+        root = "/tmp/w01-discovery-transport"
+
+        producer = self.source.split(
+            "      - name: Prepare direct discovery transport\n", 1
+        )[1].split(
+            "      - name: Upload discovery report\n", 1
+        )[0]
+
+        receiver = self.job.split(
+            "      - name: Require exact discovery artifact identities\n",
+            1,
+        )[1].split(
+            "      - name: Download discovery evidence\n", 1
+        )[0]
+
+        for section in (producer, receiver):
+            lines = [line.strip() for line in section.splitlines()]
+
+            for guard in (
+                "test ! -L /tmp",
+                "test -d /tmp",
+                """test "$(stat -c '%u' /tmp)" = 0""",
+                "test -k /tmp",
+                f"mkdir -m 700 -- {root}",
+                f"""test "$(stat -c '%u:%a' {root})" = "$(id -u):700" """.strip(),
+            ):
+                self.assertEqual(lines.count(guard), 1, guard)
+
+        self.assertNotIn("RUNNER_TEMP", self.source)
+        self.assertNotIn("runner.temp", self.source)
+
+        self.assertIn(
+            f"mkdir -m 700 -- {root}/source",
+            producer,
+        )
+        self.assertIn(
+            f"--source {root}/source",
+            producer,
+        )
+        self.assertIn(
+            f'--destination "{root}/discovery-direct"',
+            producer,
+        )
+        self.assertIn(
+            f'mkdir -m 700 -- "{root}/discovery-direct"',
+            receiver,
+        )
+        self.assertIn(
+            f"test ! -L {root}/scheduled-input",
+            receiver,
+        )
+        self.assertIn(
+            f'--source "{root}/discovery-direct"',
+            self.job,
+        )
+        self.assertIn(
+            f"--destination {root}/scheduled-input",
+            self.job,
+        )
+
+        for report in (
+            "upstream_report_filename",
+            "candidate_review_filename",
+        ):
+            self.assertIn(
+                f"path: {root}/discovery-direct/"
+                + "${{ steps.prepare-discovery.outputs."
+                + report + " }}",
+                self.source,
+            )
+
+        self.assertIn(
+            f"path: {root}/discovery-direct\n",
+            self.job,
         )
 
     def test_fresh_snapshot_precedes_issue_creation(self):

@@ -207,6 +207,24 @@ def verify_callers(filename, document):
         "Candidate verification may be bypassed",
     )
 
+    program = verify.get("run", "")
+    private = "/tmp/w01-package-transport/validated/"
+
+    require(
+        private + "candidate/" in program,
+        "Missing private candidate consumption",
+    )
+
+    require(
+        private + "evidence/package-SHA256SUMS" in program,
+        "Missing private checksum evidence",
+    )
+
+    require(
+        "validated/" not in program.replace(private, ""),
+        "Obsolete candidate path",
+    )
+
     for steps, invocation_index in (
         (producer_steps, upload_index),
         (consumer_steps, receive_index),

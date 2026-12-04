@@ -24,9 +24,9 @@ DOWNLOAD_PIN = (
 
 REVIEWED = {
     "upload-candidate":
-        "9a82f048c61713c1f5ebeb7388b13c61d672969c38c3f07e5b384d2d83546e6f",
+        "748253d075279abda57ff648b9a306914e06b42b23d132221d7adf99b63fbe14",
     "receive-candidate":
-        "1e36e654a16ded582e0f2aecd40153c1f57eccd24b1929cac66b5957484a9d36",
+        "4e2ed778873848c669174aad08541fcdcf1fea1da8aedec02fb3f8d5a31bbfa4",
 }
 
 
@@ -143,7 +143,7 @@ def verify_structure(name, document):
             expected = {
                 "archive": False,
                 "path": (
-                    "${{ runner.temp }}/package-direct/"
+                    "/tmp/w01-package-transport/package-direct/"
                     "${{ steps.transport-prepare.outputs.prefix }}"
                     f"-{n}.pkg.tar.zst"
                 ),
@@ -174,7 +174,7 @@ def verify_structure(name, document):
         if manifest.get("with") != {
             "archive": False,
             "path": (
-                "${{ runner.temp }}/package-direct/"
+                "/tmp/w01-package-transport/package-direct/"
                 "${{ steps.transport-prepare.outputs.prefix }}"
                 "-manifest.json"
             ),
@@ -211,13 +211,76 @@ def verify_structure(name, document):
 
         if download.get("with") != {
             "artifact-ids": expression("inputs.artifact_ids"),
-            "path": "${{ runner.temp }}/package-direct",
+            "path": "/tmp/w01-package-transport/package-direct",
             "merge-multiple": True,
             "skip-decompress": True,
             "digest-mismatch": "error",
         }:
             raise ValueError("Unexpected download options")
 
+
+    private_root = "/tmp/w01-package-transport"
+
+    setup = steps[0]["run"]
+    lines = [line.strip() for line in setup.splitlines()]
+
+    guards = (
+        "test ! -L /tmp",
+        "test -d /tmp",
+        """test "$(stat -c '%u' /tmp)" = 0""",
+        "test -k /tmp",
+        f"mkdir -m 700 -- {private_root}",
+        f"""test "$(stat -c '%u:%a' {private_root})" = "$(id -u):700" """.strip(),
+    )
+
+    for guard in guards:
+        if lines.count(guard) != 1:
+            raise ValueError("Invalid private directory guard")
+
+    positions = [lines.index(guard) for guard in guards]
+
+    if positions != sorted(positions):
+        raise ValueError("Invalid private directory guard order")
+
+    for step in steps:
+        program = step.get("run", "")
+
+        if "RUNNER_TEMP" in program or "runner.temp" in program:
+            raise ValueError("Runner-owned transport directory")
+
+    if producer:
+        expected = (
+            f'--destination "{private_root}/package-direct"'
+        )
+
+        if lines.count(expected) != 1:
+            raise ValueError("Invalid private producer destination")
+
+    else:
+        for guard in (
+            f"mkdir -m 700 -- {private_root}/package-direct",
+            f"test ! -e {private_root}/validated",
+            f"test ! -L {private_root}/validated",
+        ):
+            if lines.count(guard) != 1:
+                raise ValueError("Invalid private receiver guard")
+
+        reconstruction = [
+            line.strip()
+            for line in steps[2]["run"].splitlines()
+        ]
+
+        for argument in (
+            f'--source "{private_root}/package-direct"',
+            f"--destination {private_root}/validated",
+        ):
+            matches = [
+                line.rstrip().removesuffix("\\").rstrip()
+                for line in reconstruction
+            ]
+
+            if matches.count(argument) != 1:
+                raise ValueError("Invalid private reconstruction path")
 
 class CompositeTransportPolicyTests(unittest.TestCase):
     def test_exact_reviewed_inventory(self):
@@ -350,6 +413,59 @@ class CompositeTransportPolicyTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             verify_structure("upload-candidate", document)
+
+    def test_private_directory_guard_mutations_rejected(self):
+        for name in REVIEWED:
+            for old, new in (
+                ("test ! -L /tmp\n", "true\n"),
+                ("test -k /tmp\n", "true\n"),
+                (
+                    "mkdir -m 700 -- /tmp/w01-package-transport",
+                    "mkdir -p -m 700 -- /tmp/w01-package-transport",
+                ),
+                (
+                    "mkdir -m 700 -- /tmp/w01-package-transport",
+                    "mkdir -m 777 -- /tmp/w01-package-transport",
+                ),
+            ):
+                with self.subTest(action=name, guard=old):
+                    document = load_action(name)
+                    step = document["runs"]["steps"][0]
+
+                    self.assertIn(old, step["run"])
+                    step["run"] = step["run"].replace(old, new, 1)
+
+                    with self.assertRaises(ValueError):
+                        verify_structure(name, document)
+
+    def test_runner_owned_transport_paths_rejected(self):
+        for name, index, old, new in (
+            (
+                "upload-candidate",
+                0,
+                "--destination /tmp/w01-package-transport",
+                "--destination /tmp/unapproved",
+            ),
+            (
+                "receive-candidate",
+                2,
+                "--destination /tmp/w01-package-transport/validated",
+                "--destination validated",
+            ),
+        ):
+            with self.subTest(action=name):
+                document = load_action(name)
+                step = document["runs"]["steps"][index]
+
+                if name == "upload-candidate":
+                    old = '--destination "/tmp/w01-package-transport'
+                    new = '--destination "$RUNNER_TEMP'
+
+                self.assertIn(old, step["run"])
+                step["run"] = step["run"].replace(old, new, 1)
+
+                with self.assertRaises(ValueError):
+                    verify_structure(name, document)
 
     def test_all_composite_shell_programs(self):
         for tool in ("bash", "shellcheck"):

@@ -38,6 +38,13 @@ runs:
       run: |
         set -euo pipefail
 
+        test ! -L /tmp
+        test -d /tmp
+        test "$(stat -c '%u' /tmp)" = 0
+        test -k /tmp
+        mkdir -m 700 -- /tmp/w01-package-transport
+        test "$(stat -c '%u:%a' /tmp/w01-package-transport)" = "$(id -u):700"
+
         python3 -B scripts/package-pipeline/package_transport.py prepare \
           --family "$TRANSPORT_FAMILY" \
           --version "$TRANSPORT_VERSION" \
@@ -45,7 +52,7 @@ runs:
           --attempt "$GITHUB_RUN_ATTEMPT" \
           --candidate candidate \
           --evidence evidence \
-          --destination "$RUNNER_TEMP/package-direct"
+          --destination "/tmp/w01-package-transport/package-direct"
 
         echo "transport_version=$TRANSPORT_VERSION" >> "$GITHUB_OUTPUT"
 
@@ -55,7 +62,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         archive: false
-        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-1.pkg.tar.zst
+        path: /tmp/w01-package-transport/package-direct/${{ steps.transport-prepare.outputs.prefix }}-1.pkg.tar.zst
         if-no-files-found: error
         retention-days: 7
 
@@ -65,7 +72,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         archive: false
-        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-2.pkg.tar.zst
+        path: /tmp/w01-package-transport/package-direct/${{ steps.transport-prepare.outputs.prefix }}-2.pkg.tar.zst
         if-no-files-found: error
         retention-days: 7
 
@@ -75,7 +82,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         archive: false
-        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-3.pkg.tar.zst
+        path: /tmp/w01-package-transport/package-direct/${{ steps.transport-prepare.outputs.prefix }}-3.pkg.tar.zst
         if-no-files-found: error
         retention-days: 7
 
@@ -85,7 +92,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         archive: false
-        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-4.pkg.tar.zst
+        path: /tmp/w01-package-transport/package-direct/${{ steps.transport-prepare.outputs.prefix }}-4.pkg.tar.zst
         if-no-files-found: error
         retention-days: 7
 
@@ -95,7 +102,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         archive: false
-        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-5.pkg.tar.zst
+        path: /tmp/w01-package-transport/package-direct/${{ steps.transport-prepare.outputs.prefix }}-5.pkg.tar.zst
         if-no-files-found: error
         retention-days: 7
 
@@ -105,7 +112,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         archive: false
-        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-6.pkg.tar.zst
+        path: /tmp/w01-package-transport/package-direct/${{ steps.transport-prepare.outputs.prefix }}-6.pkg.tar.zst
         if-no-files-found: error
         retention-days: 7
 
@@ -114,7 +121,7 @@ runs:
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         archive: false
-        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-manifest.json
+        path: /tmp/w01-package-transport/package-direct/${{ steps.transport-prepare.outputs.prefix }}-manifest.json
         if-no-files-found: error
         retention-days: 7
 

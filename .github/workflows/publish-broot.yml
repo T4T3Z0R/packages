@@ -239,26 +239,26 @@ jobs:
       - name: Verify validated candidate
         run: |
           set -euo pipefail
-          test -s validated/evidence/package-names.txt
-          test -s validated/evidence/package-SHA256SUMS
-          mapfile -t files < validated/evidence/package-names.txt
+          test -s /tmp/w01-package-transport/validated/evidence/package-names.txt
+          test -s /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
+          mapfile -t files < /tmp/w01-package-transport/validated/evidence/package-names.txt
           (( ${#files[@]} == 1 || ${#files[@]} == 2 ))
           expected=(broot)
           if (( ${#files[@]} == 2 )); then expected+=(broot-debug); fi
           for i in "${!files[@]}"; do
             [[ "${files[i]}" == "${expected[i]}-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           done
-          (cd validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
-          mapfile -t actual < <(find validated/candidate -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          (cd /tmp/w01-package-transport/validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
+          mapfile -t actual < <(find /tmp/w01-package-transport/validated/candidate -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
           mapfile -t expected_files < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
           [[ "${actual[*]}" == "${expected_files[*]}" ]]
           for i in "${!files[@]}"; do
-            bsdtar -xOf "validated/candidate/${files[i]}" .PKGINFO |
+            bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[i]}" .PKGINFO |
               grep -Fxq "pkgname = ${expected[i]}"
           done
           mkdir -p package-output
           for file in "${files[@]}"; do
-            cp -- "validated/candidate/$file" package-output/
+            cp -- "/tmp/w01-package-transport/validated/candidate/$file" package-output/
           done
           additional="$(printf '%s ' "${files[@]:1}")"
           {

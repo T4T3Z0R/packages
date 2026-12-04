@@ -765,12 +765,12 @@ jobs:
           EXPECTED_PACKAGE: ${{ needs.detect.outputs.package_file }}
         run: |
           set -euo pipefail
-          checksum_file=validated/evidence/package-SHA256SUMS
+          checksum_file=/tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
           test -s "$checksum_file"
           read -r expected_sha package_file < "$checksum_file"
           [[ "$package_file" == "$EXPECTED_PACKAGE" ]]
 
-          pkg="validated/candidate/${package_file}"
+          pkg="/tmp/w01-package-transport/validated/candidate/${package_file}"
           test -f "$pkg"
           actual_sha="$(sha256sum "$pkg" | awk '{print $1}')"
           [[ "$actual_sha" == "$expected_sha" ]]

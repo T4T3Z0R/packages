@@ -315,19 +315,19 @@ jobs:
       - name: Verify validated candidate
         run: |
           set -euo pipefail
-          test -s validated/evidence/package-names.txt
-          test -s validated/evidence/package-SHA256SUMS
-          mapfile -t files < validated/evidence/package-names.txt
+          test -s /tmp/w01-package-transport/validated/evidence/package-names.txt
+          test -s /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
+          mapfile -t files < /tmp/w01-package-transport/validated/evidence/package-names.txt
           (( ${#files[@]} == 2 ))
           [[ "${files[0]}" == "wezterm-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           [[ "${files[1]}" == "wezterm-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
-          (cd validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
-          bsdtar -xOf "validated/candidate/${files[0]}" .PKGINFO | grep -Fxq 'pkgname = wezterm'
-          bsdtar -xOf "validated/candidate/${files[1]}" .PKGINFO | grep -Fxq 'pkgname = wezterm-debug'
-          bsdtar -xOf "validated/candidate/${files[0]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
-          bsdtar -xOf "validated/candidate/${files[1]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
+          (cd /tmp/w01-package-transport/validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fxq 'pkgname = wezterm'
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fxq 'pkgname = wezterm-debug'
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
           mkdir -p package-output
-          cp -- "validated/candidate/${files[0]}" "validated/candidate/${files[1]}" package-output/
+          cp -- "/tmp/w01-package-transport/validated/candidate/${files[0]}" "/tmp/w01-package-transport/validated/candidate/${files[1]}" package-output/
           {
             echo "PACKAGE_FILE=${files[0]}"
             echo "ADDITIONAL_PACKAGE_FILES=${files[1]}"

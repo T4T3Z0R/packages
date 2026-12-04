@@ -626,7 +626,7 @@ class StructuredTransportPolicyTests(unittest.TestCase):
             '--attempt "$TRANSPORT_ATTEMPT"',
             '--manifest-sha256 "$TRANSPORT_DIGEST"',
             '--artifact-ids "$TRANSPORT_IDS"',
-            "--destination validated",
+            "--destination /tmp/w01-package-transport/validated",
         ):
             self.assertIn(argument, reconstruct["run"])
 

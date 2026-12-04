@@ -608,7 +608,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          checksum_file="validated/evidence/package-SHA256SUMS"
+          checksum_file="/tmp/w01-package-transport/validated/evidence/package-SHA256SUMS"
           test -s "$checksum_file"
 
           read -r expected_sha package_file < "$checksum_file"
@@ -622,7 +622,7 @@ jobs:
               ;;
           esac
 
-          pkg="validated/candidate/${package_file}"
+          pkg="/tmp/w01-package-transport/validated/candidate/${package_file}"
           test -f "$pkg"
 
           actual_sha="$(
