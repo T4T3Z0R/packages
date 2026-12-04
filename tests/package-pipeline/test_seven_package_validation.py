@@ -124,7 +124,11 @@ class SevenPackageValidation(unittest.TestCase):
 
                 artifact = (f"{package}-${{{{ github.run_id }}}}-"
                             f"${{{{ github.run_attempt }}}}-candidate")
-                self.assertEqual(src.count("name: " + artifact), 2)
+                self.assertEqual(src.count("name: " + artifact), 1)
+                self.assertIn(
+                    "name: Receive verified package candidate",
+                    src,
+                )
                 self.assertIn("name: arch-repo-publish", src)
 
     def test_ledger_requires_source_verification_before_acceptance(self):

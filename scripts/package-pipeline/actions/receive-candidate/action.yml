@@ -1,0 +1,94 @@
+name: Receive verified package candidate
+description: Download and reconstruct verified package artifacts
+
+inputs:
+  family:
+    description: Registered package family
+    required: true
+  version:
+    description: Package version and release
+    required: true
+  artifact_ids:
+    description: Exact immutable artifact identities
+    required: true
+  count:
+    description: Number of package artifacts
+    required: true
+  manifest_sha256:
+    description: Transport manifest digest
+    required: true
+  producer_attempt:
+    description: Producer workflow attempt
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Require exact direct artifact identities
+      shell: bash
+      env:
+        TRANSPORT_FAMILY: ${{ inputs.family }}
+        TRANSPORT_IDS: ${{ inputs.artifact_ids }}
+        TRANSPORT_COUNT: ${{ inputs.count }}
+        TRANSPORT_DIGEST: ${{ inputs.manifest_sha256 }}
+        TRANSPORT_ATTEMPT: ${{ inputs.producer_attempt }}
+        TRANSPORT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        [[ "$TRANSPORT_COUNT" =~ ^[1-6]$ ]]
+        [[ "$TRANSPORT_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+        [[ "$TRANSPORT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+        test -n "$TRANSPORT_VERSION"
+
+        python3 -B - "$TRANSPORT_IDS" "$TRANSPORT_COUNT" "$TRANSPORT_VERSION" "$TRANSPORT_FAMILY" <<'CHECK'
+        import sys
+        sys.path.insert(0, "scripts/package-pipeline")
+        from candidate_archive import validate_identity_values
+        from package_release_contract import output_contract
+        from package_transport import verify_artifact_ids
+
+        ids, count, version = sys.argv[1:4]
+        verify_artifact_ids(ids, int(count))
+        contract = output_contract(sys.argv[4])
+        validate_identity_values(
+            contract.required[0], version, contract.architecture
+        )
+        CHECK
+
+        mkdir -m 700 -- "$RUNNER_TEMP/package-direct"
+
+        test ! -e validated
+        test ! -L validated
+
+    - name: Download exact direct package artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        artifact-ids: ${{ inputs.artifact_ids }}
+        path: ${{ runner.temp }}/package-direct
+        merge-multiple: true
+        skip-decompress: true
+        digest-mismatch: error
+
+    - name: Reconstruct verified publication candidate
+      shell: bash
+      env:
+        TRANSPORT_FAMILY: ${{ inputs.family }}
+        TRANSPORT_IDS: ${{ inputs.artifact_ids }}
+        TRANSPORT_COUNT: ${{ inputs.count }}
+        TRANSPORT_DIGEST: ${{ inputs.manifest_sha256 }}
+        TRANSPORT_ATTEMPT: ${{ inputs.producer_attempt }}
+        TRANSPORT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        python3 -B scripts/package-pipeline/package_transport.py receive \
+          --family "$TRANSPORT_FAMILY" \
+          --version "$TRANSPORT_VERSION" \
+          --run "$GITHUB_RUN_ID" \
+          --attempt "$TRANSPORT_ATTEMPT" \
+          --source "$RUNNER_TEMP/package-direct" \
+          --destination validated \
+          --manifest-sha256 "$TRANSPORT_DIGEST" \
+          --count "$TRANSPORT_COUNT" \
+          --artifact-ids "$TRANSPORT_IDS"

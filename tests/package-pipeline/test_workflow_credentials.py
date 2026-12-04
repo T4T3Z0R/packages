@@ -821,7 +821,7 @@ class NotificationCredentialTests(unittest.TestCase):
 # Update these identities only through reviewed dependency changes.
 APPROVED_ACTIONS = frozenset({
     "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
-    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
 })
 
@@ -831,8 +831,24 @@ APPROVED_ARCH_IMAGE = (
 )
 
 
-def dependency_violations(document):
+def dependency_violations(document, filename=None):
     violations = []
+
+    from test_composite_callers import (
+        FAMILIES, UPLOAD, RECEIVE, verify_callers,
+    )
+
+    approved_local = set()
+
+    if filename in FAMILIES:
+        try:
+            verify_callers(filename, document)
+        except (ValueError, KeyError, TypeError) as error:
+            violations.append(
+                (filename, "invalid composite caller", str(error))
+            )
+        else:
+            approved_local = {UPLOAD, RECEIVE}
 
     for job_name, job in document["jobs"].items():
         if "uses" in job:
@@ -850,7 +866,7 @@ def dependency_violations(document):
 
             if (
                 not isinstance(action, str)
-                or action not in APPROVED_ACTIONS
+                or (action not in APPROVED_ACTIONS and action not in approved_local)
             ):
                 violations.append(
                     (job_name, index, "unapproved action")
@@ -935,7 +951,9 @@ class WorkflowDependencyTests(unittest.TestCase):
                 document = load_workflow(path.read_text())
 
                 self.assertEqual(
-                    dependency_violations(document),
+                    dependency_violations(
+                        document, filename=path.name
+                    ),
                     [],
                 )
 

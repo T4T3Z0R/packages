@@ -120,6 +120,19 @@ class LedgerTests(unittest.TestCase):
             self.classify(run, jobs, artifacts), "retry"
         )
 
+    def test_failed_validation_diagnostic_never_authorizes(self):
+        run, jobs, artifacts = evidence()
+        run["conclusion"] = "failure"
+        jobs[0]["conclusion"] = "failure"
+        artifacts.append({
+            "name": "transport-wezterm-44989886912-1-manifest.json",
+            "expired": False,
+            "size_in_bytes": 64,
+        })
+        self.assertEqual(
+            self.classify(run, jobs, artifacts), "retry"
+        )
+
     def test_cancelled_build_can_retry(self):
         run, jobs, artifacts = evidence()
         run["conclusion"] = "cancelled"

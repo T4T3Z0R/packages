@@ -133,6 +133,11 @@ class NativeBuildBoundaryTests(unittest.TestCase):
             self.root / "scripts/package-pipeline",
         )
 
+        shutil.copytree(
+            ROOT / "scripts/package-pipeline/build",
+            self.root / "scripts/package-pipeline/build",
+        )
+
         self.env = {
             "PATH": "/usr/bin:/bin",
             "HOME": str(self.parent),
@@ -385,8 +390,26 @@ for operation in (
         )
 
         self.assertIn(
-            "build_workspace_boundary.py",
+            "scripts/package-pipeline/build/prepare-builder-workspace.sh",
             script,
+        )
+
+        preparation = (
+            self.root / "scripts/package-pipeline/build"
+            / "prepare-builder-workspace.sh"
+        )
+
+        self.assertEqual(
+            preparation.read_bytes(),
+            (
+                ROOT / "scripts/package-pipeline/build"
+                / "prepare-builder-workspace.sh"
+            ).read_bytes(),
+        )
+
+        self.assertIn(
+            "build_workspace_boundary.py",
+            preparation.read_text(),
         )
 
         try:

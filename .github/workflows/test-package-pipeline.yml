@@ -122,7 +122,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-yaml
+        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-yaml actionlint shellcheck
 
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -148,14 +148,49 @@ jobs:
       - name: Verify workflow checkout credential policy
         run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_workflow_credentials.py' -v
 
+      - name: Validate workflow syntax and shell
+        run: |
+          set -euo pipefail
+          actionlint \
+            -ignore 'unexpected key "cache-mode" for "workflow" section' \
+            -ignore 'unexpected key "queue" for "concurrency" section' \
+            .github/workflows/*.yml
+          python -m unittest discover -s tests/package-pipeline -p 'test_actionlint_compatibility.py' -v
+
+      - name: Validate extracted build programs
+        run: |
+          set -euo pipefail
+          for script in scripts/package-pipeline/build/*.sh; do
+            bash -n "$script"
+            shellcheck -x "$script"
+          done
+
       - name: Verify shell syntax
         run: bash -n scripts/package-pipeline/assemble-repository.sh scripts/package-pipeline/publish-repository.sh
+
+      - name: Verify shared composite callers
+        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_composite_callers.py' -v
+
+      - name: Verify shared composite transport policy
+        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_composite_transport_policy.py' -v
+
+      - name: Verify shared build fingerprint coverage
+        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_shared_build_fingerprint.py' -v
+
+      - name: Verify shared builder native boundaries
+        env:
+          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
+        run: |
+          set -euo pipefail
+          bash -n tests/package-pipeline/test_shared_builder_native.sh
+          shellcheck tests/package-pipeline/test_shared_builder_native.sh
+          bash tests/package-pipeline/test_shared_builder_native.sh "$GITHUB_WORKSPACE"
 
       - name: Validate manifest
         run: python scripts/package-pipeline/validate_manifest.py
 
       - name: Run unit tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v
+        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_package_transport.py" -v
 
       - name: Validate release policies and candidate decisions
         run: |

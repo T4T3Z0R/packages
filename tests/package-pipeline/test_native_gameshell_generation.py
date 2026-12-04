@@ -96,6 +96,11 @@ class NativeGameShellGenerationTests(unittest.TestCase):
             )
 
         shutil.copytree(
+            ROOT / "scripts/package-pipeline/build",
+            self.root / "scripts/package-pipeline/build",
+        )
+
+        shutil.copytree(
             ROOT / "arch/gameshell",
             self.root / "arch/gameshell",
         )

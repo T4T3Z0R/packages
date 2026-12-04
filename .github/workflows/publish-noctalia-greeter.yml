@@ -40,6 +40,13 @@ jobs:
     container:
       image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
 
+    outputs:
+      transport_ids: ${{ steps.direct-transport.outputs.artifact_ids }}
+      transport_count: ${{ steps.direct-transport.outputs.count }}
+      transport_digest: ${{ steps.direct-transport.outputs.manifest_sha256 }}
+      transport_attempt: ${{ steps.direct-transport.outputs.producer_attempt }}
+      transport_version: ${{ steps.direct-transport.outputs.transport_version }}
+
     defaults:
       run:
         shell: bash
@@ -282,27 +289,7 @@ jobs:
             LOGNAME=builduser \
             PATH=/usr/bin:/bin \
             LANG=C.UTF-8 \
-            bash -euo pipefail -c '
-              test "$(id -u)" -ne 0
-
-              for protected in \
-                "$2" "$2/.git" "$2/.github" \
-                "$2/arch" "$2/scripts" "$2/source" \
-                "$2/source/noctalia-greeter" "$2/build" \
-                "$2/evidence" "$2/candidate"
-              do
-                test -d "$protected"
-                test ! -w "$protected"
-              done
-
-              test -f "$2/arch/noctalia-greeter-t4t3z0r/PKGBUILD.in"
-              test ! -w "$2/arch/noctalia-greeter-t4t3z0r/PKGBUILD.in"
-              test -w "$1"
-              test -w "$1/PKGBUILD"
-
-              cd "$1"
-              makepkg --noconfirm --cleanbuild
-            ' _ "$GITHUB_WORKSPACE/build/noctalia-greeter" \
+            bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/noctalia-greeter-build-unsigned-package-1.sh" "$GITHUB_WORKSPACE/build/noctalia-greeter" \
               "$GITHUB_WORKSPACE"
 
       - name: Inspect candidate package
@@ -437,8 +424,15 @@ jobs:
             echo 'Candidate is ready for package-content and dependency review.'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload verified package candidate
+        id: direct-transport
+        uses: ./scripts/package-pipeline/actions/upload-candidate
+        with:
+          family: noctalia-greeter-t4t3z0r
+          version: ${{ env.PKGVER }}-1
+
       - name: Upload unsigned candidate and evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
@@ -532,11 +526,15 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Download exact validated candidate
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Receive verified package candidate
+        uses: ./scripts/package-pipeline/actions/receive-candidate
         with:
-          name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-candidate
-          path: validated
+          family: noctalia-greeter-t4t3z0r
+          version: ${{ needs.validate.outputs.transport_version }}
+          artifact_ids: ${{ needs.validate.outputs.transport_ids }}
+          count: ${{ needs.validate.outputs.transport_count }}
+          manifest_sha256: ${{ needs.validate.outputs.transport_digest }}
+          producer_attempt: ${{ needs.validate.outputs.transport_attempt }}
 
       - name: Verify validated candidate
         run: |

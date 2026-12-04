@@ -127,6 +127,11 @@ class NativePublisherTests(unittest.TestCase):
         scripts = self.root / "scripts/package-pipeline"
         scripts.mkdir(parents=True)
 
+        shutil.copytree(
+            ROOT / "scripts/package-pipeline/build",
+            self.root / "scripts/package-pipeline/build",
+        )
+
         shutil.copy2(
             ROOT / "scripts/package-pipeline"
             / "native_dependency_metadata.py",

@@ -6,6 +6,32 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 class WorkflowParityTests(unittest.TestCase):
+    def test_all_publishers_use_bounded_direct_transport(self):
+        from test_workflow_credentials import load_workflow
+        from test_composite_callers import FAMILIES, verify_callers
+        from test_composite_transport_policy import (
+            load_action, verify_structure,
+        )
+
+        workflows = ROOT / ".github/workflows"
+
+        self.assertEqual(
+            {path.name for path in workflows.glob("publish-*.yml")},
+            set(FAMILIES),
+        )
+
+        for name in ("upload-candidate", "receive-candidate"):
+            verify_structure(name, load_action(name))
+
+        for name in FAMILIES:
+            with self.subTest(workflow=name):
+                source = (workflows / name).read_text()
+                verify_callers(name, load_workflow(source))
+                self.assertNotIn(
+                    "name: Download exact validated candidate",
+                    source,
+                )
+
     def test_publishing_dependencies(self):
         names = (
             "publish-gameshell.yml",
@@ -47,7 +73,7 @@ class WorkflowParityTests(unittest.TestCase):
             "ghostty-shell-integration",
             "ghostty-terminfo",
             "ghostty-nautilus",
-            "name: Download exact validated candidate",
+            "name: Receive verified package candidate",
             "name: Verify validated candidate",
             "name: Sign approved packages",
             "name: Send Pushover approval notification",
@@ -136,7 +162,7 @@ class WorkflowParityTests(unittest.TestCase):
         required = (
             "name: Resolve upstream candidate",
             "name: Validate unsigned candidate",
-            "name: Download exact validated candidate",
+            "name: Receive verified package candidate",
             "name: Verify validated candidate",
             "name: Sign approved package",
             "name: Send Pushover approval notification",
@@ -160,7 +186,7 @@ class WorkflowParityTests(unittest.TestCase):
         ).read_text()
 
         required = (
-            "name: Download exact validated candidate",
+            "name: Receive verified package candidate",
             "name: Verify validated candidate",
             "name: Sign approved package",
             "name: Send Pushover approval notification",
@@ -184,7 +210,7 @@ class WorkflowParityTests(unittest.TestCase):
         ).read_text()
 
         required = (
-            "name: Download exact validated candidate",
+            "name: Receive verified package candidate",
             "name: Verify validated candidate",
             "name: Sign approved package",
             "name: Send Pushover approval notification",
@@ -209,12 +235,21 @@ class WorkflowParityTests(unittest.TestCase):
             ROOT / ".github/workflows/publish-moonlight-qt.yml"
         ).read_text()
 
+        helper_path = "scripts/package-pipeline/build/makepkg-cleanbuild.sh"
+        self.assertIn(helper_path, source)
+        helper_source = (ROOT / helper_path).read_text()
+        self.assertIn("makepkg --noconfirm --cleanbuild", helper_source)
+        for forbidden_flag in (
+            "--nocheck", "--skipinteg", "--skippgpcheck",
+        ):
+            self.assertNotIn(forbidden_flag, helper_source)
+
         required = (
             "PACKAGE_NAME: moonlight-qt",
             "name: Build and validate unsigned Moonlight Qt",
-            "makepkg --noconfirm --cleanbuild",
+            helper_path,
             "moonlight-qt-debug",
-            "name: Download exact validated candidate",
+            "name: Receive verified package candidate",
             "name: Verify validated candidate",
             "name: Sign approved packages",
             "name: Send Pushover approval notification",
@@ -239,11 +274,25 @@ class WorkflowParityTests(unittest.TestCase):
             ROOT / ".github/workflows/publish-keepassxc.yml"
         ).read_text()
 
+        helper_path = "scripts/package-pipeline/build/makepkg-signed-source.sh"
+        self.assertIn(helper_path, source)
+        helper_source = (ROOT / helper_path).read_text()
+        self.assertIn("makepkg --noconfirm --cleanbuild", helper_source)
+        for forbidden_flag in (
+            "--nocheck", "--skipinteg", "--skippgpcheck",
+        ):
+            self.assertNotIn(forbidden_flag, helper_source)
+
+        self.assertIn(
+            "gpg --batch --import keys/pgp/*.asc",
+            helper_source,
+        )
+
         required = (
             "PACKAGE_NAME: keepassxc",
             "name: Build and validate unsigned KeePassXC",
-            "makepkg --noconfirm --cleanbuild",
-            "name: Download exact validated candidate",
+            helper_path,
+            "name: Receive verified package candidate",
             "name: Verify validated candidate",
             "name: Sign approved packages",
             "name: Send Pushover approval notification",
@@ -267,12 +316,26 @@ class WorkflowParityTests(unittest.TestCase):
             ROOT / ".github/workflows/publish-syncthing.yml"
         ).read_text()
 
+        helper_path = "scripts/package-pipeline/build/makepkg-signed-source.sh"
+        self.assertIn(helper_path, source)
+        helper_source = (ROOT / helper_path).read_text()
+        self.assertIn("makepkg --noconfirm --cleanbuild", helper_source)
+        for forbidden_flag in (
+            "--nocheck", "--skipinteg", "--skippgpcheck",
+        ):
+            self.assertNotIn(forbidden_flag, helper_source)
+
+        self.assertIn(
+            "gpg --batch --import keys/pgp/*.asc",
+            helper_source,
+        )
+
         required = (
             "PACKAGE_NAME: syncthing",
             "syncthing-discosrv",
             "syncthing-relaysrv",
-            "makepkg --noconfirm --cleanbuild",
-            "name: Download exact validated candidate",
+            helper_path,
+            "name: Receive verified package candidate",
             "name: Verify validated candidate",
             "name: Sign approved packages",
             "name: Send Pushover approval notification",
@@ -401,6 +464,10 @@ class WorkflowParityTests(unittest.TestCase):
         ).read_text()
         self.assertIn("report_upstream.py", discovery)
         self.assertIn("write-reviews:", discovery)
+        self.assertIn("Upload direct upstream report", discovery)
+        self.assertIn("Upload direct candidate review", discovery)
+        self.assertIn("artifact-ids: ${{ needs.discover.outputs.upstream_report_id }},${{ needs.discover.outputs.candidate_review_id }}", discovery)
+        self.assertIn("merge-multiple: true", discovery)
         for path in workflows.glob("*.yml"):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("-f publish=true", path.read_text())
@@ -430,6 +497,221 @@ class WorkflowParityTests(unittest.TestCase):
                 self.assertIn('echo "- Requested source:', shell)
                 self.assertEqual(shell.count("${SOURCE_REF}"), 1)
                 self.assertNotIn("${{ inputs.source_ref }}", shell)
+
+
+class StructuredTransportPolicyTests(unittest.TestCase):
+    UPLOAD = (
+        "actions/upload-artifact@"
+        "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    )
+
+    DOWNLOAD = (
+        "actions/download-artifact@"
+        "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+    )
+
+    OUTPUTS = {
+        "transport_ids":
+            "${{ steps.transport-bind.outputs.artifact_ids }}",
+        "transport_count":
+            "${{ steps.transport-prepare.outputs.count }}",
+        "transport_digest":
+            "${{ steps.transport-prepare.outputs.manifest_sha256 }}",
+        "transport_attempt":
+            "${{ steps.transport-prepare.outputs.producer_attempt }}",
+        "transport_version":
+            "${{ steps.transport-prepare.outputs.transport_version }}",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        from test_workflow_credentials import load_workflow
+        from test_composite_transport_policy import load_action
+
+        cls.documents = {
+            path.name: {
+                "filename": path.name,
+                "workflow": load_workflow(path.read_text()),
+                "upload": load_action("upload-candidate"),
+                "receive": load_action("receive-candidate"),
+            }
+            for path in sorted(
+                (ROOT / ".github/workflows").glob("publish-*.yml")
+            )
+        }
+
+    def verify_transport(self, document):
+        from test_composite_transport_policy import verify_structure
+        from test_composite_callers import verify_callers
+
+        filename = document["filename"]
+        workflow = document["workflow"]
+        upload = document["upload"]
+        receive = document["receive"]
+
+        self.assertEqual(workflow["cache-mode"], "none")
+
+        try:
+            verify_callers(filename, workflow)
+            verify_structure("upload-candidate", upload)
+            verify_structure("receive-candidate", receive)
+        except (ValueError, KeyError, TypeError) as error:
+            self.fail(str(error))
+
+        producer_steps = upload["runs"]["steps"]
+        consumer_steps = receive["runs"]["steps"]
+
+        prepare = producer_steps[0]
+        binding = producer_steps[-1]
+        guard = consumer_steps[0]
+        reconstruct = consumer_steps[-1]
+
+        self.assertEqual(prepare["id"], "transport-prepare")
+        self.assertEqual(binding["id"], "transport-bind")
+
+        self.assertIn("package_transport.py prepare", prepare["run"])
+        self.assertIn("transport_version=", prepare["run"])
+
+        self.assertEqual(
+            prepare["env"],
+            {
+                "TRANSPORT_FAMILY": "${{ inputs.family }}",
+                "TRANSPORT_VERSION": "${{ inputs.version }}",
+            },
+        )
+
+        self.assertIn('--family "$TRANSPORT_FAMILY"', prepare["run"])
+        self.assertIn('--version "$TRANSPORT_VERSION"', prepare["run"])
+
+        expected_env = {
+            "TRANSPORT_COUNT":
+                "${{ steps.transport-prepare.outputs.count }}",
+            "MANIFEST_ID":
+                "${{ steps.transport-manifest.outputs.artifact-id }}",
+        }
+
+        for slot in range(1, 7):
+            expected_env[f"SLOT_{slot}"] = (
+                "${{ steps.transport-slot-"
+                f"{slot}.outputs.artifact-id"
+                " }}"
+            )
+            self.assertIn(
+                f'--slot-{slot} "$SLOT_{slot}"',
+                binding["run"],
+            )
+
+        self.assertEqual(binding["env"], expected_env)
+        self.assertIn("package_transport.py bind", binding["run"])
+
+        expected_env = {
+            "TRANSPORT_FAMILY": "${{ inputs.family }}",
+            "TRANSPORT_IDS": "${{ inputs.artifact_ids }}",
+            "TRANSPORT_COUNT": "${{ inputs.count }}",
+            "TRANSPORT_DIGEST": "${{ inputs.manifest_sha256 }}",
+            "TRANSPORT_ATTEMPT": "${{ inputs.producer_attempt }}",
+            "TRANSPORT_VERSION": "${{ inputs.version }}",
+        }
+
+        self.assertEqual(guard["env"], expected_env)
+        self.assertEqual(reconstruct["env"], expected_env)
+
+        self.assertIn("verify_artifact_ids", guard["run"])
+        self.assertIn("validate_identity_values", guard["run"])
+        self.assertIn("package_transport.py receive", reconstruct["run"])
+
+        for argument in (
+            '--family "$TRANSPORT_FAMILY"',
+            '--version "$TRANSPORT_VERSION"',
+            '--attempt "$TRANSPORT_ATTEMPT"',
+            '--manifest-sha256 "$TRANSPORT_DIGEST"',
+            '--artifact-ids "$TRANSPORT_IDS"',
+            "--destination validated",
+        ):
+            self.assertIn(argument, reconstruct["run"])
+
+        for step in (prepare, binding, guard, reconstruct):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+
+    def test_all_publisher_transport_contracts(self):
+        self.assertTrue(self.documents)
+
+        for name, document in self.documents.items():
+            with self.subTest(workflow=name):
+                self.verify_transport(document)
+
+    def test_transport_policy_rejects_regressions(self):
+        import copy
+
+        original = self.documents["publish-thunar.yml"]
+
+        for mutation in (
+            "download-by-name",
+            "decompression-enabled",
+            "digest-warning",
+            "missing-slot",
+            "mutable-upload",
+            "archive-upload",
+            "unbound-attempt",
+            "ignored-bind-failure",
+            "ignored-receive-failure",
+            "unconditional-download",
+            "missing-guard",
+        ):
+            with self.subTest(mutation=mutation):
+                document = copy.deepcopy(original)
+
+                producer = document["upload"]["runs"]["steps"]
+                consumer = document["receive"]["runs"]["steps"]
+
+                download = consumer[1]
+                slot = producer[6]
+                binding = producer[-1]
+                reconstruct = consumer[-1]
+
+                if mutation == "download-by-name":
+                    download["with"]["name"] = "candidate"
+                    del download["with"]["artifact-ids"]
+
+                elif mutation == "decompression-enabled":
+                    download["with"]["skip-decompress"] = False
+
+                elif mutation == "digest-warning":
+                    download["with"]["digest-mismatch"] = "warn"
+
+                elif mutation == "missing-slot":
+                    producer.remove(slot)
+
+                elif mutation == "mutable-upload":
+                    slot["uses"] = "actions/upload-artifact@v7"
+
+                elif mutation == "archive-upload":
+                    slot["with"]["archive"] = True
+
+                elif mutation == "unbound-attempt":
+                    document["workflow"]["jobs"]["validate"]["outputs"][
+                        "transport_attempt"
+                    ] = "${{ github.run_attempt }}"
+
+                elif mutation == "ignored-bind-failure":
+                    binding["continue-on-error"] = True
+
+                elif mutation == "ignored-receive-failure":
+                    reconstruct["continue-on-error"] = True
+
+                elif mutation == "unconditional-download":
+                    download["if"] = "${{ always() }}"
+
+                elif mutation == "missing-guard":
+                    consumer.pop(0)
+
+                else:
+                    self.fail(mutation)
+
+                with self.assertRaises(AssertionError):
+                    self.verify_transport(document)
+
 
 if __name__ == "__main__":
     unittest.main()

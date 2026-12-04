@@ -38,6 +38,13 @@ jobs:
     container:
       image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
 
+    outputs:
+      transport_ids: ${{ steps.direct-transport.outputs.artifact_ids }}
+      transport_count: ${{ steps.direct-transport.outputs.count }}
+      transport_digest: ${{ steps.direct-transport.outputs.manifest_sha256 }}
+      transport_attempt: ${{ steps.direct-transport.outputs.producer_attempt }}
+      transport_version: ${{ steps.direct-transport.outputs.transport_version }}
+
     defaults:
       run:
         shell: bash
@@ -167,29 +174,7 @@ jobs:
             LOGNAME=builduser \
             PATH=/usr/bin:/bin \
             LANG=C.UTF-8 \
-            bash -euo pipefail -c '
-              test "$(id -u)" -ne 0
-
-              for protected in \
-                "$1" "$1/.git" "$1/.github" \
-                "$1/arch" "$1/scripts" "$1/source" \
-                "$1/source/noctalia" "$1/build" \
-                "$1/build/noctalia-custom" \
-                "$1/candidate" "$1/evidence"
-              do
-                test -d "$protected"
-                test ! -w "$protected"
-              done
-
-              test ! -w "$1/arch/noctalia-custom/PKGBUILD.in"
-              test ! -w "$1/scripts/package-pipeline/generated_recipe_metadata.py"
-              test -w "$2"
-
-              cd "$2"
-              git checkout --detach "$3"
-              test "$(git rev-parse HEAD)" = "$3"
-              test -z "$(git status --porcelain)"
-            ' _ "$GITHUB_WORKSPACE" \
+            bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/noctalia-custom-create-build-user-1.sh" "$GITHUB_WORKSPACE" \
               "$GITHUB_WORKSPACE/build/noctalia-validation" \
               "$SOURCE_SHA"
 
@@ -304,11 +289,7 @@ jobs:
             LOGNAME=builduser \
             PATH=/usr/bin:/bin \
             LANG=C.UTF-8 \
-            bash -e -o pipefail -c '
-              test "$(id -u)" -ne 0
-              cd "$1"
-              makepkg --printsrcinfo
-            ' _ "$GITHUB_WORKSPACE/build/noctalia-custom" \
+            bash -e -o pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/noctalia-custom-preflight-package-metadata-1.sh" "$GITHUB_WORKSPACE/build/noctalia-custom" \
             > "$metadata"
 
           test -s "$metadata"
@@ -332,18 +313,7 @@ jobs:
             LOGNAME=builduser \
             PATH=/usr/bin:/bin \
             LANG=C.UTF-8 \
-            bash -euo pipefail -c '
-              test "$(id -u)" -ne 0
-              test -w "$1"
-              test -w "$1/PKGBUILD"
-              test ! -w "$2"
-              test ! -w "$2/build"
-              test ! -w "$2/source/noctalia"
-              test ! -w "$2/evidence"
-              test ! -w "$2/candidate"
-              cd "$1"
-              makepkg --noconfirm --clean --cleanbuild
-            ' _ "$GITHUB_WORKSPACE/build/noctalia-custom" \
+            bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/noctalia-custom-build-pacman-package-1.sh" "$GITHUB_WORKSPACE/build/noctalia-custom" \
               "$GITHUB_WORKSPACE"
 
       - name: Inspect candidate package
@@ -481,15 +451,7 @@ jobs:
             LOGNAME=builduser \
             PATH=/usr/bin:/bin \
             LANG=C.UTF-8 \
-            bash -euo pipefail -c '
-              test "$(id -u)" -ne 0
-              cd "$1"
-              test "$(git rev-parse HEAD)" = "$2"
-              test -z "$(git status --porcelain)"
-              just build
-              just test debug --print-errorlogs
-              just lint
-            ' _ "$GITHUB_WORKSPACE/build/noctalia-validation" \
+            bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/noctalia-custom-build-test-and-lint-source-1.sh" "$GITHUB_WORKSPACE/build/noctalia-validation" \
               "$SOURCE_SHA"
 
       - name: Candidate summary
@@ -528,10 +490,17 @@ jobs:
             echo '**READY FOR HUMAN SIGNING APPROVAL**'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload verified package candidate
+        id: direct-transport
+        uses: ./scripts/package-pipeline/actions/upload-candidate
+        with:
+          family: noctalia-custom
+          version: ${{ env.PKGVER }}-2
+
       - name: Upload unsigned candidate and evidence
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: noctalia-custom-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
@@ -625,11 +594,15 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - name: Download exact validated candidate
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Receive verified package candidate
+        uses: ./scripts/package-pipeline/actions/receive-candidate
         with:
-          name: noctalia-custom-${{ github.run_id }}-${{ github.run_attempt }}-candidate
-          path: validated
+          family: noctalia-custom
+          version: ${{ needs.validate.outputs.transport_version }}
+          artifact_ids: ${{ needs.validate.outputs.transport_ids }}
+          count: ${{ needs.validate.outputs.transport_count }}
+          manifest_sha256: ${{ needs.validate.outputs.transport_digest }}
+          producer_attempt: ${{ needs.validate.outputs.transport_attempt }}
 
       - name: Verify validated candidate
         run: |

@@ -127,7 +127,7 @@ class MousepadPackageTests(unittest.TestCase):
 
         for marker in (
             "name: Build and validate unsigned Mousepad",
-            "makepkg --noconfirm --cleanbuild",
+            "scripts/package-pipeline/build/makepkg-cleanbuild.sh",
             "name: arch-repo-publish",
             "inputs.publish == true",
             "mousepad-debug",
@@ -147,6 +147,14 @@ class MousepadPackageTests(unittest.TestCase):
             "gh release delete-asset",
         ):
             self.assertNotIn(forbidden, workflow)
+
+        helper = (
+            ROOT / "scripts/package-pipeline/build/makepkg-cleanbuild.sh"
+        ).read_text()
+        self.assertIn(
+            "makepkg --noconfirm --cleanbuild",
+            helper,
+        )
 
     def test_reconciliation_registration(self):
         workflow = (

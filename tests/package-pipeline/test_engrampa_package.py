@@ -606,10 +606,7 @@ class EngrampaTests(unittest.TestCase):
             "queue: max",
             "retention-days: 7",
             "default: false",
-            "makepkg --noconfirm --cleanbuild --nobuild",
-            "makepkg --noconfirm --noextract",
-            "rev-parse HEAD:mate-submodules",
-            'test "$actual_submodule" = "$expected_submodule"',
+            "scripts/package-pipeline/build/engrampa-build-as-unprivileged-user-2.sh",
             "assemble-repository.sh",
             "publish-repository.sh",
             "engrampa-debug",
@@ -622,6 +619,17 @@ class EngrampaTests(unittest.TestCase):
                 self.assertIn(path, workflow)
 
         self.assertNotIn("mousepad", workflow.lower())
+
+        helper = (ROOT / "scripts/package-pipeline/build/engrampa-build-as-unprivileged-user-2.sh").read_text()
+
+        for marker in (
+            "makepkg --noconfirm --cleanbuild --nobuild",
+            "makepkg --noconfirm --noextract",
+            "rev-parse HEAD:mate-submodules",
+            'test "$actual_submodule" = "$expected_submodule"',
+        ):
+            with self.subTest(build_helper_marker=marker):
+                self.assertIn(marker, helper)
 
     def test_workflow_registration(self):
         directory = ROOT / ".github/workflows"
@@ -729,20 +737,25 @@ class SubmoduleVerificationTests(unittest.TestCase):
 
         self.git(self.parent, "tag", "v1.28.5")
 
-        # Execute the actual verification block from the publisher,
+        # Execute the actual shared build verification program,
         # excluding makepkg itself.
-        workflow = PUBLISHER.read_text()
+        self.assertIn(
+            "scripts/package-pipeline/build/engrampa-build-as-unprivileged-user-2.sh",
+            PUBLISHER.read_text(),
+        )
 
-        start_marker = '              parent="src/engrampa"\n'
-        end_marker = '              makepkg --noconfirm --noextract\n'
+        helper = (ROOT / "scripts/package-pipeline/build/engrampa-build-as-unprivileged-user-2.sh").read_text()
 
-        self.assertEqual(workflow.count(start_marker), 1)
-        self.assertEqual(workflow.count(end_marker), 1)
+        start_marker = 'parent="src/engrampa"\n'
+        end_marker = 'makepkg --noconfirm --noextract\n'
 
-        start = workflow.index(start_marker)
-        end = workflow.index(end_marker, start)
+        self.assertEqual(helper.count(start_marker), 1)
+        self.assertEqual(helper.count(end_marker), 1)
 
-        self.script = workflow[start:end]
+        start = helper.index(start_marker)
+        end = helper.index(end_marker, start)
+
+        self.script = helper[start:end]
 
     def verify_checkout(self):
         return subprocess.run(

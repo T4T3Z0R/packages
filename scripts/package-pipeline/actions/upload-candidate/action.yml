@@ -1,0 +1,144 @@
+name: Upload verified package candidate
+description: Prepare and upload bounded immutable package artifacts
+
+inputs:
+  family:
+    description: Registered package family
+    required: true
+  version:
+    description: Package version and release
+    required: true
+
+outputs:
+  artifact_ids:
+    description: Exact immutable artifact identities
+    value: ${{ steps.transport-bind.outputs.artifact_ids }}
+  count:
+    description: Number of package artifacts
+    value: ${{ steps.transport-prepare.outputs.count }}
+  manifest_sha256:
+    description: Transport manifest digest
+    value: ${{ steps.transport-prepare.outputs.manifest_sha256 }}
+  producer_attempt:
+    description: Producer workflow attempt
+    value: ${{ steps.transport-prepare.outputs.producer_attempt }}
+  transport_version:
+    description: Package version and release
+    value: ${{ steps.transport-prepare.outputs.transport_version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare direct package transport
+      id: transport-prepare
+      shell: bash
+      env:
+        TRANSPORT_FAMILY: ${{ inputs.family }}
+        TRANSPORT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        python3 -B scripts/package-pipeline/package_transport.py prepare \
+          --family "$TRANSPORT_FAMILY" \
+          --version "$TRANSPORT_VERSION" \
+          --run "$GITHUB_RUN_ID" \
+          --attempt "$GITHUB_RUN_ATTEMPT" \
+          --candidate candidate \
+          --evidence evidence \
+          --destination "$RUNNER_TEMP/package-direct"
+
+        echo "transport_version=$TRANSPORT_VERSION" >> "$GITHUB_OUTPUT"
+
+    - name: Upload direct package slot 1
+      id: transport-slot-1
+      if: ${{ fromJSON(steps.transport-prepare.outputs.count) >= 1 }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        archive: false
+        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-1.pkg.tar.zst
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload direct package slot 2
+      id: transport-slot-2
+      if: ${{ fromJSON(steps.transport-prepare.outputs.count) >= 2 }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        archive: false
+        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-2.pkg.tar.zst
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload direct package slot 3
+      id: transport-slot-3
+      if: ${{ fromJSON(steps.transport-prepare.outputs.count) >= 3 }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        archive: false
+        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-3.pkg.tar.zst
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload direct package slot 4
+      id: transport-slot-4
+      if: ${{ fromJSON(steps.transport-prepare.outputs.count) >= 4 }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        archive: false
+        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-4.pkg.tar.zst
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload direct package slot 5
+      id: transport-slot-5
+      if: ${{ fromJSON(steps.transport-prepare.outputs.count) >= 5 }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        archive: false
+        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-5.pkg.tar.zst
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload direct package slot 6
+      id: transport-slot-6
+      if: ${{ fromJSON(steps.transport-prepare.outputs.count) >= 6 }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        archive: false
+        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-6.pkg.tar.zst
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Upload direct transport manifest
+      id: transport-manifest
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        archive: false
+        path: ${{ runner.temp }}/package-direct/${{ steps.transport-prepare.outputs.prefix }}-manifest.json
+        if-no-files-found: error
+        retention-days: 7
+
+    - name: Bind exact direct artifact identities
+      id: transport-bind
+      shell: bash
+      env:
+        TRANSPORT_COUNT: ${{ steps.transport-prepare.outputs.count }}
+        SLOT_1: ${{ steps.transport-slot-1.outputs.artifact-id }}
+        SLOT_2: ${{ steps.transport-slot-2.outputs.artifact-id }}
+        SLOT_3: ${{ steps.transport-slot-3.outputs.artifact-id }}
+        SLOT_4: ${{ steps.transport-slot-4.outputs.artifact-id }}
+        SLOT_5: ${{ steps.transport-slot-5.outputs.artifact-id }}
+        SLOT_6: ${{ steps.transport-slot-6.outputs.artifact-id }}
+        MANIFEST_ID: ${{ steps.transport-manifest.outputs.artifact-id }}
+      run: |
+        set -euo pipefail
+
+        python3 -B scripts/package-pipeline/package_transport.py bind \
+          --count "$TRANSPORT_COUNT" \
+          --slot-1 "$SLOT_1" \
+          --slot-2 "$SLOT_2" \
+          --slot-3 "$SLOT_3" \
+          --slot-4 "$SLOT_4" \
+          --slot-5 "$SLOT_5" \
+          --slot-6 "$SLOT_6" \
+          --manifest-id "$MANIFEST_ID"

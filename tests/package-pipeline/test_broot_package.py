@@ -203,7 +203,7 @@ class BrootPackageTests(unittest.TestCase):
 
         for marker in (
             "name: Build and validate unsigned Broot",
-            "makepkg --noconfirm --cleanbuild",
+            "scripts/package-pipeline/build/makepkg-cleanbuild.sh",
             "name: arch-repo-publish",
             "inputs.publish == true",
             "broot-debug",
@@ -228,6 +228,14 @@ class BrootPackageTests(unittest.TestCase):
         ).read_text()
 
         self.assertIn("      - Publish Broot\n", reconcile)
+
+        helper = (
+            ROOT / "scripts/package-pipeline/build/makepkg-cleanbuild.sh"
+        ).read_text()
+        self.assertIn(
+            "makepkg --noconfirm --cleanbuild",
+            helper,
+        )
 
     def test_retention_policy(self):
         policy = json.loads(
