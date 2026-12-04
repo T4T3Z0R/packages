@@ -1,100 +1,12 @@
-name: Test shared package pipeline
+name: Qualify native package transport
 
 on:
   workflow_dispatch:
     inputs:
       expected_revision:
-        description: Exact commit requiring pipeline validation
+        description: Exact qualification commit
         required: true
         type: string
-  push:
-    branches:
-      - feature/shared-package-pipeline
-      - feature/shared-noctalia-custom
-      - feature/shared-gameshell
-      - feature/unified-release-lifecycle
-      - fix/fixed-recipe-source-selection
-      - feature/moonlight-qt
-      - feature/yazi-package
-      - feature/broot-package
-      - feature/thunar-package
-      - feature/mousepad-package
-      - feature/engrampa-package
-    paths:
-      - "scripts/package-pipeline/**"
-      - "tests/package-pipeline/**"
-      - "arch/packages/**"
-      - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
-      - ".github/workflows/package-validation-controller.yml"
-      - ".github/workflows/review-package-candidate-approval.yml"
-      - ".github/workflows/check-package-upstream.yml"
-      - ".github/workflows/create-package-candidate-review.yml"
-      - ".github/workflows/reconcile-package-candidates.yml"
-      - ".github/workflows/publish-noctalia-greeter.yml"
-      - ".github/workflows/publish-noctalia-custom.yml"
-      - ".github/workflows/publish-gameshell.yml"
-      - ".github/workflows/publish-wezterm.yml"
-      - ".github/workflows/publish-moonlight-qt.yml"
-      - ".github/workflows/publish-yazi.yml"
-      - ".github/workflows/publish-broot.yml"
-      - ".github/workflows/publish-thunar.yml"
-      - ".github/workflows/publish-mousepad.yml"
-      - ".github/workflows/publish-engrampa.yml"
-      - ".github/workflows/publish-ghostty.yml"
-      - ".github/workflows/publish-keepassxc.yml"
-      - ".github/workflows/publish-syncthing.yml"
-      - "arch/ghostty/**"
-      - "arch/gameshell/**"
-      - "arch/keepassxc/**"
-      - "arch/noctalia-custom/**"
-      - "arch/noctalia-greeter-t4t3z0r/**"
-      - "arch/syncthing/**"
-      - "arch/wezterm/**"
-      - "arch/moonlight-qt/**"
-      - "arch/yazi/**"
-      - "arch/broot/**"
-      - "arch/thunar/**"
-      - "arch/mousepad/**"
-      - "arch/engrampa/**"
-  pull_request:
-    paths:
-      - "scripts/package-pipeline/**"
-      - "tests/package-pipeline/**"
-      - "arch/packages/**"
-      - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
-      - ".github/workflows/package-validation-controller.yml"
-      - ".github/workflows/review-package-candidate-approval.yml"
-      - ".github/workflows/check-package-upstream.yml"
-      - ".github/workflows/create-package-candidate-review.yml"
-      - ".github/workflows/reconcile-package-candidates.yml"
-      - ".github/workflows/publish-noctalia-greeter.yml"
-      - ".github/workflows/publish-noctalia-custom.yml"
-      - ".github/workflows/publish-gameshell.yml"
-      - ".github/workflows/publish-wezterm.yml"
-      - ".github/workflows/publish-moonlight-qt.yml"
-      - ".github/workflows/publish-yazi.yml"
-      - ".github/workflows/publish-broot.yml"
-      - ".github/workflows/publish-thunar.yml"
-      - ".github/workflows/publish-mousepad.yml"
-      - ".github/workflows/publish-engrampa.yml"
-      - ".github/workflows/publish-ghostty.yml"
-      - ".github/workflows/publish-keepassxc.yml"
-      - ".github/workflows/publish-syncthing.yml"
-      - "arch/ghostty/**"
-      - "arch/gameshell/**"
-      - "arch/keepassxc/**"
-      - "arch/noctalia-custom/**"
-      - "arch/noctalia-greeter-t4t3z0r/**"
-      - "arch/syncthing/**"
-      - "arch/wezterm/**"
-      - "arch/moonlight-qt/**"
-      - "arch/yazi/**"
-      - "arch/broot/**"
-      - "arch/thunar/**"
-      - "arch/mousepad/**"
-      - "arch/engrampa/**"
 
 permissions:
   contents: read
@@ -102,442 +14,688 @@ permissions:
 cache-mode: none
 
 jobs:
-  validate:
-    name: Validate package pipeline
+  produce-thunar:
     runs-on: ubuntu-latest
-
     container:
       image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
-
+    outputs:
+      artifact_ids: ${{ steps.transport.outputs.artifact_ids }}
+      count: ${{ steps.transport.outputs.count }}
+      manifest_sha256: ${{ steps.transport.outputs.manifest_sha256 }}
+      producer_attempt: ${{ steps.transport.outputs.producer_attempt }}
+      transport_version: ${{ steps.transport.outputs.transport_version }}
+      checksums: ${{ steps.fixture.outputs.checksums }}
     steps:
-      - name: Verify dispatched revision
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify qualification identity
+        shell: bash
         env:
           EXPECTED_REVISION: ${{ inputs.expected_revision }}
-        shell: bash
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
+          test "$GITHUB_REF" = refs/heads/qualification/w01-d6-direct-transport
           [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
-      - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-yaml actionlint shellcheck
+      - name: Install qualification tooling
+        run: pacman -Syu --noconfirm --needed python bash git base-devel libarchive zstd
 
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Checkout exact qualification source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify package tooling
+      - name: Verify checkout and reviewed actions
+        shell: bash
         run: |
-          set -eu
-          for tool in bash python git gpg bsdtar zstd repo-add repo-remove makepkg diff; do
-            command -v "$tool" >/dev/null
-            echo "PASS: $tool"
-          done
-
-          # The Arch container and checkout can have different owners.
-          # Trust only this workflow's checkout, not every repository.
+          set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git -C "$GITHUB_WORKSPACE" rev-parse --is-inside-work-tree >/dev/null
-
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sha256sum --strict -c <<'SUMS'
+          1e36e654a16ded582e0f2aecd40153c1f57eccd24b1929cac66b5957484a9d36  scripts/package-pipeline/actions/receive-candidate/action.yml
+          9a82f048c61713c1f5ebeb7388b13c61d672969c38c3f07e5b384d2d83546e6f  scripts/package-pipeline/actions/upload-candidate/action.yml
+          SUMS
 
-      - name: Verify workflow checkout credential policy
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_workflow_credentials.py' -v
-
-      - name: Validate workflow syntax and shell
-        run: |
-          set -euo pipefail
-          actionlint \
-            -ignore 'unexpected key "cache-mode" for "workflow" section' \
-            -ignore 'unexpected key "queue" for "concurrency" section' \
-            .github/workflows/*.yml
-          python -m unittest discover -s tests/package-pipeline -p 'test_actionlint_compatibility.py' -v
-
-      - name: Validate extracted build programs
-        run: |
-          set -euo pipefail
-          for script in scripts/package-pipeline/build/*.sh; do
-            bash -n "$script"
-            shellcheck -x "$script"
-          done
-
-      - name: Verify shell syntax
-        run: bash -n scripts/package-pipeline/assemble-repository.sh scripts/package-pipeline/publish-repository.sh
-
-      - name: Verify shared composite callers
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_composite_callers.py' -v
-
-      - name: Verify shared composite transport policy
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_composite_transport_policy.py' -v
-
-      - name: Verify shared build fingerprint coverage
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_shared_build_fingerprint.py' -v
-
-      - name: Verify shared builder native boundaries
+      - name: Build controlled native package archives
+        id: fixture
+        shell: bash
         env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          bash -n tests/package-pipeline/test_shared_builder_native.sh
-          shellcheck tests/package-pipeline/test_shared_builder_native.sh
-          bash tests/package-pipeline/test_shared_builder_native.sh "$GITHUB_WORKSPACE"
-
-      - name: Validate manifest
-        run: python scripts/package-pipeline/validate_manifest.py
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_package_transport.py" -v
-
-      - name: Validate release policies and candidate decisions
-        run: |
-          set -euo pipefail
-          command -v vercmp
-          python scripts/package-pipeline/validate_manifest.py
-          python -m unittest discover -s tests/package-pipeline -p 'test_manifest.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_release_candidates.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_discovery.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_checker.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_report.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_package_selection.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_package_release_contract.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_seven_package_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_package_fingerprint.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_validation_ledger.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_github_validation_history.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_evaluate_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_review.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_approval_event.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_selection_handoff.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_selection_pr_writer.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_behavior.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_selection.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_metadata.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_generated_recipe_metadata.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_generated_recipe_workflows.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_native_dependency_metadata.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_build_workspace_boundary.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_gameshell_archive_intake.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_merged_selection_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_dispatch_unsigned_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_policy.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_issue_state.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_reconcile_candidate_publication.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_close_published_candidates.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_github_candidate_issues.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_create_candidate_issue.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_github_candidate_writer.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_run_candidate_reviews.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_select_candidate_write.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_write_workflow.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_write.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_batch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_workflow.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_verify_scheduled_snapshot.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_state.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_reader.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_receipt.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_io.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_notification_workflow.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_source_contract.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_yazi_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_broot_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_xfce_source.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_thunar_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_mousepad_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_engrampa_package.py' -v
-          for package in ghostty keepassxc syncthing wezterm moonlight-qt yazi broot thunar mousepad engrampa; do
-            python scripts/package-pipeline/verify_source_contract.py --package "$package"
-          done
-
-      - name: Verify native fixed-recipe metadata parity
+          FAMILY: thunar
+          COUNT: "1"
         run: |
           set -euo pipefail
 
-          command -v makepkg
-          command -v vercmp
-          command -v curl
-          command -v runuser
+          test "$(id -u)" -eq 0
+          test ! -e candidate
+          test ! -e evidence
 
-          scratch="$(mktemp -d)"
-          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -m 700 candidate evidence
 
-          useradd --create-home metadata-test
+          fixture="$(mktemp -d "$RUNNER_TEMP/native-build.XXXXXXXX")"
+          chmod 755 "$fixture"
 
-          chmod 0711 "$scratch"
-          install -d -m 0755 "$scratch/input"
+          if id builder >/dev/null 2>&1; then
+              echo 'FAIL: Unexpected existing builder account.'
+              exit 1
+          fi
 
-          install -m 0644 \
-            scripts/package-pipeline/fixed_recipe_metadata.py \
-            scripts/package-pipeline/fixed_recipe_selection.py \
-            scripts/package-pipeline/verify_source_contract.py \
-            scripts/package-pipeline/resolve_candidate.py \
-            scripts/package-pipeline/xfce_source.py \
-            scripts/package-pipeline/mate_source.py \
-            "$scratch/input/"
+          useradd --create-home --user-group builder
 
-          python3 - "$scratch/input" <<'PYTHON'
-          import json
-          import re
+          cleanup() {
+              local status=$?
+              trap - EXIT
+
+              if ! userdel -r builder; then
+                  status=1
+              fi
+
+              if ! rm -rf -- "$fixture"; then
+                  status=1
+              fi
+
+              exit "$status"
+          }
+
+          trap cleanup EXIT
+
+          names="$(python3 -B - "$FAMILY" "$COUNT" <<'PY_NAMES'
           import sys
-          from pathlib import Path
+          sys.path.insert(0, "scripts/package-pipeline")
+          from package_release_contract import output_contract
 
-          output = Path(sys.argv[1])
+          family, count = sys.argv[1:]
+          contract = output_contract(family)
 
-          manifest = json.loads(
-              Path("arch/packages/manifest.json").read_text()
-          )
+          names = contract.required + contract.optional
+          selected = names[:int(count)]
 
-          expected = {}
+          assert len(selected) == int(count)
+          assert set(contract.required) <= set(selected)
+          assert contract.architecture == "x86_64"
 
-          for package in (
-              "ghostty", "keepassxc", "syncthing", "wezterm",
-              "moonlight-qt", "yazi", "broot", "thunar", "mousepad",
-              "engrampa",
-          ):
-              config = manifest["packages"][package]
-              source = Path(config["recipe"]).read_text()
+          print("\n".join(selected))
+          PY_NAMES
+          )"
 
-              version = re.findall(
-                  r"^pkgver=([^\s]+)$",
-                  source,
-                  re.MULTILINE,
-              )
+          while IFS= read -r package; do
+              [[ "$package" =~ ^[a-z0-9-]+$ ]]
 
-              assert len(version) == 1, package
+              directory="$fixture/$package"
+              install -d -m 755 -o builder -g builder "$directory"
 
-              expected[package] = {
-                  "candidate": config["source_ref"],
-                  "pkgver": version[0],
-              }
+              cat > "$directory/PKGBUILD" <<RECIPE
+          pkgname=$package
+          pkgver=1.0
+          pkgrel=1
+          pkgdesc='Controlled native transport qualification fixture'
+          arch=('x86_64')
+          license=('MIT')
+          options=('!debug' '!strip')
 
-              if package != "wezterm":
-                  if package == "engrampa":
-                      algorithm = "b2"
-                      digest = re.findall(
-                          r"^b2sums=\(\n  ([0-9a-f]{128})\n"
-                          r"  SKIP\n  [0-9a-f]{128}\n\)$",
-                          source,
-                          re.MULTILINE,
-                      )
-                  else:
-                      algorithm = (
-                          "sha512" if package == "moonlight-qt"
-                          else "sha256"
-                      )
-                      length = 128 if algorithm == "sha512" else 64
-                      digest = re.findall(
-                          rf"^{algorithm}sums=\('([0-9a-f]{{{length}}})'",
-                          source,
-                          re.MULTILINE,
-                      )
-                  assert len(digest) == 1, package
-                  expected[package]["algorithm"] = algorithm
-                  expected[package]["checksum"] = digest[0]
+          package() {
+              install -d "\$pkgdir/usr/share/w01-qualification"
+              printf '%s\n' '$package' > "\$pkgdir/usr/share/w01-qualification/$package"
+          }
+          RECIPE
 
-          (output / "expected.json").write_text(
-              json.dumps(expected)
-          )
-          (output / "manifest.json").write_text(
-              json.dumps(manifest)
-          )
-          PYTHON
+              chmod 644 "$directory/PKGBUILD"
 
-          chmod 0644 "$scratch/input/"*.json
+              runuser -u builder -- bash -s -- "$directory" <<'BUILD'
+          set -euo pipefail
+          cd "$1"
+          makepkg --noconfirm --cleanbuild
+          BUILD
+
+              filename="$package-1.0-1-x86_64.pkg.tar.zst"
+
+              test -f "$directory/$filename"
+              test ! -L "$directory/$filename"
+
+              install -m 600 -- "$directory/$filename" "candidate/$filename"
+
+              bsdtar -tf "candidate/$filename" > "$fixture/archive-members"
+              grep -Fx .PKGINFO "$fixture/archive-members"
+
+              bsdtar -xOf "candidate/$filename" .PKGINFO > "$fixture/metadata"
+              grep -Fx "pkgname = $package" "$fixture/metadata"
+              grep -Fx 'pkgver = 1.0-1' "$fixture/metadata"
+
+              printf '%s\n' "$filename" >> evidence/package-names.txt
+
+              echo "PASS: Native package archive: $filename"
+          done <<< "$names"
+
+          test "$(wc -l < evidence/package-names.txt)" -eq "$COUNT"
 
           (
-            cd /home/metadata-test
+              cd candidate
+              sha256sum -- *.pkg.tar.zst > ../evidence/package-SHA256SUMS
+              sha256sum --check --strict ../evidence/package-SHA256SUMS
+          )
 
-            runuser -u metadata-test -- \
-              env -i \
-              HOME=/home/metadata-test \
-              USER=metadata-test \
-              LOGNAME=metadata-test \
-              PATH=/usr/bin:/bin \
-              LANG=C.UTF-8 \
-              PYTHONPATH="$scratch/input" \
-              python3 - "$scratch/input" <<'PYTHON'
+          receipt="$(python3 -B - <<'PY_RECEIPT'
           import json
-          import sys
+          from pathlib import Path
+          import hashlib
+
+          files = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(Path("candidate").iterdir())
+          }
+
+          print(json.dumps(files, sort_keys=True, separators=(",", ":")))
+          PY_RECEIPT
+          )"
+
+          printf 'checksums=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
+
+          printf 'Unrelated artifact for %s\n' "$FAMILY" \
+              > "$RUNNER_TEMP/unrelated-$FAMILY-$GITHUB_RUN_ATTEMPT.txt"
+
+          echo "PASS: Exactly $COUNT native package files prepared."
+
+      - name: Upload unrelated artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ runner.temp }}/unrelated-thunar-${{ github.run_attempt }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Execute original shared producer
+        id: transport
+        uses: ./scripts/package-pipeline/actions/upload-candidate
+        with:
+          family: thunar
+          version: "1.0-1"
+
+  receive-thunar:
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+    needs: produce-thunar
+    steps:
+      - name: Verify qualification identity
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
+          test "$GITHUB_REF" = refs/heads/qualification/w01-d6-direct-transport
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED_REVISION"
+
+      - name: Install qualification tooling
+        run: pacman -Syu --noconfirm --needed python bash git base-devel libarchive zstd
+
+      - name: Checkout exact qualification source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checkout and reviewed actions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sha256sum --strict -c <<'SUMS'
+          1e36e654a16ded582e0f2aecd40153c1f57eccd24b1929cac66b5957484a9d36  scripts/package-pipeline/actions/receive-candidate/action.yml
+          9a82f048c61713c1f5ebeb7388b13c61d672969c38c3f07e5b384d2d83546e6f  scripts/package-pipeline/actions/upload-candidate/action.yml
+          SUMS
+
+      - name: Execute original shared receiver
+        uses: ./scripts/package-pipeline/actions/receive-candidate
+        with:
+          family: thunar
+          version: ${{ needs.produce-thunar.outputs.transport_version }}
+          artifact_ids: ${{ needs.produce-thunar.outputs.artifact_ids }}
+          count: ${{ needs.produce-thunar.outputs.count }}
+          manifest_sha256: ${{ needs.produce-thunar.outputs.manifest_sha256 }}
+          producer_attempt: ${{ needs.produce-thunar.outputs.producer_attempt }}
+
+      - name: Independently verify reconstructed package bytes
+        shell: bash
+        env:
+          EXPECTED_COUNT: "1"
+          EXPECTED_CHECKSUMS: ${{ needs.produce-thunar.outputs.checksums }}
+          ARTIFACT_IDS: ${{ needs.produce-thunar.outputs.artifact_ids }}
+          PRODUCER_ATTEMPT: ${{ needs.produce-thunar.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+
+          python3 -B - <<'PY_VERIFY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import subprocess
           from pathlib import Path
 
-          from fixed_recipe_metadata import (
-              archive_checksum,
-              keepassxc_checksum,
-              thunar_checksum,
-              mousepad_checksum,
-              engrampa_checksum,
-              wezterm_version,
+          expected = json.loads(os.environ["EXPECTED_CHECKSUMS"])
+          count = int(os.environ["EXPECTED_COUNT"])
+
+          assert len(expected) == count
+
+          root = Path("validated")
+          candidate = root / "candidate"
+          evidence = root / "evidence"
+
+          assert {path.name for path in root.iterdir()} == {
+              "candidate", "evidence"
+          }
+
+          assert {path.name for path in candidate.iterdir()} == set(expected)
+
+          assert {path.name for path in evidence.iterdir()} == {
+              "package-names.txt", "package-SHA256SUMS"
+          }
+
+          for directory in (root, candidate, evidence):
+              info = directory.lstat()
+              assert stat.S_ISDIR(info.st_mode)
+              assert info.st_uid == os.geteuid()
+              assert stat.S_IMODE(info.st_mode) == 0o700
+
+          for name, digest in expected.items():
+              path = candidate / name
+              info = path.lstat()
+
+              assert stat.S_ISREG(info.st_mode)
+              assert info.st_nlink == 1
+              assert info.st_uid == os.geteuid()
+              assert stat.S_IMODE(info.st_mode) == 0o600
+
+              assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+
+              members = subprocess.check_output(
+                  ["bsdtar", "-tf", str(path)], text=True
+              ).splitlines()
+
+              assert ".PKGINFO" in members
+
+              print(f"PASS: Native archive bytes and mode: {name}")
+
+          names = (evidence / "package-names.txt").read_text().splitlines()
+          assert len(names) == count
+          assert set(names) == set(expected)
+
+          checksum_lines = (
+              evidence / "package-SHA256SUMS"
+          ).read_text().splitlines()
+
+          assert len(checksum_lines) == count
+
+          assert {
+              line.split("  ", 1)[1]: line.split("  ", 1)[0]
+              for line in checksum_lines
+          } == expected
+
+          direct = Path(os.environ["RUNNER_TEMP"]) / "package-direct"
+          assert len(list(direct.iterdir())) == count + 1
+
+          assert not any(
+              path.name.startswith("unrelated-")
+              for path in direct.iterdir()
           )
 
-          import xfce_source
-          import mate_source
-          from resolve_candidate import decide
+          ids = os.environ["ARTIFACT_IDS"].split(",")
+          assert len(ids) == count + 1
+          assert len(set(ids)) == len(ids)
 
-          for candidate, status in (
-              ("thunar-4.20.11", "update"),
-              ("thunar-4.22.0", "update"),
-              ("thunar-4.20.9", "blocked"),
-              ("thunar-4.20.10", "unchanged"),
-          ):
-              result = decide(
-                  xfce_source.POLICY,
-                  "thunar-4.20.10",
-                  candidate,
-              )
-              assert result["status"] == status, result
+          producer_attempt = int(os.environ["PRODUCER_ATTEMPT"])
+          consumer_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
 
-          print("PASS: XFCE native version comparison", flush=True)
+          assert 1 <= producer_attempt <= consumer_attempt
 
-          for candidate, status in (
-              ("v1.28.6", "update"),
-              ("v1.30.0", "update"),
-              ("v1.28.4", "blocked"),
-              ("v1.28.5", "unchanged"),
-          ):
-              result = decide(
-                  mate_source.POLICY,
-                  "v1.28.5",
-                  candidate,
-              )
-              assert result["status"] == status, result
+          print("Producer attempt:", producer_attempt)
+          print("Consumer attempt:", consumer_attempt)
+          print("Exact immutable artifact IDs:", ",".join(ids))
+          print(f"PASS: {count} package archives and one manifest received.")
+          PY_VERIFY
 
-          print("PASS: MATE native version comparison", flush=True)
+  produce-syncthing:
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+    outputs:
+      artifact_ids: ${{ steps.transport.outputs.artifact_ids }}
+      count: ${{ steps.transport.outputs.count }}
+      manifest_sha256: ${{ steps.transport.outputs.manifest_sha256 }}
+      producer_attempt: ${{ steps.transport.outputs.producer_attempt }}
+      transport_version: ${{ steps.transport.outputs.transport_version }}
+      checksums: ${{ steps.fixture.outputs.checksums }}
+    steps:
+      - name: Verify qualification identity
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
+          test "$GITHUB_REF" = refs/heads/qualification/w01-d6-direct-transport
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
-          root = Path(sys.argv[1])
-          expected = json.loads(
-              (root / "expected.json").read_text()
+      - name: Install qualification tooling
+        run: pacman -Syu --noconfirm --needed python bash git base-devel libarchive zstd
+
+      - name: Checkout exact qualification source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checkout and reviewed actions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sha256sum --strict -c <<'SUMS'
+          1e36e654a16ded582e0f2aecd40153c1f57eccd24b1929cac66b5957484a9d36  scripts/package-pipeline/actions/receive-candidate/action.yml
+          9a82f048c61713c1f5ebeb7388b13c61d672969c38c3f07e5b384d2d83546e6f  scripts/package-pipeline/actions/upload-candidate/action.yml
+          SUMS
+
+      - name: Build controlled native package archives
+        id: fixture
+        shell: bash
+        env:
+          FAMILY: syncthing
+          COUNT: "6"
+        run: |
+          set -euo pipefail
+
+          test "$(id -u)" -eq 0
+          test ! -e candidate
+          test ! -e evidence
+
+          mkdir -m 700 candidate evidence
+
+          fixture="$(mktemp -d "$RUNNER_TEMP/native-build.XXXXXXXX")"
+          chmod 755 "$fixture"
+
+          if id builder >/dev/null 2>&1; then
+              echo 'FAIL: Unexpected existing builder account.'
+              exit 1
+          fi
+
+          useradd --create-home --user-group builder
+
+          cleanup() {
+              local status=$?
+              trap - EXIT
+
+              if ! userdel -r builder; then
+                  status=1
+              fi
+
+              if ! rm -rf -- "$fixture"; then
+                  status=1
+              fi
+
+              exit "$status"
+          }
+
+          trap cleanup EXIT
+
+          names="$(python3 -B - "$FAMILY" "$COUNT" <<'PY_NAMES'
+          import sys
+          sys.path.insert(0, "scripts/package-pipeline")
+          from package_release_contract import output_contract
+
+          family, count = sys.argv[1:]
+          contract = output_contract(family)
+
+          names = contract.required + contract.optional
+          selected = names[:int(count)]
+
+          assert len(selected) == int(count)
+          assert set(contract.required) <= set(selected)
+          assert contract.architecture == "x86_64"
+
+          print("\n".join(selected))
+          PY_NAMES
+          )"
+
+          while IFS= read -r package; do
+              [[ "$package" =~ ^[a-z0-9-]+$ ]]
+
+              directory="$fixture/$package"
+              install -d -m 755 -o builder -g builder "$directory"
+
+              cat > "$directory/PKGBUILD" <<RECIPE
+          pkgname=$package
+          pkgver=1.0
+          pkgrel=1
+          pkgdesc='Controlled native transport qualification fixture'
+          arch=('x86_64')
+          license=('MIT')
+          options=('!debug' '!strip')
+
+          package() {
+              install -d "\$pkgdir/usr/share/w01-qualification"
+              printf '%s\n' '$package' > "\$pkgdir/usr/share/w01-qualification/$package"
+          }
+          RECIPE
+
+              chmod 644 "$directory/PKGBUILD"
+
+              runuser -u builder -- bash -s -- "$directory" <<'BUILD'
+          set -euo pipefail
+          cd "$1"
+          makepkg --noconfirm --cleanbuild
+          BUILD
+
+              filename="$package-1.0-1-x86_64.pkg.tar.zst"
+
+              test -f "$directory/$filename"
+              test ! -L "$directory/$filename"
+
+              install -m 600 -- "$directory/$filename" "candidate/$filename"
+
+              bsdtar -tf "candidate/$filename" > "$fixture/archive-members"
+              grep -Fx .PKGINFO "$fixture/archive-members"
+
+              bsdtar -xOf "candidate/$filename" .PKGINFO > "$fixture/metadata"
+              grep -Fx "pkgname = $package" "$fixture/metadata"
+              grep -Fx 'pkgver = 1.0-1' "$fixture/metadata"
+
+              printf '%s\n' "$filename" >> evidence/package-names.txt
+
+              echo "PASS: Native package archive: $filename"
+          done <<< "$names"
+
+          test "$(wc -l < evidence/package-names.txt)" -eq "$COUNT"
+
+          (
+              cd candidate
+              sha256sum -- *.pkg.tar.zst > ../evidence/package-SHA256SUMS
+              sha256sum --check --strict ../evidence/package-SHA256SUMS
           )
 
-          for package, reference in expected.items():
-              version = reference["pkgver"]
+          receipt="$(python3 -B - <<'PY_RECEIPT'
+          import json
+          from pathlib import Path
+          import hashlib
 
-              if package == "wezterm":
-                  actual = wezterm_version(
-                      reference["candidate"]
-                  )
+          files = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(Path("candidate").iterdir())
+          }
 
-                  assert actual == version, (
-                      package, actual, version
-                  )
+          print(json.dumps(files, sort_keys=True, separators=(",", ":")))
+          PY_RECEIPT
+          )"
 
-                  print(
-                      f"PASS: {package} version {actual}",
-                      flush=True,
-                  )
-                  continue
+          printf 'checksums=%s\n' "$receipt" >> "$GITHUB_OUTPUT"
 
-              if package == "keepassxc":
-                  actual = keepassxc_checksum(version)
-              elif package == "thunar":
-                  actual = thunar_checksum(version)
-              elif package == "mousepad":
-                  actual = mousepad_checksum(version)
-              elif package == "engrampa":
-                  actual = engrampa_checksum(version)
-              else:
-                  actual = archive_checksum(
-                      package, version
-                  )
+          printf 'Unrelated artifact for %s\n' "$FAMILY" \
+              > "$RUNNER_TEMP/unrelated-$FAMILY-$GITHUB_RUN_ATTEMPT.txt"
 
-              assert actual == reference["checksum"], (
-                  package,
-                  actual,
-                  reference["checksum"],
-              )
+          echo "PASS: Exactly $COUNT native package files prepared."
 
-              print(
-                  f"PASS: {package} native source checksum",
-                  flush=True,
-              )
-          PYTHON
+      - name: Upload unrelated artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ runner.temp }}/unrelated-syncthing-${{ github.run_attempt }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Execute original shared producer
+        id: transport
+        uses: ./scripts/package-pipeline/actions/upload-candidate
+        with:
+          family: syncthing
+          version: "1.0-1"
+
+  receive-syncthing:
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+    needs: produce-syncthing
+    steps:
+      - name: Verify qualification identity
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
+          test "$GITHUB_REF" = refs/heads/qualification/w01-d6-direct-transport
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED_REVISION"
+
+      - name: Install qualification tooling
+        run: pacman -Syu --noconfirm --needed python bash git base-devel libarchive zstd
+
+      - name: Checkout exact qualification source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify checkout and reviewed actions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sha256sum --strict -c <<'SUMS'
+          1e36e654a16ded582e0f2aecd40153c1f57eccd24b1929cac66b5957484a9d36  scripts/package-pipeline/actions/receive-candidate/action.yml
+          9a82f048c61713c1f5ebeb7388b13c61d672969c38c3f07e5b384d2d83546e6f  scripts/package-pipeline/actions/upload-candidate/action.yml
+          SUMS
+
+      - name: Execute original shared receiver
+        uses: ./scripts/package-pipeline/actions/receive-candidate
+        with:
+          family: syncthing
+          version: ${{ needs.produce-syncthing.outputs.transport_version }}
+          artifact_ids: ${{ needs.produce-syncthing.outputs.artifact_ids }}
+          count: ${{ needs.produce-syncthing.outputs.count }}
+          manifest_sha256: ${{ needs.produce-syncthing.outputs.manifest_sha256 }}
+          producer_attempt: ${{ needs.produce-syncthing.outputs.producer_attempt }}
+
+      - name: Independently verify reconstructed package bytes
+        shell: bash
+        env:
+          EXPECTED_COUNT: "6"
+          EXPECTED_CHECKSUMS: ${{ needs.produce-syncthing.outputs.checksums }}
+          ARTIFACT_IDS: ${{ needs.produce-syncthing.outputs.artifact_ids }}
+          PRODUCER_ATTEMPT: ${{ needs.produce-syncthing.outputs.producer_attempt }}
+        run: |
+          set -euo pipefail
+
+          python3 -B - <<'PY_VERIFY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import subprocess
+          from pathlib import Path
+
+          expected = json.loads(os.environ["EXPECTED_CHECKSUMS"])
+          count = int(os.environ["EXPECTED_COUNT"])
+
+          assert len(expected) == count
+
+          root = Path("validated")
+          candidate = root / "candidate"
+          evidence = root / "evidence"
+
+          assert {path.name for path in root.iterdir()} == {
+              "candidate", "evidence"
+          }
+
+          assert {path.name for path in candidate.iterdir()} == set(expected)
+
+          assert {path.name for path in evidence.iterdir()} == {
+              "package-names.txt", "package-SHA256SUMS"
+          }
+
+          for directory in (root, candidate, evidence):
+              info = directory.lstat()
+              assert stat.S_ISDIR(info.st_mode)
+              assert info.st_uid == os.geteuid()
+              assert stat.S_IMODE(info.st_mode) == 0o700
+
+          for name, digest in expected.items():
+              path = candidate / name
+              info = path.lstat()
+
+              assert stat.S_ISREG(info.st_mode)
+              assert info.st_nlink == 1
+              assert info.st_uid == os.geteuid()
+              assert stat.S_IMODE(info.st_mode) == 0o600
+
+              assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+
+              members = subprocess.check_output(
+                  ["bsdtar", "-tf", str(path)], text=True
+              ).splitlines()
+
+              assert ".PKGINFO" in members
+
+              print(f"PASS: Native archive bytes and mode: {name}")
+
+          names = (evidence / "package-names.txt").read_text().splitlines()
+          assert len(names) == count
+          assert set(names) == set(expected)
+
+          checksum_lines = (
+              evidence / "package-SHA256SUMS"
+          ).read_text().splitlines()
+
+          assert len(checksum_lines) == count
+
+          assert {
+              line.split("  ", 1)[1]: line.split("  ", 1)[0]
+              for line in checksum_lines
+          } == expected
+
+          direct = Path(os.environ["RUNNER_TEMP"]) / "package-direct"
+          assert len(list(direct.iterdir())) == count + 1
+
+          assert not any(
+              path.name.startswith("unrelated-")
+              for path in direct.iterdir()
           )
 
-      - name: Verify native dependency metadata and recipe privileges
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_native_dependency_workflows.py' -v
+          ids = os.environ["ARTIFACT_IDS"].split(",")
+          assert len(ids) == count + 1
+          assert len(set(ids)) == len(ids)
 
-      - name: Verify native build privilege boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_native_build_boundaries.py' -v
+          producer_attempt = int(os.environ["PRODUCER_ATTEMPT"])
+          consumer_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
 
-      - name: Verify native GameShell generation and packaging
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_native_gameshell_generation.py' -v
+          assert 1 <= producer_attempt <= consumer_attempt
 
-      - name: Verify portable candidate intake
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_candidate_intake.py' -v
-
-      - name: Verify native candidate intake boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          command -v setfacl
-          command -v getfacl
-          python -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_intake.py' -v
-
-      - name: Verify portable candidate archive inspection
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_candidate_archive.py' -v
-
-      - name: Verify native candidate archive boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          command -v zstd
-          command -v bsdtar
-          python -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_archive.py' -v
-
-      - name: Verify portable candidate linkage policy
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_candidate_linkage.py' -v
-
-      - name: Verify native candidate linkage boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          command -v cc
-          command -v lddtree
-          command -v readelf
-          command -v setpriv
-          pacman -Q pax-utils python-pyelftools
-          python -I -B -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_linkage.py' -v
-
-      - name: Verify native candidate member receiver boundary
-        timeout-minutes: 15
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          test "$(id -u)" = 0
-          test "$(id -g)" = 0
-          command -v python
-          command -v zstd
-          command -v bsdtar
-          command -v setpriv
-          command -v setfacl
-          command -v getfacl
-          python -I -B -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_member_receiver.py' -v
-
-      - name: Run real-package integration tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v
-
-      - name: Run publication safety tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_publication.py" -v
-
-      - name: Run retention and archival safety tests
-        run: |
-          python -m unittest discover -s tests/package-pipeline -p "test_retention.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_publication.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_maintenance.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_publication_archive_gate.py" -v
+          print("Producer attempt:", producer_attempt)
+          print("Consumer attempt:", consumer_attempt)
+          print("Exact immutable artifact IDs:", ",".join(ids))
+          print(f"PASS: {count} package archives and one manifest received.")
+          PY_VERIFY
