@@ -1,543 +1,552 @@
-name: Test shared package pipeline
+name: Checkout isolated build qualification
 
 on:
   workflow_dispatch:
     inputs:
       expected_revision:
-        description: Exact commit requiring pipeline validation
+        description: Exact qualification workflow revision
         required: true
         type: string
-  push:
-    branches:
-      - feature/shared-package-pipeline
-      - feature/shared-noctalia-custom
-      - feature/shared-gameshell
-      - feature/unified-release-lifecycle
-      - fix/fixed-recipe-source-selection
-      - feature/moonlight-qt
-      - feature/yazi-package
-      - feature/broot-package
-      - feature/thunar-package
-      - feature/mousepad-package
-      - feature/engrampa-package
-    paths:
-      - "scripts/package-pipeline/**"
-      - "tests/package-pipeline/**"
-      - "arch/packages/**"
-      - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
-      - ".github/workflows/package-validation-controller.yml"
-      - ".github/workflows/review-package-candidate-approval.yml"
-      - ".github/workflows/check-package-upstream.yml"
-      - ".github/workflows/create-package-candidate-review.yml"
-      - ".github/workflows/reconcile-package-candidates.yml"
-      - ".github/workflows/publish-noctalia-greeter.yml"
-      - ".github/workflows/publish-noctalia-custom.yml"
-      - ".github/workflows/publish-gameshell.yml"
-      - ".github/workflows/publish-wezterm.yml"
-      - ".github/workflows/publish-moonlight-qt.yml"
-      - ".github/workflows/publish-yazi.yml"
-      - ".github/workflows/publish-broot.yml"
-      - ".github/workflows/publish-thunar.yml"
-      - ".github/workflows/publish-mousepad.yml"
-      - ".github/workflows/publish-engrampa.yml"
-      - ".github/workflows/publish-ghostty.yml"
-      - ".github/workflows/publish-keepassxc.yml"
-      - ".github/workflows/publish-syncthing.yml"
-      - "arch/ghostty/**"
-      - "arch/gameshell/**"
-      - "arch/keepassxc/**"
-      - "arch/noctalia-custom/**"
-      - "arch/noctalia-greeter-t4t3z0r/**"
-      - "arch/syncthing/**"
-      - "arch/wezterm/**"
-      - "arch/moonlight-qt/**"
-      - "arch/yazi/**"
-      - "arch/broot/**"
-      - "arch/thunar/**"
-      - "arch/mousepad/**"
-      - "arch/engrampa/**"
-  pull_request:
-    paths:
-      - "scripts/package-pipeline/**"
-      - "tests/package-pipeline/**"
-      - "arch/packages/**"
-      - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
-      - ".github/workflows/package-validation-controller.yml"
-      - ".github/workflows/review-package-candidate-approval.yml"
-      - ".github/workflows/check-package-upstream.yml"
-      - ".github/workflows/create-package-candidate-review.yml"
-      - ".github/workflows/reconcile-package-candidates.yml"
-      - ".github/workflows/publish-noctalia-greeter.yml"
-      - ".github/workflows/publish-noctalia-custom.yml"
-      - ".github/workflows/publish-gameshell.yml"
-      - ".github/workflows/publish-wezterm.yml"
-      - ".github/workflows/publish-moonlight-qt.yml"
-      - ".github/workflows/publish-yazi.yml"
-      - ".github/workflows/publish-broot.yml"
-      - ".github/workflows/publish-thunar.yml"
-      - ".github/workflows/publish-mousepad.yml"
-      - ".github/workflows/publish-engrampa.yml"
-      - ".github/workflows/publish-ghostty.yml"
-      - ".github/workflows/publish-keepassxc.yml"
-      - ".github/workflows/publish-syncthing.yml"
-      - "arch/ghostty/**"
-      - "arch/gameshell/**"
-      - "arch/keepassxc/**"
-      - "arch/noctalia-custom/**"
-      - "arch/noctalia-greeter-t4t3z0r/**"
-      - "arch/syncthing/**"
-      - "arch/wezterm/**"
-      - "arch/moonlight-qt/**"
-      - "arch/yazi/**"
-      - "arch/broot/**"
-      - "arch/thunar/**"
-      - "arch/mousepad/**"
-      - "arch/engrampa/**"
 
-permissions:
-  contents: read
-
+permissions: {}
 cache-mode: none
 
 jobs:
-  validate:
-    name: Validate package pipeline
+  qualify:
+    if: github.repository == 'T4T3Z0R/packages' && github.ref == 'refs/heads/qualification/w01-d6-checkout-build' && github.sha == inputs.expected_revision
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
-    container:
-      image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+    env:
+      UPSTREAM_REVISION: 3d3c42e5aac5ba805825da76410c181273ba90b1
+      UPSTREAM_TREE: 150e70ecad5ebf06a559a01ea3a56d9a3236d2b1
+      BASELINE_LOCK_SHA: 4f8c64aa3807a20365c0b9c1ef4c4639549146a1ebd9ebe379e8fde1dff7938e
+      PATCHED_LOCK_SHA: 35a85c142597136472aba0bcf6b90205024c49b174d9273649693eecbf63f326
+      BASE_IMAGE: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+      BASE_IMAGE_ID: sha256:bdb40ed19a6f1489d6eb88c0a8f83f5ad40ab51bcdf5d1d131c66c12ae08ef55
 
     steps:
-      - name: Verify dispatched revision
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+      - name: Acquire exact upstream source
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
-          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
-          test "$GITHUB_SHA" = "$EXPECTED_REVISION"
+          umask 077
 
-      - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-yaml actionlint shellcheck
+          root="$(mktemp -d)"
+          echo "QUALIFICATION_ROOT=$root" >> "$GITHUB_ENV"
 
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+          mkdir "$root/home" "$root/template" \
+            "$root/baseline" "$root/patched"
 
-      - name: Verify package tooling
-        run: |
-          set -eu
-          for tool in bash python git gpg bsdtar zstd repo-add repo-remove makepkg diff; do
-            command -v "$tool" >/dev/null
-            echo "PASS: $tool"
-          done
-
-          # The Arch container and checkout can have different owners.
-          # Trust only this workflow's checkout, not every repository.
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git -C "$GITHUB_WORKSPACE" rev-parse --is-inside-work-tree >/dev/null
-
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-
-      - name: Verify workflow checkout credential policy
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_workflow_credentials.py' -v
-
-      - name: Validate workflow syntax and shell
-        run: |
-          set -euo pipefail
-          actionlint \
-            -ignore 'unexpected key "cache-mode" for "workflow" section' \
-            -ignore 'unexpected key "queue" for "concurrency" section' \
-            .github/workflows/*.yml
-          python -m unittest discover -s tests/package-pipeline -p 'test_actionlint_compatibility.py' -v
-
-      - name: Validate extracted build programs
-        run: |
-          set -euo pipefail
-          for script in scripts/package-pipeline/build/*.sh; do
-            bash -n "$script"
-            shellcheck -x "$script"
-          done
-
-      - name: Verify shell syntax
-        run: bash -n scripts/package-pipeline/assemble-repository.sh scripts/package-pipeline/publish-repository.sh
-
-      - name: Verify shared composite callers
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_composite_callers.py' -v
-
-      - name: Verify shared composite transport policy
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_composite_transport_policy.py' -v
-
-      - name: Verify shared build fingerprint coverage
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_shared_build_fingerprint.py' -v
-
-      - name: Verify shared builder native boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          bash -n tests/package-pipeline/test_shared_builder_native.sh
-          shellcheck tests/package-pipeline/test_shared_builder_native.sh
-          bash tests/package-pipeline/test_shared_builder_native.sh "$GITHUB_WORKSPACE"
-
-      - name: Validate manifest
-        run: python scripts/package-pipeline/validate_manifest.py
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_package_transport.py" -v
-
-      - name: Validate release policies and candidate decisions
-        run: |
-          set -euo pipefail
-          command -v vercmp
-          python scripts/package-pipeline/validate_manifest.py
-          python -m unittest discover -s tests/package-pipeline -p 'test_manifest.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_release_candidates.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_discovery.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_checker.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_report.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_package_selection.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_package_release_contract.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_seven_package_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_package_fingerprint.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_validation_ledger.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_github_validation_history.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_evaluate_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_review.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_approval_event.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_selection_handoff.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_selection_pr_writer.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_behavior.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_selection.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_metadata.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_generated_recipe_metadata.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_generated_recipe_workflows.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_native_dependency_metadata.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_build_workspace_boundary.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_gameshell_archive_intake.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_merged_selection_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_dispatch_unsigned_validation.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_policy.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_issue_state.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_reconcile_candidate_publication.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_close_published_candidates.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_github_candidate_issues.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_create_candidate_issue.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_github_candidate_writer.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_run_candidate_reviews.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_select_candidate_write.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_write_workflow.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_write.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_batch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_workflow.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_verify_scheduled_snapshot.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_state.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_reader.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_receipt.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_io.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_notification_workflow.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_source_contract.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_yazi_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_broot_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_xfce_source.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_thunar_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_mousepad_package.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_engrampa_package.py' -v
-          for package in ghostty keepassxc syncthing wezterm moonlight-qt yazi broot thunar mousepad engrampa; do
-            python scripts/package-pipeline/verify_source_contract.py --package "$package"
-          done
-
-      - name: Verify native fixed-recipe metadata parity
-        run: |
-          set -euo pipefail
-
-          command -v makepkg
-          command -v vercmp
-          command -v curl
-          command -v runuser
-
-          scratch="$(mktemp -d)"
-          trap 'rm -rf -- "$scratch"' EXIT
-
-          useradd --create-home metadata-test
-
-          chmod 0711 "$scratch"
-          install -d -m 0755 "$scratch/input"
-
-          install -m 0644 \
-            scripts/package-pipeline/fixed_recipe_metadata.py \
-            scripts/package-pipeline/fixed_recipe_selection.py \
-            scripts/package-pipeline/verify_source_contract.py \
-            scripts/package-pipeline/resolve_candidate.py \
-            scripts/package-pipeline/xfce_source.py \
-            scripts/package-pipeline/mate_source.py \
-            "$scratch/input/"
-
-          python3 - "$scratch/input" <<'PYTHON'
-          import json
-          import re
-          import sys
-          from pathlib import Path
-
-          output = Path(sys.argv[1])
-
-          manifest = json.loads(
-              Path("arch/packages/manifest.json").read_text()
-          )
-
-          expected = {}
-
-          for package in (
-              "ghostty", "keepassxc", "syncthing", "wezterm",
-              "moonlight-qt", "yazi", "broot", "thunar", "mousepad",
-              "engrampa",
-          ):
-              config = manifest["packages"][package]
-              source = Path(config["recipe"]).read_text()
-
-              version = re.findall(
-                  r"^pkgver=([^\s]+)$",
-                  source,
-                  re.MULTILINE,
-              )
-
-              assert len(version) == 1, package
-
-              expected[package] = {
-                  "candidate": config["source_ref"],
-                  "pkgver": version[0],
-              }
-
-              if package != "wezterm":
-                  if package == "engrampa":
-                      algorithm = "b2"
-                      digest = re.findall(
-                          r"^b2sums=\(\n  ([0-9a-f]{128})\n"
-                          r"  SKIP\n  [0-9a-f]{128}\n\)$",
-                          source,
-                          re.MULTILINE,
-                      )
-                  else:
-                      algorithm = (
-                          "sha512" if package == "moonlight-qt"
-                          else "sha256"
-                      )
-                      length = 128 if algorithm == "sha512" else 64
-                      digest = re.findall(
-                          rf"^{algorithm}sums=\('([0-9a-f]{{{length}}})'",
-                          source,
-                          re.MULTILINE,
-                      )
-                  assert len(digest) == 1, package
-                  expected[package]["algorithm"] = algorithm
-                  expected[package]["checksum"] = digest[0]
-
-          (output / "expected.json").write_text(
-              json.dumps(expected)
-          )
-          (output / "manifest.json").write_text(
-              json.dumps(manifest)
-          )
-          PYTHON
-
-          chmod 0644 "$scratch/input/"*.json
-
-          (
-            cd /home/metadata-test
-
-            runuser -u metadata-test -- \
-              env -i \
-              HOME=/home/metadata-test \
-              USER=metadata-test \
-              LOGNAME=metadata-test \
+          clean_git() {
+            env -i \
+              HOME="$root/home" \
               PATH=/usr/bin:/bin \
               LANG=C.UTF-8 \
-              PYTHONPATH="$scratch/input" \
-              python3 - "$scratch/input" <<'PYTHON'
-          import json
-          import sys
+              GIT_CONFIG_NOSYSTEM=1 \
+              GIT_CONFIG_GLOBAL=/dev/null \
+              GIT_NO_REPLACE_OBJECTS=1 \
+              GIT_TERMINAL_PROMPT=0 \
+              git \
+              -c core.hooksPath=/dev/null \
+              -c protocol.file.allow=never \
+              -c protocol.ext.allow=never \
+              -c fetch.fsckObjects=true \
+              -c transfer.fsckObjects=true \
+              "$@"
+          }
+
+          clean_git -C "$root/baseline" init \
+            --template="$root/template"
+
+          clean_git -C "$root/baseline" fetch \
+            --depth=1 \
+            --no-tags \
+            --no-recurse-submodules \
+            https://github.com/actions/checkout.git \
+            "$UPSTREAM_REVISION"
+
+          clean_git -C "$root/baseline" checkout \
+            --detach "$UPSTREAM_REVISION"
+
+          clean_git -C "$root/baseline" fsck --full --strict
+
+          test "$(clean_git -C "$root/baseline" rev-parse HEAD)" \
+            = "$UPSTREAM_REVISION"
+
+          test "$(clean_git -C "$root/baseline" rev-parse 'HEAD^{tree}')" \
+            = "$UPSTREAM_TREE"
+
+          test -z "$(clean_git -C "$root/baseline" status --porcelain)"
+
+          cp -a "$root/baseline/." "$root/patched/"
+
+          python3 -I -B - "$root" <<'PYCODE'
           from pathlib import Path
-
-          from fixed_recipe_metadata import (
-              archive_checksum,
-              keepassxc_checksum,
-              thunar_checksum,
-              mousepad_checksum,
-              engrampa_checksum,
-              wezterm_version,
-          )
-
-          import xfce_source
-          import mate_source
-          from resolve_candidate import decide
-
-          for candidate, status in (
-              ("thunar-4.20.11", "update"),
-              ("thunar-4.22.0", "update"),
-              ("thunar-4.20.9", "blocked"),
-              ("thunar-4.20.10", "unchanged"),
-          ):
-              result = decide(
-                  xfce_source.POLICY,
-                  "thunar-4.20.10",
-                  candidate,
-              )
-              assert result["status"] == status, result
-
-          print("PASS: XFCE native version comparison", flush=True)
-
-          for candidate, status in (
-              ("v1.28.6", "update"),
-              ("v1.30.0", "update"),
-              ("v1.28.4", "blocked"),
-              ("v1.28.5", "unchanged"),
-          ):
-              result = decide(
-                  mate_source.POLICY,
-                  "v1.28.5",
-                  candidate,
-              )
-              assert result["status"] == status, result
-
-          print("PASS: MATE native version comparison", flush=True)
+          import hashlib
+          import json
+          import os
+          import sys
 
           root = Path(sys.argv[1])
-          expected = json.loads(
-              (root / "expected.json").read_text()
+          path = root / "patched/package-lock.json"
+          original = path.read_bytes()
+
+          assert hashlib.sha256(original).hexdigest() == os.environ[
+              "BASELINE_LOCK_SHA"
+          ]
+
+          replacements = [('"version": "6.27.0"', '"version": "6.29.1"'), ('"resolved": "https://registry.npmjs.org/undici/-/undici-6.27.0.tgz"', '"resolved": "https://registry.npmjs.org/undici/-/undici-6.29.1.tgz"'), ('"integrity": "sha512-YmfV3YnEDzXRC5lZ2jWtWWHKGUm1zIt8AhesR1tens+HTNv+YZlN/dp6G727LOvMJ8xjP9Be7Y2Sdr96LDm+pg=="', '"integrity": "sha512-EvRlUt/QqAEvXdQeRMYUfwOQsfzpDztykrG2owGEE/rBOBoYv9uF39ZzsNDh4lTFHhTr2XOZjKkYgueD12ZmGA=="')]
+
+          proposed = original
+
+          for old, new in replacements:
+              old = old.encode()
+              new = new.encode()
+
+              assert proposed.count(old) == 1
+              proposed = proposed.replace(old, new, 1)
+
+          assert hashlib.sha256(proposed).hexdigest() == os.environ[
+              "PATCHED_LOCK_SHA"
+          ]
+
+          path.write_bytes(proposed)
+
+          assert json.loads(proposed)["packages"][
+              "node_modules/undici"
+          ]["version"] == "6.29.1"
+
+          print("PASS: Exact audited lockfile reproduced.")
+          PYCODE
+
+          test "$(clean_git -C "$root/patched" diff --name-only)" \
+            = package-lock.json
+
+          sha256sum \
+            "$root/baseline/package-lock.json" \
+            "$root/patched/package-lock.json" \
+            "$root/baseline/dist/index.js"
+
+      - name: Prepare authenticated build container
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull "$BASE_IMAGE"
+
+          test "$(docker image inspect \
+            --format '{{.Id}}' "$BASE_IMAGE")" = "$BASE_IMAGE_ID"
+
+          mkdir "$QUALIFICATION_ROOT/container"
+
+          cat > "$QUALIFICATION_ROOT/container/Dockerfile" <<'DOCKERFILE'
+          FROM docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+
+          RUN set -eu; \
+              for repository in $(pacman-conf --repo-list); do \
+                policy="$(pacman-conf --repo "$repository" SigLevel)"; \
+                if [ -z "$policy" ]; then policy="$(pacman-conf SigLevel)"; fi; \
+                printf '%s: %s\n' "$repository" "$policy"; \
+                required=0; \
+                for token in $policy; do \
+                  case "$token" in \
+                    Required|PackageRequired) required=1 ;; \
+                    TrustedOnly|PackageTrustedOnly|DatabaseTrustedOnly|DatabaseRequired|DatabaseOptional|DatabaseNever) ;; \
+                    *) echo "Rejected SigLevel token: $token" >&2; exit 1 ;; \
+                  esac; \
+                done; \
+                test "$required" = 1; \
+              done; \
+              pacman -Syu --noconfirm --needed \
+                nodejs-lts-krypton npm git python diffutils; \
+              node --version; \
+              npm --version; \
+              test "$(node -p 'process.versions.node.split(".")[0]')" = 24
+
+          WORKDIR /work
+          DOCKERFILE
+
+          docker build --no-cache --pull=false \
+            --tag w01-checkout-qualification:local \
+            "$QUALIFICATION_ROOT/container"
+
+          image_id="$(docker image inspect \
+            --format '{{.Id}}' \
+            w01-checkout-qualification:local)"
+
+          echo "QUALIFICATION_IMAGE=$image_id" >> "$GITHUB_ENV"
+
+          docker run --rm --network none \
+            "$image_id" \
+            sh -ec 'node --version; npm --version; pacman -Q' |
+              tee "$QUALIFICATION_ROOT/system-package-inventory.txt"
+
+          echo "Qualification image: $image_id"
+
+      - name: Acquire locked npm dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          root="$QUALIFICATION_ROOT"
+
+          mkdir "$root/acquisition"
+
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+            --mount "type=bind,src=$root/baseline,dst=/baseline,readonly" \
+            --mount "type=bind,src=$root/patched,dst=/patched,readonly" \
+            --mount "type=bind,src=$root/acquisition,dst=/work" \
+            --env HOME=/work/home \
+            --env NPM_CONFIG_USERCONFIG=/dev/null \
+            --env NPM_CONFIG_GLOBALCONFIG=/dev/null \
+            --env NPM_CONFIG_REGISTRY=https://registry.npmjs.org \
+            --env NPM_CONFIG_CACHE=/work/cache \
+            --env NPM_CONFIG_IGNORE_SCRIPTS=true \
+            "$QUALIFICATION_IMAGE" \
+            bash -euo pipefail -c '
+              mkdir "$HOME" /work/cache
+              for label in baseline patched; do
+                mkdir "/work/$label"
+                cp -a "/$label/." "/work/$label/"
+                cd "/work/$label"
+                before="$(sha256sum package-lock.json)"
+                npm ci --include=dev --ignore-scripts --no-audit --no-fund
+                test "$(sha256sum package-lock.json)" = "$before"
+                actual_version="$(node -p "JSON.parse(require(\"node:fs\").readFileSync(\"node_modules/undici/package.json\", \"utf8\")).version")"
+                case "$label" in
+                  baseline) expected_version=6.27.0 ;;
+                  patched) expected_version=6.29.1 ;;
+                  *) exit 1 ;;
+                esac
+                test "$actual_version" = "$expected_version"
+                echo "PASS: $label Undici $actual_version"
+                test ! -e node_modules/fsevents
+              done
+
+              npm cache verify
+            '
+
+      - name: Reproduce baseline and independent patched bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$QUALIFICATION_ROOT"
+
+          offline_build() {
+            local input="$1"
+            local destination="$2"
+
+            mkdir "$destination"
+
+            docker run --rm \
+              --network none \
+              --user "$(id -u):$(id -g)" \
+              --cap-drop ALL \
+              --security-opt no-new-privileges \
+              --read-only \
+              --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+              --mount "type=bind,src=$input,dst=/input,readonly" \
+              --mount "type=bind,src=$root/acquisition/cache,dst=/cache,readonly" \
+              --mount "type=bind,src=$destination,dst=/work" \
+              --env HOME=/work/home \
+              --env NPM_CONFIG_USERCONFIG=/dev/null \
+              --env NPM_CONFIG_GLOBALCONFIG=/dev/null \
+              --env NPM_CONFIG_CACHE=/work/cache \
+              --env NPM_CONFIG_IGNORE_SCRIPTS=true \
+              "$QUALIFICATION_IMAGE" \
+              bash -euo pipefail -c '
+                mkdir "$HOME" /work/cache /work/source
+
+                cp -a /cache/. /work/cache/
+                cp -a /input/. /work/source/
+
+                cd /work/source
+
+                before="$(sha256sum package-lock.json)"
+
+                npm ci --offline --include=dev \
+                  --ignore-scripts --no-audit --no-fund
+
+                cp -- dist/problem-matcher.json /work/problem-matcher.json
+                printf "%s  %s\\n" "31430dcd64d833e6baa706d65803cb80ee2fb6ac20a35267b086218bbc210cb7" /work/problem-matcher.json |
+                  sha256sum --strict -c -
+
+                rm -rf -- dist
+                test ! -e dist
+
+                ./node_modules/.bin/tsc
+                ./node_modules/.bin/ncc build src/main.ts -o dist
+
+                if test -e dist/problem-matcher.json; then
+                  cmp /work/problem-matcher.json dist/problem-matcher.json
+                else
+                  install -m 644 /work/problem-matcher.json dist/problem-matcher.json
+                fi
+
+                test "$(sha256sum package-lock.json)" = "$before"
+                test -s dist/index.js
+                test ! -L dist/index.js
+
+                sha256sum dist/index.js
+              '
+          }
+
+          offline_build "$root/baseline" "$root/baseline-build"
+          offline_build "$root/patched" "$root/patched-build-a"
+          offline_build "$root/patched" "$root/patched-build-b"
+
+          python3 -I -B - "$root" <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          import sys
+
+          root = Path(sys.argv[1])
+
+          def inventory(directory):
+              result = {}
+
+              for path in sorted(directory.rglob("*")):
+                  assert not path.is_symlink()
+
+                  if path.is_dir():
+                      continue
+
+                  assert path.is_file()
+
+                  result[str(path.relative_to(directory))] = (
+                      hashlib.sha256(path.read_bytes()).hexdigest()
+                  )
+
+              return result
+
+          expected = inventory(root / "baseline/dist")
+          baseline = inventory(root / "baseline-build/source/dist")
+          patched_a = inventory(root / "patched-build-a/source/dist")
+          patched_b = inventory(root / "patched-build-b/source/dist")
+
+          for name, value in (
+              ("official", expected),
+              ("rebuilt baseline", baseline),
+              ("patched A", patched_a),
+              ("patched B", patched_b),
+          ):
+              print(name, value)
+
+          assert baseline == expected, "Official baseline differs"
+          assert patched_a == patched_b, "Patched builds differ"
+          assert set(patched_a) == set(expected)
+          assert patched_a["index.js"] != expected["index.js"]
+
+          for name in expected:
+              if patched_a[name] != expected[name]:
+                  print("Changed distribution member:", name)
+
+          with (root / "distribution-inventory.json").open("x") as stream:
+              import json
+              json.dump({
+                  "official": expected,
+                  "baseline": baseline,
+                  "patched": patched_a,
+              }, stream, indent=2, sort_keys=True)
+              stream.write("\n")
+
+          print("PASS: Official distribution reproduced byte-for-byte.")
+          print("PASS: Independent patched distributions identical.")
+          PYCODE
+
+      - name: Run isolated upstream validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$QUALIFICATION_ROOT"
+
+          for label in baseline patched; do
+          for mode in format-check lint test docs; do
+            destination="$root/validation-$label-$mode"
+            mkdir "$destination"
+
+            docker run --rm \
+              --network none \
+              --user "$(id -u):$(id -g)" \
+              --cap-drop ALL \
+              --security-opt no-new-privileges \
+              --read-only \
+              --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+              --mount "type=bind,src=$root/$label,dst=/input,readonly" \
+              --mount "type=bind,src=$root/acquisition/cache,dst=/cache,readonly" \
+              --mount "type=bind,src=$destination,dst=/work" \
+              --env HOME=/work/home \
+              --env NPM_CONFIG_USERCONFIG=/dev/null \
+              --env NPM_CONFIG_GLOBALCONFIG=/dev/null \
+              --env NPM_CONFIG_CACHE=/work/cache \
+              --env NPM_CONFIG_IGNORE_SCRIPTS=true \
+              "$QUALIFICATION_IMAGE" \
+              bash -euo pipefail -c '
+                mkdir "$HOME" /work/cache /work/source
+                cp -a /cache/. /work/cache/
+                cp -a /input/. /work/source/
+                cd /work/source
+
+                npm ci --offline --include=dev \
+                  --ignore-scripts --no-audit --no-fund
+
+                case "$1" in
+                  format-check|lint)
+                    npm run "$1"
+                    ;;
+                  test)
+                    npm test -- --runInBand --ci \
+                      --json --outputFile=/work/jest-result.json
+                    ;;
+                  docs)
+                    cp -- README.md /work/original-README.md
+                    ./node_modules/.bin/tsc
+                    node lib/misc/generate-docs.js
+                    cmp /work/original-README.md README.md
+                    ;;
+                  *)
+                    exit 1
+                    ;;
+                esac
+              ' bash "$mode"
+
+            echo "PASS: Isolated upstream $label $mode"
+          done
+          done
+
+          python3 -I -B - "$root" <<'PYCODE'
+          from pathlib import Path
+          import json
+          import sys
+
+          root = Path(sys.argv[1])
+
+          def collect(label):
+              path = root / f"validation-{label}-test/jest-result.json"
+
+              assert path.is_file()
+              assert not path.is_symlink()
+
+              result = json.loads(path.read_text())
+
+              assert result["success"] is True
+              assert result["numFailedTests"] == 0
+              assert result["numFailedTestSuites"] == 0
+              assert result["numTotalTests"] > 0
+              assert result["numPassedTests"] > 0
+
+              tests = {}
+
+              for suite in result["testResults"]:
+                  name = suite["name"]
+                  assert name.startswith("/work/source/")
+                  name = name.removeprefix("/work/source/")
+
+                  for test in suite["assertionResults"]:
+                      identity = (
+                          name,
+                          tuple(test["ancestorTitles"]),
+                          test["title"],
+                      )
+
+                      assert identity not in tests
+                      tests[identity] = test["status"]
+
+              assert len(tests) == result["numTotalTests"]
+
+              counts = {
+                  key: result[key]
+                  for key in (
+                      "numTotalTestSuites",
+                      "numPassedTestSuites",
+                      "numFailedTestSuites",
+                      "numTotalTests",
+                      "numPassedTests",
+                      "numFailedTests",
+                      "numPendingTests",
+                      "numTodoTests",
+                  )
+              }
+
+              print(label, json.dumps(counts, sort_keys=True))
+
+              for identity, status in sorted(tests.items()):
+                  print(label, status, identity)
+
+              return counts, tests
+
+          baseline_counts, baseline = collect("baseline")
+          patched_counts, patched = collect("patched")
+
+          assert baseline_counts == patched_counts
+          assert baseline == patched
+
+          print("PASS: Identical baseline and patched test identities.")
+          print("PASS: Identical outcomes, including existing skips.")
+          PYCODE
+
+      - name: Final build identity receipts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          root="$QUALIFICATION_ROOT"
+
+          cmp \
+            "$root/patched-build-a/source/dist/index.js" \
+            "$root/patched-build-b/source/dist/index.js"
+
+          sha256sum \
+            "$root/baseline/dist/index.js" \
+            "$root/baseline-build/source/dist/index.js" \
+            "$root/patched-build-a/source/dist/index.js" \
+            "$root/patched-build-b/source/dist/index.js"
+
+          python3 -I -B - "$root" <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          import json
+          import sys
+
+          root = Path(sys.argv[1])
+
+          recorded = json.loads(
+              (root / "distribution-inventory.json").read_text()
           )
 
-          for package, reference in expected.items():
-              version = reference["pkgver"]
+          for directory, label in (
+              ("baseline/dist", "official"),
+              ("baseline-build/source/dist", "baseline"),
+              ("patched-build-a/source/dist", "patched"),
+              ("patched-build-b/source/dist", "patched"),
+          ):
+              base = root / directory
+              actual = {}
 
-              if package == "wezterm":
-                  actual = wezterm_version(
-                      reference["candidate"]
+              for path in sorted(base.rglob("*")):
+                  assert not path.is_symlink()
+
+                  if path.is_dir():
+                      continue
+
+                  assert path.is_file()
+
+                  actual[str(path.relative_to(base))] = (
+                      hashlib.sha256(path.read_bytes()).hexdigest()
                   )
 
-                  assert actual == version, (
-                      package, actual, version
-                  )
+              assert actual == recorded[label], directory
 
-                  print(
-                      f"PASS: {package} version {actual}",
-                      flush=True,
-                  )
-                  continue
+              print("PASS: Complete final distribution identity:", directory)
 
-              if package == "keepassxc":
-                  actual = keepassxc_checksum(version)
-              elif package == "thunar":
-                  actual = thunar_checksum(version)
-              elif package == "mousepad":
-                  actual = mousepad_checksum(version)
-              elif package == "engrampa":
-                  actual = engrampa_checksum(version)
-              else:
-                  actual = archive_checksum(
-                      package, version
-                  )
+          print("PASS: Validation did not modify generated distributions.")
+          PYCODE
 
-              assert actual == reference["checksum"], (
-                  package,
-                  actual,
-                  reference["checksum"],
-              )
-
-              print(
-                  f"PASS: {package} native source checksum",
-                  flush=True,
-              )
-          PYTHON
-          )
-
-      - name: Verify native dependency metadata and recipe privileges
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_native_dependency_workflows.py' -v
-
-      - name: Verify native build privilege boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_native_build_boundaries.py' -v
-
-      - name: Verify native GameShell generation and packaging
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_native_gameshell_generation.py' -v
-
-      - name: Verify portable candidate intake
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_candidate_intake.py' -v
-
-      - name: Verify native candidate intake boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          command -v setfacl
-          command -v getfacl
-          python -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_intake.py' -v
-
-      - name: Verify portable candidate archive inspection
-        run: python -m unittest discover -s tests/package-pipeline -p 'test_candidate_archive.py' -v
-
-      - name: Verify native candidate archive boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          command -v zstd
-          command -v bsdtar
-          python -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_archive.py' -v
-
-      - name: Verify portable candidate linkage policy
-        run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_candidate_linkage.py' -v
-
-      - name: Verify native candidate linkage boundaries
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          command -v cc
-          command -v lddtree
-          command -v readelf
-          command -v setpriv
-          pacman -Q pax-utils python-pyelftools
-          python -I -B -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_linkage.py' -v
-
-      - name: Verify native candidate member receiver boundary
-        timeout-minutes: 15
-        env:
-          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
-        run: |
-          set -euo pipefail
-          test "$(id -u)" = 0
-          test "$(id -g)" = 0
-          command -v python
-          command -v zstd
-          command -v bsdtar
-          command -v setpriv
-          command -v setfacl
-          command -v getfacl
-          python -I -B -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_member_receiver.py' -v
-
-      - name: Run real-package integration tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v
-
-      - name: Run publication safety tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_publication.py" -v
-
-      - name: Run retention and archival safety tests
-        run: |
-          python -m unittest discover -s tests/package-pipeline -p "test_retention.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_publication.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_maintenance.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_publication_archive_gate.py" -v
+          echo "PASS: Independent offline build qualification."
+          echo "Native action integration remains pending."
