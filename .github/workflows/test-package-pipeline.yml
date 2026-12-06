@@ -325,6 +325,12 @@ jobs:
                 test "$actual_version" = "$expected_version"
                 echo "PASS: $label Undici $actual_version"
                 test ! -e node_modules/fsevents
+
+                npm audit signatures --json --include-attestations                   > "/work/$label-signature-audit.json"
+
+                test -s "/work/$label-signature-audit.json"
+
+                echo "PASS: npm signature audit $label"
               done
 
               npm cache verify
@@ -382,6 +388,37 @@ jobs:
 
                 rm -rf -- dist
                 test ! -e dist
+
+                test "$(pwd -P)" = /work/source
+                test -f src/main.ts
+                test ! -L src/main.ts
+                test ! -e dist
+
+                test "$(node -p "JSON.parse(require(\"node:fs\").readFileSync(\"node_modules/@vercel/ncc/package.json\", \"utf8\")).version")" = 0.44.0
+
+                unset BROWSERSLIST BROWSERSLIST_CONFIG BROWSERSLIST_STATS
+                unset BROWSERSLIST_ENV BROWSERSLIST_ROOT_PATH
+
+                export BROWSERSLIST_DISABLE_CACHE=1
+
+                for parent in / /work /work/source; do
+                  test ! -e "$parent/browserslist-stats.json"
+                  test ! -L "$parent/browserslist-stats.json"
+                  test ! -e "$parent/.browserslistrc"
+                  test ! -L "$parent/.browserslistrc"
+                  test ! -e "$parent/browserslist"
+                  test ! -L "$parent/browserslist"
+                done
+
+                node -e "
+                  const fs = require(\"node:fs\");
+                  const p = JSON.parse(fs.readFileSync(\"package.json\", \"utf8\"));
+                  if (p.browserslist !== undefined || p.browserslistStats !== undefined) {
+                    throw new Error(\"Unexpected browser configuration\");
+                  }
+                "
+
+                echo "PASS: Compiler entrypoint and configuration boundaries"
 
                 ./node_modules/.bin/tsc
                 ./node_modules/.bin/ncc build src/main.ts -o dist
@@ -443,6 +480,9 @@ jobs:
 
           assert baseline == expected, "Official baseline differs"
           assert patched_a == patched_b, "Patched builds differ"
+          assert patched_a["index.js"] == (
+              "116aa6f7b8efa570e95179673c8d067b39069df63915f0b805a413723b798cac"
+          ), "Previously qualified executable identity differs"
           assert set(patched_a) == set(expected)
           assert patched_a["index.js"] != expected["index.js"]
 
@@ -594,6 +634,12 @@ jobs:
 
           assert baseline_counts == patched_counts
           assert baseline == patched
+          assert baseline_counts["numTotalTestSuites"] == 10
+          assert baseline_counts["numPassedTestSuites"] == 10
+          assert baseline_counts["numTotalTests"] == 128
+          assert baseline_counts["numPassedTests"] == 128
+          assert baseline_counts["numPendingTests"] == 0
+          assert baseline_counts["numTodoTests"] == 0
 
           print("PASS: Identical baseline and patched test identities.")
           print("PASS: Identical outcomes, including existing skips.")
@@ -658,3 +704,359 @@ jobs:
 
           echo "PASS: Independent offline build qualification."
           echo "Native action integration remains pending."
+
+      - name: Prepare exact candidate retention files
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          root="$QUALIFICATION_ROOT"
+
+          python3 -I -B - "$root" <<'PYCODE'
+          from pathlib import Path
+          import base64
+          import hashlib
+          import json
+          import os
+          import stat
+          import sys
+
+          root = Path(sys.argv[1])
+          destination = root / "candidate-retention"
+
+          destination.mkdir(mode=0o700)
+
+          expected = "116aa6f7b8efa570e95179673c8d067b39069df63915f0b805a413723b798cac"
+
+          build = root / "patched-build-a/source"
+          distribution = build / "dist"
+
+          files = {
+              "index.js": distribution / "index.js",
+              "package.json": distribution / "package.json",
+              "problem-matcher.json": distribution / "problem-matcher.json",
+              "package-lock.json": root / "patched/package-lock.json",
+              "system-package-inventory.txt": root / "system-package-inventory.txt",
+              "distribution-inventory.json": root / "distribution-inventory.json",
+              "patched-signature-audit.json": root / "acquisition/patched-signature-audit.json",
+              "baseline-signature-audit.json": root / "acquisition/baseline-signature-audit.json",
+          }
+
+          assert set(path.name for path in distribution.iterdir()) == {
+              "index.js", "package.json", "problem-matcher.json"
+          }
+
+          recorded = json.loads(
+              files["distribution-inventory.json"].read_text()
+          )
+
+          assert recorded["patched"]["index.js"] == expected
+
+          for name, source in files.items():
+              info = source.lstat()
+
+              assert stat.S_ISREG(info.st_mode)
+              assert info.st_size > 0
+              assert info.st_size <= 64 * 1024 * 1024
+
+              data = source.read_bytes()
+
+              if name in recorded["patched"]:
+                  assert hashlib.sha256(data).hexdigest() == (
+                      recorded["patched"][name]
+                  )
+
+              if name == "package-lock.json":
+                  assert hashlib.sha256(data).hexdigest() == (
+                      os.environ["PATCHED_LOCK_SHA"]
+                  )
+
+              if name.endswith("-signature-audit.json"):
+                  json.loads(data)
+
+              with (destination / name).open("xb") as stream:
+                  stream.write(data)
+
+          license_data = base64.b64decode(
+              "LS0tCm5hbWU6IHVuZGljaQp2ZXJzaW9uOiA2LjI5LjEKdHlwZTogbnBtCnN1bW1hcnk6IEFuIEhUVFAvMS4xIGNsaWVudCwgd3JpdHRlbiBmcm9tIHNjcmF0Y2ggZm9yIE5vZGUuanMKaG9tZXBhZ2U6IGh0dHBzOi8vdW5kaWNpLm5vZGVqcy5vcmcKbGljZW5zZTogbWl0CmxpY2Vuc2VzOgotIHNvdXJjZXM6IExJQ0VOU0UKICB0ZXh0OiB8CiAgICBNSVQgTGljZW5zZQoKICAgIENvcHlyaWdodCAoYykgTWF0dGVvIENvbGxpbmEgYW5kIFVuZGljaSBjb250cmlidXRvcnMKCiAgICBQZXJtaXNzaW9uIGlzIGhlcmVieSBncmFudGVkLCBmcmVlIG9mIGNoYXJnZSwgdG8gYW55IHBlcnNvbiBvYnRhaW5pbmcgYSBjb3B5CiAgICBvZiB0aGlzIHNvZnR3YXJlIGFuZCBhc3NvY2lhdGVkIGRvY3VtZW50YXRpb24gZmlsZXMgKHRoZSAiU29mdHdhcmUiKSwgdG8gZGVhbAogICAgaW4gdGhlIFNvZnR3YXJlIHdpdGhvdXQgcmVzdHJpY3Rpb24sIGluY2x1ZGluZyB3aXRob3V0IGxpbWl0YXRpb24gdGhlIHJpZ2h0cwogICAgdG8gdXNlLCBjb3B5LCBtb2RpZnksIG1lcmdlLCBwdWJsaXNoLCBkaXN0cmlidXRlLCBzdWJsaWNlbnNlLCBhbmQvb3Igc2VsbAogICAgY29waWVzIG9mIHRoZSBTb2Z0d2FyZSwgYW5kIHRvIHBlcm1pdCBwZXJzb25zIHRvIHdob20gdGhlIFNvZnR3YXJlIGlzCiAgICBmdXJuaXNoZWQgdG8gZG8gc28sIHN1YmplY3QgdG8gdGhlIGZvbGxvd2luZyBjb25kaXRpb25zOgoKICAgIFRoZSBhYm92ZSBjb3B5cmlnaHQgbm90aWNlIGFuZCB0aGlzIHBlcm1pc3Npb24gbm90aWNlIHNoYWxsIGJlIGluY2x1ZGVkIGluIGFsbAogICAgY29waWVzIG9yIHN1YnN0YW50aWFsIHBvcnRpb25zIG9mIHRoZSBTb2Z0d2FyZS4KCiAgICBUSEUgU09GVFdBUkUgSVMgUFJPVklERUQgIkFTIElTIiwgV0lUSE9VVCBXQVJSQU5UWSBPRiBBTlkgS0lORCwgRVhQUkVTUyBPUgogICAgSU1QTElFRCwgSU5DTFVESU5HIEJVVCBOT1QgTElNSVRFRCBUTyBUSEUgV0FSUkFOVElFUyBPRiBNRVJDSEFOVEFCSUxJVFksCiAgICBGSVRORVNTIEZPUiBBIFBBUlRJQ1VMQVIgUFVSUE9TRSBBTkQgTk9OSU5GUklOR0VNRU5ULiBJTiBOTyBFVkVOVCBTSEFMTCBUSEUKICAgIEFVVEhPUlMgT1IgQ09QWVJJR0hUIEhPTERFUlMgQkUgTElBQkxFIEZPUiBBTlkgQ0xBSU0sIERBTUFHRVMgT1IgT1RIRVIKICAgIExJQUJJTElUWSwgV0hFVEhFUiBJTiBBTiBBQ1RJT04gT0YgQ09OVFJBQ1QsIFRPUlQgT1IgT1RIRVJXSVNFLCBBUklTSU5HIEZST00sCiAgICBPVVQgT0YgT1IgSU4gQ09OTkVDVElPTiBXSVRIIFRIRSBTT0ZUV0FSRSBPUiBUSEUgVVNFIE9SIE9USEVSIERFQUxJTkdTIElOIFRIRQogICAgU09GVFdBUkUuCi0gc291cmNlczogUkVBRE1FLm1kCiAgdGV4dDogTUlUCi0gc291cmNlczogbGliL3dlYi9mZXRjaC9MSUNFTlNFCiAgdGV4dDogfAogICAgTUlUIExpY2Vuc2UKCiAgICBDb3B5cmlnaHQgKGMpIDIwMjAgRXRoYW4gQXJyb3dvb2QKCiAgICBQZXJtaXNzaW9uIGlzIGhlcmVieSBncmFudGVkLCBmcmVlIG9mIGNoYXJnZSwgdG8gYW55IHBlcnNvbiBvYnRhaW5pbmcgYSBjb3B5CiAgICBvZiB0aGlzIHNvZnR3YXJlIGFuZCBhc3NvY2lhdGVkIGRvY3VtZW50YXRpb24gZmlsZXMgKHRoZSAiU29mdHdhcmUiKSwgdG8gZGVhbAogICAgaW4gdGhlIFNvZnR3YXJlIHdpdGhvdXQgcmVzdHJpY3Rpb24sIGluY2x1ZGluZyB3aXRob3V0IGxpbWl0YXRpb24gdGhlIHJpZ2h0cwogICAgdG8gdXNlLCBjb3B5LCBtb2RpZnksIG1lcmdlLCBwdWJsaXNoLCBkaXN0cmlidXRlLCBzdWJsaWNlbnNlLCBhbmQvb3Igc2VsbAogICAgY29waWVzIG9mIHRoZSBTb2Z0d2FyZSwgYW5kIHRvIHBlcm1pdCBwZXJzb25zIHRvIHdob20gdGhlIFNvZnR3YXJlIGlzCiAgICBmdXJuaXNoZWQgdG8gZG8gc28sIHN1YmplY3QgdG8gdGhlIGZvbGxvd2luZyBjb25kaXRpb25zOgoKICAgIFRoZSBhYm92ZSBjb3B5cmlnaHQgbm90aWNlIGFuZCB0aGlzIHBlcm1pc3Npb24gbm90aWNlIHNoYWxsIGJlIGluY2x1ZGVkIGluIGFsbAogICAgY29waWVzIG9yIHN1YnN0YW50aWFsIHBvcnRpb25zIG9mIHRoZSBTb2Z0d2FyZS4KCiAgICBUSEUgU09GVFdBUkUgSVMgUFJPVklERUQgIkFTIElTIiwgV0lUSE9VVCBXQVJSQU5UWSBPRiBBTlkgS0lORCwgRVhQUkVTUyBPUgogICAgSU1QTElFRCwgSU5DTFVESU5HIEJVVCBOT1QgTElNSVRFRCBUTyBUSEUgV0FSUkFOVElFUyBPRiBNRVJDSEFOVEFCSUxJVFksCiAgICBGSVRORVNTIEZPUiBBIFBBUlRJQ1VMQVIgUFVSUE9TRSBBTkQgTk9OSU5GUklOR0VNRU5ULiBJTiBOTyBFVkVOVCBTSEFMTCBUSEUKICAgIEFVVEhPUlMgT1IgQ09QWVJJR0hUIEhPTERFUlMgQkUgTElBQkxFIEZPUiBBTlkgQ0xBSU0sIERBTUFHRVMgT1IgT1RIRVIKICAgIExJQUJJTElUWSwgV0hFVEhFUiBJTiBBTiBBQ1RJT04gT0YgQ09OVFJBQ1QsIFRPUlQgT1IgT1RIRVJXSVNFLCBBUklTSU5HIEZST00sCiAgICBPVVQgT0YgT1IgSU4gQ09OTkVDVElPTiBXSVRIIFRIRSBTT0ZUV0FSRSBPUiBUSEUgVVNFIE9SIE9USEVSIERFQUxJTkdTIElOIFRIRQogICAgU09GVFdBUkUuCm5vdGljZXM6IFtdCg==",
+              validate=True,
+          )
+
+          assert hashlib.sha256(license_data).hexdigest() == (
+              "bef8e36f8ed8153395a4360a270717c1bc97689a2f2774fe50abf3dd4ade6368"
+          )
+
+          with (destination / "undici.dep.yml").open("xb") as stream:
+              stream.write(license_data)
+
+          assert hashlib.sha256(
+              (destination / "index.js").read_bytes()
+          ).hexdigest() == expected
+
+          inventory = {}
+
+          for path in sorted(destination.iterdir()):
+              assert path.is_file()
+              assert not path.is_symlink()
+              assert path.stat().st_nlink == 1
+
+              inventory[path.name] = {
+                  "size": path.stat().st_size,
+                  "sha256": hashlib.sha256(
+                      path.read_bytes()
+                  ).hexdigest(),
+              }
+
+          with (destination / "retention-manifest.json").open("x") as stream:
+              json.dump({
+                  "revision": os.environ["GITHUB_SHA"],
+                  "run_id": os.environ["GITHUB_RUN_ID"],
+                  "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                  "upstream_revision": os.environ["UPSTREAM_REVISION"],
+                  "files": inventory,
+              }, stream, indent=2, sort_keys=True)
+              stream.write("\n")
+
+          for name, record in inventory.items():
+              print(name, record["size"], record["sha256"])
+
+          print("PASS: Exact previously qualified executable retained.")
+          print("PASS: Candidate retention inventory prepared.")
+          PYCODE
+
+      - name: Prepare run-specific raw artifact names
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+
+          python3 -I -B - "$QUALIFICATION_ROOT" <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+
+          root = Path(sys.argv[1])
+          source = root / "candidate-retention"
+          destination = root / "candidate-raw"
+          received = root / "candidate-received"
+
+          destination.mkdir(mode=0o700)
+          received.mkdir(mode=0o700)
+
+          run = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+
+          assert re.fullmatch(r"[1-9][0-9]*", run)
+          assert re.fullmatch(r"[1-9][0-9]*", attempt)
+
+          prefix = f"checkout-{run}-{attempt}-"
+
+          manifest = json.loads(
+              (source / "retention-manifest.json").read_text()
+          )
+
+          assert manifest["revision"] == os.environ["GITHUB_SHA"]
+          assert manifest["run_id"] == run
+          assert manifest["run_attempt"] == attempt
+
+          expected = ['index.js', 'package.json', 'problem-matcher.json', 'package-lock.json', 'system-package-inventory.txt', 'distribution-inventory.json', 'patched-signature-audit.json', 'baseline-signature-audit.json', 'undici.dep.yml', 'retention-manifest.json']
+
+          assert set(manifest["files"]) == (
+              set(expected) - {"retention-manifest.json"}
+          )
+
+          assert set(path.name for path in source.iterdir()) == set(expected)
+
+          for name in expected:
+              path = source / name
+
+              assert path.is_file()
+              assert not path.is_symlink()
+              assert path.stat().st_nlink == 1
+              assert path.stat().st_uid == os.geteuid()
+              assert 0 < path.stat().st_size <= 64 * 1024 * 1024
+
+              data = path.read_bytes()
+
+              if name != "retention-manifest.json":
+                  record = manifest["files"][name]
+                  assert len(data) == record["size"]
+                  assert hashlib.sha256(data).hexdigest() == record["sha256"]
+
+              with (destination / (prefix + name)).open("xb") as stream:
+                  stream.write(data)
+
+              print("RAW", prefix + name,
+                    len(data), hashlib.sha256(data).hexdigest())
+
+          with open(os.environ["GITHUB_ENV"], "a") as stream:
+              stream.write(f"CANDIDATE_PREFIX={prefix}\n")
+
+          print("PASS: Ten run-specific raw artifacts prepared.")
+          PYCODE
+
+      - name: Upload candidate member index.js
+        id: raw-1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}index.js
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member package.json
+        id: raw-2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}package.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member problem-matcher.json
+        id: raw-3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}problem-matcher.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member package-lock.json
+        id: raw-4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}package-lock.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member system-package-inventory.txt
+        id: raw-5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}system-package-inventory.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member distribution-inventory.json
+        id: raw-6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}distribution-inventory.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member patched-signature-audit.json
+        id: raw-7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}patched-signature-audit.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member baseline-signature-audit.json
+        id: raw-8
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}baseline-signature-audit.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member undici.dep.yml
+        id: raw-9
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}undici.dep.yml
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload candidate member retention-manifest.json
+        id: raw-10
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          archive: false
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-raw/${{ env.CANDIDATE_PREFIX }}retention-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Verify exact artifact ID inventory
+        shell: bash
+        env:
+          ARTIFACT_IDS: ${{ steps.raw-1.outputs.artifact-id }},${{ steps.raw-2.outputs.artifact-id }},${{ steps.raw-3.outputs.artifact-id }},${{ steps.raw-4.outputs.artifact-id }},${{ steps.raw-5.outputs.artifact-id }},${{ steps.raw-6.outputs.artifact-id }},${{ steps.raw-7.outputs.artifact-id }},${{ steps.raw-8.outputs.artifact-id }},${{ steps.raw-9.outputs.artifact-id }},${{ steps.raw-10.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PYCODE'
+          import os
+          import re
+          ids = os.environ['ARTIFACT_IDS'].split(',')
+          assert len(ids) == len(set(ids)) == 10
+          assert all(re.fullmatch(r'[1-9][0-9]*', i) for i in ids)
+          print('PASS: Exact ten artifact IDs:', ','.join(ids))
+          PYCODE
+
+      - name: Retrieve exact candidate artifact IDs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ steps.raw-1.outputs.artifact-id }},${{ steps.raw-2.outputs.artifact-id }},${{ steps.raw-3.outputs.artifact-id }},${{ steps.raw-4.outputs.artifact-id }},${{ steps.raw-5.outputs.artifact-id }},${{ steps.raw-6.outputs.artifact-id }},${{ steps.raw-7.outputs.artifact-id }},${{ steps.raw-8.outputs.artifact-id }},${{ steps.raw-9.outputs.artifact-id }},${{ steps.raw-10.outputs.artifact-id }}
+          path: ${{ env.QUALIFICATION_ROOT }}/candidate-received
+          merge-multiple: true
+          skip-decompress: true
+          digest-mismatch: error
+
+      - name: Verify retained raw candidate bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 -I -B - "$QUALIFICATION_ROOT" <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          import os
+          import sys
+
+          root = Path(sys.argv[1])
+          source = root / "candidate-raw"
+          received = root / "candidate-received"
+          prefix = os.environ["CANDIDATE_PREFIX"]
+
+          expected = {
+              prefix + name for name in ['index.js', 'package.json', 'problem-matcher.json', 'package-lock.json', 'system-package-inventory.txt', 'distribution-inventory.json', 'patched-signature-audit.json', 'baseline-signature-audit.json', 'undici.dep.yml', 'retention-manifest.json']
+          }
+
+          assert set(path.name for path in source.iterdir()) == expected
+          assert set(path.name for path in received.iterdir()) == expected
+
+          for name in sorted(expected):
+              original = source / name
+              recovered = received / name
+
+              assert recovered.is_file()
+              assert not recovered.is_symlink()
+              assert recovered.stat().st_nlink == 1
+              assert recovered.stat().st_uid == os.geteuid()
+              assert recovered.stat().st_size == original.stat().st_size
+
+              assert recovered.read_bytes() == original.read_bytes()
+
+              print("PASS: Exact raw member", name,
+                    hashlib.sha256(recovered.read_bytes()).hexdigest())
+
+          assert hashlib.sha256(
+              (received / (prefix + "index.js")).read_bytes()
+          ).hexdigest() == (
+              "116aa6f7b8efa570e95179673c8d067b39069df63915f0b805a413723b798cac"
+          )
+
+          print("PASS: All ten retained raw artifacts verified.")
+          print("PASS: No archive extraction performed.")
+          PYCODE
