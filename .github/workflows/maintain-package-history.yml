@@ -29,7 +29,7 @@ jobs:
       image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
     steps:
       - name: Install maintenance dependencies
-        run: pacman -Syu --noconfirm --needed python github-cli git
+        run: "chmod 700 /etc/pacman.d/gnupg || exit 1\npacman-key --init || exit 1\npacman-key --populate archlinux || exit 1\npacman -Syu --noconfirm --needed python github-cli git || exit 1\npacman-key --populate archlinux || exit 1\n"
 
       - name: Checkout infrastructure
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,7 +57,7 @@ jobs:
       image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
     steps:
       - name: Install maintenance dependencies
-        run: pacman -Syu --noconfirm --needed python github-cli git
+        run: "chmod 700 /etc/pacman.d/gnupg || exit 1\npacman-key --init || exit 1\npacman-key --populate archlinux || exit 1\npacman -Syu --noconfirm --needed python github-cli git || exit 1\npacman-key --populate archlinux || exit 1\n"
 
       - name: Checkout infrastructure
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

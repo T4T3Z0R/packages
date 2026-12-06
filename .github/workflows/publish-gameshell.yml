@@ -225,8 +225,12 @@ jobs:
       - name: Install validation dependencies
         run: |
           set -euo pipefail
+          chmod 700 /etc/pacman.d/gnupg || exit 1
+          pacman-key --init || exit 1
+          pacman-key --populate archlinux || exit 1
           pacman -Syu --noconfirm --needed \
-            base-devel bash gawk gettext git namcap python
+            base-devel bash gawk gettext git namcap python || exit 1
+          pacman-key --populate archlinux || exit 1
 
       - name: Checkout package infrastructure
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -738,8 +742,12 @@ jobs:
       - name: Install publishing dependencies
         run: |
           set -euo pipefail
+          chmod 700 /etc/pacman.d/gnupg || exit 1
+          pacman-key --init || exit 1
+          pacman-key --populate archlinux || exit 1
           pacman -Syu --noconfirm --needed \
-            git github-cli gnupg python libarchive diffutils
+            git github-cli gnupg python libarchive diffutils || exit 1
+          pacman-key --populate archlinux || exit 1
 
       - name: Checkout package infrastructure
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

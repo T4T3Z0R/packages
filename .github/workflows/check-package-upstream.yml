@@ -36,7 +36,11 @@ jobs:
       - name: Install discovery dependencies
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git github-cli
+          chmod 700 /etc/pacman.d/gnupg || exit 1
+          pacman-key --init || exit 1
+          pacman-key --populate archlinux || exit 1
+          pacman -Syu --noconfirm --needed python git github-cli || exit 1
+          pacman-key --populate archlinux || exit 1
           command -v vercmp
 
       - name: Checkout package infrastructure
@@ -238,7 +242,11 @@ jobs:
       - name: Install discovery dependencies
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git github-cli
+          chmod 700 /etc/pacman.d/gnupg || exit 1
+          pacman-key --init || exit 1
+          pacman-key --populate archlinux || exit 1
+          pacman -Syu --noconfirm --needed python git github-cli || exit 1
+          pacman-key --populate archlinux || exit 1
           command -v vercmp
 
       - name: Checkout production source

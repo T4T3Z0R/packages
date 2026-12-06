@@ -36,7 +36,11 @@ jobs:
       - name: Install read-only dependencies
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git github-cli
+          chmod 700 /etc/pacman.d/gnupg || exit 1
+          pacman-key --init || exit 1
+          pacman-key --populate archlinux || exit 1
+          pacman -Syu --noconfirm --needed python git github-cli || exit 1
+          pacman-key --populate archlinux || exit 1
           command -v vercmp
 
       - name: Checkout production source
@@ -127,7 +131,11 @@ jobs:
       - name: Install selection dependencies
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git github-cli curl diffutils
+          chmod 700 /etc/pacman.d/gnupg || exit 1
+          pacman-key --init || exit 1
+          pacman-key --populate archlinux || exit 1
+          pacman -Syu --noconfirm --needed python git github-cli curl diffutils || exit 1
+          pacman-key --populate archlinux || exit 1
 
           for tool in python3 git gh curl makepkg runuser vercmp diff cmp sort useradd install mktemp chmod; do
             command -v "$tool" >/dev/null

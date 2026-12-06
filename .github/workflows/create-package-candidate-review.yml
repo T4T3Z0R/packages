@@ -72,7 +72,11 @@ jobs:
       - name: Install discovery dependencies
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git github-cli curl
+          chmod 700 /etc/pacman.d/gnupg || exit 1
+          pacman-key --init || exit 1
+          pacman-key --populate archlinux || exit 1
+          pacman -Syu --noconfirm --needed python git github-cli curl || exit 1
+          pacman-key --populate archlinux || exit 1
           command -v curl
           command -v vercmp
 

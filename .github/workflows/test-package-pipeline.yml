@@ -122,7 +122,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-yaml actionlint shellcheck
+        run: "chmod 700 /etc/pacman.d/gnupg || exit 1\npacman-key --init || exit 1\npacman-key --populate archlinux || exit 1\npacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-yaml actionlint shellcheck || exit 1\npacman-key --populate archlinux || exit 1\n"
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
