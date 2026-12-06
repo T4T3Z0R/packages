@@ -121,7 +121,7 @@ jobs:
             file="${name}-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst"
             source="build/ghostty/$file"
             test -s "$source"
-            bsdtar -xOf "$source" .PKGINFO | grep -Fxq "pkgname = $name"
+            bsdtar -xOf "$source" .PKGINFO | grep -Fx "pkgname = $name" >/dev/null
             cp -- "$source" candidate/
             printf '%s\n' "$file" >> evidence/package-names.txt
           done
@@ -275,7 +275,7 @@ jobs:
           [[ "${actual[*]}" == "${expected_files[*]}" ]]
           for i in "${!files[@]}"; do
             bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[i]}" .PKGINFO |
-              grep -Fxq "pkgname = ${expected[i]}"
+              grep -Fx "pkgname = ${expected[i]}" >/dev/null
           done
           mkdir -p package-output
           for file in "${files[@]}"; do

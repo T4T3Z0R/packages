@@ -184,10 +184,10 @@ jobs:
           debug_file="${debug[0]##*/}"
           [[ "$main_file" == "wezterm-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           [[ "$debug_file" == "wezterm-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
-          bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fxq 'pkgname = wezterm'
-          bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fxq 'pkgname = wezterm-debug'
-          bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
-          bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
+          bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm' >/dev/null
+          bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm-debug' >/dev/null
+          bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
+          bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
 
           listing="$(mktemp)"
           trap 'rm -f "$listing"' EXIT
@@ -330,10 +330,10 @@ jobs:
           [[ "${files[0]}" == "wezterm-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           [[ "${files[1]}" == "wezterm-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           (cd /tmp/w01-package-transport/validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fxq 'pkgname = wezterm'
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fxq 'pkgname = wezterm-debug'
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm' >/dev/null
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fx 'pkgname = wezterm-debug' >/dev/null
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
+          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
           mkdir -p package-output
           cp -- "/tmp/w01-package-transport/validated/candidate/${files[0]}" "/tmp/w01-package-transport/validated/candidate/${files[1]}" package-output/
           {
