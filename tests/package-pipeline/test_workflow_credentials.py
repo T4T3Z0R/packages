@@ -820,7 +820,7 @@ class NotificationCredentialTests(unittest.TestCase):
 # W01-D: Reviewed immutable workflow dependency boundary.
 # Update these identities only through reviewed dependency changes.
 APPROVED_ACTIONS = frozenset({
-    "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
 })
@@ -924,7 +924,7 @@ class WorkflowDependencyTests(unittest.TestCase):
                         {
                             "uses": (
                                 "actions/checkout@"
-                                "d23441a48e516b6c34aea4fa41551a30e30af803"
+                                "3d3c42e5aac5ba805825da76410c181273ba90b1"
                             ),
                             "with": {
                                 "persist-credentials": False,
@@ -976,10 +976,13 @@ class WorkflowDependencyTests(unittest.TestCase):
     def test_mutable_and_unapproved_actions_rejected(self):
         for action in (
             "actions/checkout@v6",
+            "actions/checkout@v7",
+            "actions/checkout@v7.0.1",
+            "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
             "actions/checkout@main",
             "actions/checkout@" + "a" * 40,
             "other/checkout@"
-            "d23441a48e516b6c34aea4fa41551a30e30af803",
+            "3d3c42e5aac5ba805825da76410c181273ba90b1",
             "./.github/actions/unknown",
             "docker://archlinux:latest",
             None,
