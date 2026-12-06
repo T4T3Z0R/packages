@@ -244,6 +244,8 @@ jobs:
                 done; \
                 test "$required" = 1; \
               done; \
+              pacman-key --init; \
+              pacman-key --populate archlinux; \
               pacman -Syu --noconfirm --needed \
                 nodejs-lts-krypton npm git python diffutils; \
               node --version; \
@@ -253,9 +255,14 @@ jobs:
           WORKDIR /work
           DOCKERFILE
 
-          docker build --no-cache --pull=false \
+          docker build --no-cache --pull=false --progress=plain \
             --tag w01-checkout-qualification:local \
-            "$QUALIFICATION_ROOT/container"
+            "$QUALIFICATION_ROOT/container" 2>&1 | tee "$QUALIFICATION_ROOT/container-build.log"
+
+          if grep -E "==> ERROR:|error: command failed to execute correctly" "$QUALIFICATION_ROOT/container-build.log"; then
+            echo "STOP: Package transaction reported an error." >&2
+            exit 1
+          fi
 
           image_id="$(docker image inspect \
             --format '{{.Id}}' \
@@ -289,14 +296,19 @@ jobs:
             --mount "type=bind,src=$root/patched,dst=/patched,readonly" \
             --mount "type=bind,src=$root/acquisition,dst=/work" \
             --env HOME=/work/home \
-            --env NPM_CONFIG_USERCONFIG=/dev/null \
-            --env NPM_CONFIG_GLOBALCONFIG=/dev/null \
+            --env NPM_CONFIG_USERCONFIG=/work/home/user.npmrc \
+            --env NPM_CONFIG_GLOBALCONFIG=/work/home/global.npmrc \
             --env NPM_CONFIG_REGISTRY=https://registry.npmjs.org \
             --env NPM_CONFIG_CACHE=/work/cache \
             --env NPM_CONFIG_IGNORE_SCRIPTS=true \
             "$QUALIFICATION_IMAGE" \
             bash -euo pipefail -c '
               mkdir "$HOME" /work/cache
+              : > "$NPM_CONFIG_USERCONFIG"
+              : > "$NPM_CONFIG_GLOBALCONFIG"
+              test "$(npm config get userconfig)" = "$NPM_CONFIG_USERCONFIG"
+              test "$(npm config get globalconfig)" = "$NPM_CONFIG_GLOBALCONFIG"
+              test "$(npm config get ignore-scripts)" = true
               for label in baseline patched; do
                 mkdir "/work/$label"
                 cp -a "/$label/." "/work/$label/"
@@ -341,13 +353,18 @@ jobs:
               --mount "type=bind,src=$root/acquisition/cache,dst=/cache,readonly" \
               --mount "type=bind,src=$destination,dst=/work" \
               --env HOME=/work/home \
-              --env NPM_CONFIG_USERCONFIG=/dev/null \
-              --env NPM_CONFIG_GLOBALCONFIG=/dev/null \
+              --env NPM_CONFIG_USERCONFIG=/work/home/user.npmrc \
+              --env NPM_CONFIG_GLOBALCONFIG=/work/home/global.npmrc \
               --env NPM_CONFIG_CACHE=/work/cache \
               --env NPM_CONFIG_IGNORE_SCRIPTS=true \
               "$QUALIFICATION_IMAGE" \
               bash -euo pipefail -c '
                 mkdir "$HOME" /work/cache /work/source
+                : > "$NPM_CONFIG_USERCONFIG"
+                : > "$NPM_CONFIG_GLOBALCONFIG"
+                test "$(npm config get userconfig)" = "$NPM_CONFIG_USERCONFIG"
+                test "$(npm config get globalconfig)" = "$NPM_CONFIG_GLOBALCONFIG"
+                test "$(npm config get ignore-scripts)" = true
 
                 cp -a /cache/. /work/cache/
                 cp -a /input/. /work/source/
@@ -468,13 +485,18 @@ jobs:
               --mount "type=bind,src=$root/acquisition/cache,dst=/cache,readonly" \
               --mount "type=bind,src=$destination,dst=/work" \
               --env HOME=/work/home \
-              --env NPM_CONFIG_USERCONFIG=/dev/null \
-              --env NPM_CONFIG_GLOBALCONFIG=/dev/null \
+              --env NPM_CONFIG_USERCONFIG=/work/home/user.npmrc \
+              --env NPM_CONFIG_GLOBALCONFIG=/work/home/global.npmrc \
               --env NPM_CONFIG_CACHE=/work/cache \
               --env NPM_CONFIG_IGNORE_SCRIPTS=true \
               "$QUALIFICATION_IMAGE" \
               bash -euo pipefail -c '
                 mkdir "$HOME" /work/cache /work/source
+                : > "$NPM_CONFIG_USERCONFIG"
+                : > "$NPM_CONFIG_GLOBALCONFIG"
+                test "$(npm config get userconfig)" = "$NPM_CONFIG_USERCONFIG"
+                test "$(npm config get globalconfig)" = "$NPM_CONFIG_GLOBALCONFIG"
+                test "$(npm config get ignore-scripts)" = true
                 cp -a /cache/. /work/cache/
                 cp -a /input/. /work/source/
                 cd /work/source
