@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   produce:
-    cache-mode: read-write
+    cache-mode: write
     if: >-
       github.repository == 'T4T3Z0R/packages' &&
       github.ref == 'refs/heads/qualification/w01-cache' &&
