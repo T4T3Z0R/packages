@@ -133,10 +133,96 @@ jobs:
         run: |
           set -euo pipefail
 
-          docker pull "$BASE_IMAGE"
+          docker version
+          docker info --format '{{json .DriverStatus}}'
 
-          test "$(docker image inspect \
-            --format '{{.Id}}' "$BASE_IMAGE")" = "$BASE_IMAGE_ID"
+          docker pull --platform linux/amd64 "$BASE_IMAGE"
+
+          docker buildx imagetools inspect --raw "$BASE_IMAGE" \
+            > "$QUALIFICATION_ROOT/base-manifest.json"
+
+          docker image inspect "$BASE_IMAGE" \
+            > "$QUALIFICATION_ROOT/base-image-inspect.json"
+
+          python3 -I -B - "$QUALIFICATION_ROOT" <<'PYCODE'
+          from pathlib import Path
+          import hashlib
+          import json
+          import os
+          import sys
+
+          root = Path(sys.argv[1])
+
+          reference = os.environ["BASE_IMAGE"]
+          expected_config = os.environ["BASE_IMAGE_ID"]
+          expected_manifest = reference.rsplit("@", 1)[1]
+
+          raw = (root / "base-manifest.json").read_bytes()
+
+          # Buildx may append a display newline. Accept it
+          # only if removing that one byte restores the
+          # exact authenticated manifest digest.
+          candidates = [raw]
+
+          if raw.endswith(bytes([10])):
+              candidates.append(raw[:-1])
+
+          verified = [
+              data for data in candidates
+              if "sha256:" + hashlib.sha256(data).hexdigest()
+              == expected_manifest
+          ]
+
+          assert len(verified) == 1, "Registry manifest digest mismatch"
+
+          manifest = json.loads(verified[0])
+
+          assert manifest["schemaVersion"] == 2
+          assert "manifests" not in manifest, "Unexpected image index"
+          assert manifest["config"]["digest"] == expected_config
+
+          images = json.loads(
+              (root / "base-image-inspect.json").read_text()
+          )
+
+          assert len(images) == 1
+
+          image = images[0]
+
+          actual_id = image["Id"]
+
+          print("Expected registry digest:", expected_manifest)
+          print("Verified configuration digest:", expected_config)
+          print("Actual Docker image ID:", actual_id)
+          print("Docker repository digests:", image["RepoDigests"])
+          print("Docker architecture:", image["Architecture"])
+          print("Docker OS:", image["Os"])
+
+          assert image["Architecture"] == "amd64"
+          assert image["Os"] == "linux"
+
+          allowed_references = {
+              reference,
+              reference.removeprefix("docker.io/"),
+          }
+
+          assert allowed_references.intersection(
+              image["RepoDigests"]
+          ), "Local repository digest mismatch"
+
+          assert actual_id in {
+              expected_manifest,
+              expected_config,
+          }, "Unexpected local image identity"
+
+          descriptor = image.get("Descriptor")
+
+          if descriptor:
+              assert descriptor["digest"] == expected_manifest
+
+          print("PASS: Authenticated manifest and configuration identities.")
+          print("PASS: Local Docker image identity reconciled.")
+          PYCODE
 
           mkdir "$QUALIFICATION_ROOT/container"
 
@@ -274,7 +360,7 @@ jobs:
                   --ignore-scripts --no-audit --no-fund
 
                 cp -- dist/problem-matcher.json /work/problem-matcher.json
-                printf "%s  %s\\n" "31430dcd64d833e6baa706d65803cb80ee2fb6ac20a35267b086218bbc210cb7" /work/problem-matcher.json |
+                printf "%s  %s\n" "31430dcd64d833e6baa706d65803cb80ee2fb6ac20a35267b086218bbc210cb7" /work/problem-matcher.json |
                   sha256sum --strict -c -
 
                 rm -rf -- dist
