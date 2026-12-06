@@ -607,8 +607,8 @@ class EngrampaTests(unittest.TestCase):
             "retention-days: 7",
             "default: false",
             "scripts/package-pipeline/build/engrampa-build-as-unprivileged-user-2.sh",
-            "assemble-repository.sh",
-            "publish-repository.sh",
+            "sign-approved-repository.sh",
+            "publish-verified-repository.sh",
             "engrampa-debug",
         ):
             with self.subTest(marker=marker):

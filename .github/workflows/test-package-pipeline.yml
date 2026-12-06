@@ -166,7 +166,23 @@ jobs:
           done
 
       - name: Verify shell syntax
-        run: bash -n scripts/package-pipeline/assemble-repository.sh scripts/package-pipeline/publish-repository.sh
+        run: |
+          set -euo pipefail
+          for script in \
+            scripts/package-pipeline/assemble-repository.sh \
+            scripts/package-pipeline/publish-repository.sh \
+            scripts/package-pipeline/isolated-gnupg.sh \
+            scripts/package-pipeline/sign-approved-repository.sh \
+            scripts/package-pipeline/publish-verified-repository.sh
+          do
+            bash -n "$script"
+          done
+
+      - name: Verify signing lifecycle policy
+        run: python -m unittest discover -s tests/package-pipeline -p 'test_signing_workflow_policy.py' -v
+
+      - name: Verify disposable signing lifecycle
+        run: python -m unittest discover -s tests/package-pipeline -p 'test_signing_lifecycle.py' -v
 
       - name: Verify shared composite callers
         run: python -I -B -m unittest discover -s tests/package-pipeline -p 'test_composite_callers.py' -v

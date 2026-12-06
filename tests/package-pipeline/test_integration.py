@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -21,6 +22,16 @@ class RepositoryIntegrationTests(unittest.TestCase):
         (self.root / "gnupg").mkdir(mode=0o700)
 
         self.env = os.environ.copy()
+        for name in (
+            "ARCH_REPO_SIGNING_KEY",
+            "ARCH_REPO_SIGNING_PASSPHRASE",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GPG_AGENT_INFO",
+            "ADDITIONAL_PACKAGE_FILES",
+        ):
+            self.env.pop(name, None)
+
         self.env.update({
             "GNUPGHOME": str(self.root / "gnupg"),
             "GITHUB_WORKSPACE": str(self.root),
@@ -33,6 +44,12 @@ class RepositoryIntegrationTests(unittest.TestCase):
             "ARCH_REPO_SIGNING_PASSPHRASE": "test-only",
             "PATH": str(self.root / "bin") + os.pathsep + self.env["PATH"],
         })
+
+        self.addCleanup(
+            self.run_command,
+            ["gpgconf", "--homedir", self.env["GNUPGHOME"],
+             "--kill", "all"],
+        )
 
         self.run_command([
             "gpg", "--batch", "--pinentry-mode", "loopback",
@@ -148,6 +165,278 @@ class RepositoryIntegrationTests(unittest.TestCase):
             "--output", str(package) + ".sig",
             "--detach-sign", str(package),
         ], check=True)
+
+    def prepare_isolated_signing_fixture(self):
+        # Generate a dedicated certification primary and signing
+        # subkey without using any actual repository credentials.
+        uid = "Isolated Signing Integration <isolated@example.invalid>"
+
+        self.run_command([
+            "gpg", "--batch", "--pinentry-mode", "loopback",
+            "--passphrase", "",
+            "--quick-generate-key", uid, "ed25519", "cert", "1d",
+        ], check=True)
+
+        records = self.run_command([
+            "gpg", "--batch", "--with-colons",
+            "--list-secret-keys", uid,
+        ], check=True).stdout
+
+        primary = next(
+            line.split(":")[9]
+            for line in records.splitlines()
+            if line.startswith("fpr:")
+        )
+
+        self.run_command([
+            "gpg", "--batch", "--pinentry-mode", "loopback",
+            "--passphrase", "",
+            "--quick-add-key", primary, "ed25519", "sign", "1d",
+        ], check=True)
+
+        records = self.run_command([
+            "gpg", "--batch", "--with-colons",
+            "--list-secret-keys", uid,
+        ], check=True).stdout
+
+        fingerprints = [
+            line.split(":")[9]
+            for line in records.splitlines()
+            if line.startswith("fpr:")
+        ]
+
+        self.assertEqual(len(fingerprints), 2)
+        self.key = fingerprints[1]
+        self.env["SIGNING_SUBKEY"] = self.key
+
+        public = self.run_command([
+            "gpg", "--batch", "--armor", "--export", primary,
+        ], check=True).stdout
+
+        secret = self.run_command([
+            "gpg", "--batch", "--pinentry-mode", "loopback",
+            "--passphrase", "", "--armor",
+            "--export-secret-subkeys", primary,
+        ], check=True).stdout
+
+        self.assertIn("BEGIN PGP PRIVATE KEY BLOCK", secret)
+
+        public_file = (
+            self.root / "arch/keys/t4t3z0r-package-signing.asc"
+        )
+        public_file.write_text(public)
+
+        # Replace historical fixture signatures with signatures
+        # from the exact disposable signing subkey.
+        for package in sorted(self.fixture.glob("*.pkg.tar.zst")):
+            self.run_command([
+                "gpg", "--batch", "--yes",
+                "--local-user", self.key + "!",
+                "--output", str(package) + ".sig",
+                "--detach-sign", str(package),
+            ], check=True)
+
+        # Candidate packages must enter the signer unsigned.
+        for signature in (
+            self.root / "package-output"
+        ).glob("*.sig"):
+            signature.unlink()
+
+        self.env.update({
+            "ARCH_REPO_SIGNING_KEY": secret,
+            "ARCH_REPO_SIGNING_PASSPHRASE": "test-only",
+            "GH_TOKEN": "offline-test-token",
+            "GH_REPO": "fixture/offline",
+            "REPO_NAME": "t4t3z0r",
+        })
+
+        self.assertEqual(
+            Path(self.env["PATH"].split(os.pathsep)[0]),
+            self.root / "bin",
+        )
+
+    def assert_isolated_cleanup(self, result):
+        match = re.search(
+            r"^Initialized isolated GnuPG home: "
+            r"(/tmp/package-gpg\.[A-Za-z0-9]+)$",
+            result.stdout,
+            re.M,
+        )
+
+        self.assertIsNotNone(
+            match, result.stdout + result.stderr
+        )
+
+        home = Path(match.group(1))
+
+        socket = Path(self.run_command([
+            "gpgconf", "--homedir", str(home),
+            "--list-dirs", "agent-socket",
+        ], check=True).stdout.strip())
+
+        self.assertFalse(home.exists())
+        self.assertFalse(home.is_symlink())
+        self.assertFalse(socket.is_socket())
+
+        agent = self.run_command([
+            "gpg-connect-agent",
+            "--homedir", str(home),
+            "--no-autostart", "GETINFO pid", "/bye",
+        ])
+
+        self.assertIsNone(
+            re.search(r"^D [0-9]+$", agent.stdout, re.M)
+        )
+
+    def run_isolated_signer(self):
+        signer = (
+            ROOT / "scripts/package-pipeline/"
+            "sign-approved-repository.sh"
+        )
+
+        result = self.run_command(["bash", str(signer)])
+
+        self.assertEqual(
+            result.returncode, 0,
+            result.stdout + result.stderr,
+        )
+
+        self.assert_isolated_cleanup(result)
+
+        self.env.pop("ARCH_REPO_SIGNING_KEY")
+        self.env.pop("ARCH_REPO_SIGNING_PASSPHRASE")
+
+        output = self.root / "repo-output"
+
+        for payload in (
+            self.env["PACKAGE_FILE"],
+            "t4t3z0r.db",
+            "t4t3z0r.files",
+        ):
+            file = output / payload
+
+            verified = self.run_command([
+                "gpg", "--batch", "--status-fd", "1",
+                "--verify", str(file) + ".sig", str(file),
+            ], check=True)
+
+            self.assertEqual(
+                re.findall(
+                    r"^\[GNUPG:\] VALIDSIG ([A-F0-9]+) ",
+                    verified.stdout,
+                    re.M,
+                ),
+                [self.key],
+            )
+
+        self.assertFalse(
+            (self.root / "gh-mutation").exists()
+        )
+
+    def test_isolated_signing_and_publication(self):
+        from test_publication import MOCK_GH
+
+        self.prepare_isolated_signing_fixture()
+
+        # No historical displacement in this success case.
+        # Keep unrelated existing packages to test their retention.
+        old = self.fixture / "yazi-1.0-1-any.pkg.tar.zst"
+        old.unlink()
+        Path(str(old) + ".sig").unlink()
+
+        self.run_isolated_signer()
+
+        output = self.root / "repo-output"
+
+        expected = sorted(
+            file.name
+            for file in output.iterdir()
+            if file.is_file() and not file.is_symlink()
+        )
+
+        # Simulate GitHub only. All signing, repository assembly,
+        # archive authorization and publication scripts are real.
+        stub = self.root / "bin/gh"
+        stub.write_text(MOCK_GH)
+        stub.chmod(0o755)
+
+        log = self.root / "publication.log"
+
+        self.env.update({
+            "TEST_GH_LOG": str(log),
+            "TEST_EXPECTED_ASSETS": ",".join(expected),
+        })
+
+        publisher = (
+            ROOT / "scripts/package-pipeline/"
+            "publish-verified-repository.sh"
+        )
+
+        published = self.run_command(["bash", str(publisher)])
+
+        self.assertEqual(
+            published.returncode, 0,
+            published.stdout + published.stderr,
+        )
+
+        self.assert_isolated_cleanup(published)
+
+        operations = log.read_text().splitlines()
+
+        self.assertTrue(any(
+            operation.startswith("upload:")
+            for operation in operations
+        ))
+
+        self.assertIn(
+            "upload:t4t3z0r.db,t4t3z0r.db.sig",
+            operations,
+        )
+
+    def test_isolated_publication_failure_cleans_keyring(self):
+        self.prepare_isolated_signing_fixture()
+        self.run_isolated_signer()
+
+        # The older yazi package has been displaced. Refuse the
+        # historical release lookup, blocking live publication.
+        stub = self.root / "bin/gh"
+
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'if [[ "$1 $2" == "release view" && '
+            '"${3:-}" == "arch-history-yazi" ]]; then\n'
+            '  echo attempted > "$TEST_ROOT/history-attempt"\n'
+            "  exit 17\n"
+            "fi\n"
+            'echo unexpected > "$TEST_ROOT/gh-mutation"\n'
+            "exit 99\n"
+        )
+
+        stub.chmod(0o755)
+
+        publisher = (
+            ROOT / "scripts/package-pipeline/"
+            "publish-verified-repository.sh"
+        )
+
+        result = self.run_command(["bash", str(publisher)])
+
+        self.assertNotEqual(result.returncode, 0)
+
+        self.assertIn(
+            "Archive authorization failed", result.stderr
+        )
+
+        self.assertTrue(
+            (self.root / "history-attempt").exists()
+        )
+
+        self.assertFalse(
+            (self.root / "gh-mutation").exists()
+        )
+
+        self.assert_isolated_cleanup(result)
 
     def assemble(self):
         return self.run_command(["bash", str(ASSEMBLER)])

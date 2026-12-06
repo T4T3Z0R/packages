@@ -75,12 +75,12 @@ class WorkflowParityTests(unittest.TestCase):
             "ghostty-nautilus",
             "name: Receive verified package candidate",
             "name: Verify validated candidate",
-            "name: Sign approved packages",
+            "name: Sign and assemble approved repository",
             "name: Send Pushover approval notification",
             "name: arch-repo-publish",
             "ADDITIONAL_PACKAGE_FILES",
-            "scripts/package-pipeline/assemble-repository.sh",
-            "scripts/package-pipeline/publish-repository.sh",
+            "scripts/package-pipeline/sign-approved-repository.sh",
+            "scripts/package-pipeline/publish-verified-repository.sh",
         )
         for marker in required:
             with self.subTest(marker=marker):
@@ -164,12 +164,12 @@ class WorkflowParityTests(unittest.TestCase):
             "name: Validate unsigned candidate",
             "name: Receive verified package candidate",
             "name: Verify validated candidate",
-            "name: Sign approved package",
+            "name: Sign and assemble approved repository",
             "name: Send Pushover approval notification",
             "name: arch-repo-publish",
             "PACKAGE_NAME: gameshell",
-            "scripts/package-pipeline/assemble-repository.sh",
-            "scripts/package-pipeline/publish-repository.sh",
+            "scripts/package-pipeline/sign-approved-repository.sh",
+            "scripts/package-pipeline/publish-verified-repository.sh",
             "github.event_name == 'workflow_dispatch'",
         )
 
@@ -188,13 +188,13 @@ class WorkflowParityTests(unittest.TestCase):
         required = (
             "name: Receive verified package candidate",
             "name: Verify validated candidate",
-            "name: Sign approved package",
+            "name: Sign and assemble approved repository",
             "name: Send Pushover approval notification",
             "name: arch-repo-publish",
             "ARCH_REPO_SIGNING_PASSPHRASE",
             "PACKAGE_NAME: noctalia-custom",
-            "scripts/package-pipeline/assemble-repository.sh",
-            "scripts/package-pipeline/publish-repository.sh",
+            "scripts/package-pipeline/sign-approved-repository.sh",
+            "scripts/package-pipeline/publish-verified-repository.sh",
         )
 
         for marker in required:
@@ -212,13 +212,13 @@ class WorkflowParityTests(unittest.TestCase):
         required = (
             "name: Receive verified package candidate",
             "name: Verify validated candidate",
-            "name: Sign approved package",
+            "name: Sign and assemble approved repository",
             "name: Send Pushover approval notification",
             "name: arch-repo-publish",
             "ARCH_REPO_SIGNING_PASSPHRASE",
             "PACKAGE_NAME: noctalia-greeter-t4t3z0r",
-            "scripts/package-pipeline/assemble-repository.sh",
-            "scripts/package-pipeline/publish-repository.sh",
+            "scripts/package-pipeline/sign-approved-repository.sh",
+            "scripts/package-pipeline/publish-verified-repository.sh",
         )
 
         for marker in required:
@@ -251,12 +251,12 @@ class WorkflowParityTests(unittest.TestCase):
             "moonlight-qt-debug",
             "name: Receive verified package candidate",
             "name: Verify validated candidate",
-            "name: Sign approved packages",
+            "name: Sign and assemble approved repository",
             "name: Send Pushover approval notification",
             "name: arch-repo-publish",
             "name: Refuse existing version collisions",
-            "scripts/package-pipeline/assemble-repository.sh",
-            "scripts/package-pipeline/publish-repository.sh",
+            "scripts/package-pipeline/sign-approved-repository.sh",
+            "scripts/package-pipeline/publish-verified-repository.sh",
         )
 
         for marker in required:
@@ -294,12 +294,12 @@ class WorkflowParityTests(unittest.TestCase):
             helper_path,
             "name: Receive verified package candidate",
             "name: Verify validated candidate",
-            "name: Sign approved packages",
+            "name: Sign and assemble approved repository",
             "name: Send Pushover approval notification",
             "name: arch-repo-publish",
             "name: Refuse existing version collisions",
-            "scripts/package-pipeline/assemble-repository.sh",
-            "scripts/package-pipeline/publish-repository.sh",
+            "scripts/package-pipeline/sign-approved-repository.sh",
+            "scripts/package-pipeline/publish-verified-repository.sh",
         )
         for marker in required:
             with self.subTest(marker=marker):
@@ -337,13 +337,13 @@ class WorkflowParityTests(unittest.TestCase):
             helper_path,
             "name: Receive verified package candidate",
             "name: Verify validated candidate",
-            "name: Sign approved packages",
+            "name: Sign and assemble approved repository",
             "name: Send Pushover approval notification",
             "name: arch-repo-publish",
             "name: Refuse existing version collisions",
             "ADDITIONAL_PACKAGE_FILES",
-            "scripts/package-pipeline/assemble-repository.sh",
-            "scripts/package-pipeline/publish-repository.sh",
+            "scripts/package-pipeline/sign-approved-repository.sh",
+            "scripts/package-pipeline/publish-verified-repository.sh",
         )
 
         for value in required:
@@ -456,6 +456,8 @@ class WorkflowParityTests(unittest.TestCase):
             "ARCH_REPO_SIGNING",
             "publish-repository.sh",
             "assemble-repository.sh",
+            "sign-approved-repository.sh",
+            "publish-verified-repository.sh",
         ):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, reconciliation)

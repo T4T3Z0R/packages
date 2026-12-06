@@ -216,6 +216,9 @@ class CandidateWriteWorkflowTests(unittest.TestCase):
     def test_no_publication_access(self):
         for marker in (
             "ARCH_REPO_SIGNING_PASSPHRASE",
+            "ARCH_REPO_SIGNING_KEY",
+            "sign-approved-repository.sh",
+            "publish-verified-repository.sh",
             "publish-repository.sh",
             "makepkg",
             "gh release upload",

@@ -250,6 +250,8 @@ class ScheduledCandidateWorkflowTests(unittest.TestCase):
         )
         self.assertNotIn("makepkg", self.job)
         self.assertNotIn("publish-repository.sh", self.job)
+        self.assertNotIn("sign-approved-repository.sh", self.job)
+        self.assertNotIn("publish-verified-repository.sh", self.job)
         self.assertNotIn(
             "api.pushover.net", self.job
         )

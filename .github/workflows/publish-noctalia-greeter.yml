@@ -585,52 +585,19 @@ jobs:
             echo "PACKAGE_SHA256=$actual_sha"
           } >> "$GITHUB_ENV"
 
-      - name: Import repository signing subkey
+      - name: Sign and assemble approved repository
         env:
           ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
-        run: |
-          set -euo pipefail
-
-          test -n "$ARCH_REPO_SIGNING_KEY"
-
-          printf '%s\n' "$ARCH_REPO_SIGNING_KEY" \
-            | gpg --batch --import
-
-          gpg --batch --list-secret-keys "$SIGNING_SUBKEY"
-
-      - name: Sign approved package
-        env:
           ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-
-          pkg="package-output/${PACKAGE_FILE}"
-
-          printf '%s' "$ARCH_REPO_SIGNING_PASSPHRASE" \
-            | gpg \
-                --batch \
-                --yes \
-                --pinentry-mode loopback \
-                --passphrase-fd 0 \
-                --local-user "${SIGNING_SUBKEY}!" \
-                --output "${pkg}.sig" \
-                --detach-sign \
-                "$pkg"
-
-          gpg --verify "${pkg}.sig" "$pkg"
-
-      - name: Assemble signed repository
-        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: bash scripts/package-pipeline/assemble-repository.sh
+        run: bash scripts/package-pipeline/sign-approved-repository.sh
 
       - name: Publish rolling Arch repository
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: bash scripts/package-pipeline/publish-repository.sh
+        run: bash scripts/package-pipeline/publish-verified-repository.sh
 
       - name: Publication summary
         run: |
