@@ -817,6 +817,8 @@ jobs:
 
         # No workspace, runner socket, credentials, or writable
         # host directory is supplied to candidate execution.
+        # Variables in the quoted program expand inside the container.
+        # shellcheck disable=SC2016
         timeout --kill-after=15s 300s \
           docker run \
             --rm \
