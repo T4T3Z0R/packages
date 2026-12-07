@@ -817,6 +817,7 @@ jobs:
 
         # No workspace, runner socket, credentials, or writable
         # host directory is supplied to candidate execution.
+        runtime_status=0
         # Variables in the quoted program expand inside the container.
         # shellcheck disable=SC2016
         timeout --kill-after=15s 300s \
@@ -842,9 +843,12 @@ jobs:
             -euo pipefail -c '
               pkg="/candidate-input/$1"
 
-              test -f "$pkg"
+              test -f "$pkg" || exit 71
+              for tool in pacman setpriv env id ln mkdir bash; do
+                command -v "$tool" >/dev/null || exit 72
+              done
 
-              mkdir -p /run/w01-disabled-hooks
+              mkdir -p /run/w01-disabled-hooks || exit 73
 
               shopt -s nullglob
 
@@ -853,13 +857,13 @@ jobs:
                 /etc/pacman.d/hooks/*.hook
               do
                 ln -sfn /dev/null \
-                  "/run/w01-disabled-hooks/${hook##*/}"
+                  "/run/w01-disabled-hooks/${hook##*/}" || exit 74
               done
 
               pacman -U --noconfirm --noscriptlet \
-                --hookdir /run/w01-disabled-hooks "$pkg"
+                --hookdir /run/w01-disabled-hooks "$pkg" || exit 75
 
-              exec setpriv \
+              setpriv \
                 --reuid="$(id -u builduser)" \
                 --regid="$(id -g builduser)" \
                 --clear-groups \
@@ -871,8 +875,20 @@ jobs:
                   HOME=/home/builduser \
                   PATH=/usr/bin:/bin \
                   LANG=C.UTF-8 \
-                  bash /candidate-input/smoke-test.sh
-            ' bash "$EXPECTED_PACKAGE" </dev/null >/dev/null 2>&1
+                  bash /candidate-input/smoke-test.sh || exit 76
+            ' bash "$EXPECTED_PACKAGE" </dev/null >/dev/null 2>&1 || runtime_status=$?
+
+        case "$runtime_status" in
+          0) ;;
+          71) echo "Runtime candidate input missing" >&2 ;;
+          72) echo "Trusted runtime command missing" >&2 ;;
+          73) echo "Runtime hook directory creation failed" >&2 ;;
+          74) echo "Runtime hook suppression failed" >&2 ;;
+          75) echo "Runtime package installation failed" >&2 ;;
+          76) echo "Runtime privilege transition or smoke test failed" >&2 ;;
+          *) printf "Runtime execution status: %s\n" "$runtime_status" >&2 ;;
+        esac
+        test "$runtime_status" -eq 0
 
         echo "PASS: Exact unsigned GameShell candidate smoke-tested."
   approval-ready:

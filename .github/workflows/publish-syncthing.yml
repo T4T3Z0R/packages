@@ -98,7 +98,8 @@ jobs:
           useradd --create-home builder
           bash "$GITHUB_WORKSPACE/scripts/package-pipeline/build/prepare-builder-workspace.sh" \
             "$GITHUB_WORKSPACE" syncthing
-          runuser -u builder -- \
+          GIT_CEILING_DIRECTORIES="$GITHUB_WORKSPACE/build" \
+            runuser -u builder -- \
             bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/makepkg-signed-source.sh" "$GITHUB_WORKSPACE/build/syncthing"
 
       - name: Prepare protected candidate family
