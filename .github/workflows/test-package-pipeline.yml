@@ -122,7 +122,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Install test dependencies
-        run: "chmod 700 /etc/pacman.d/gnupg || exit 1\npacman-key --init || exit 1\npacman-key --populate archlinux || exit 1\npacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-yaml actionlint shellcheck || exit 1\npacman-key --populate archlinux || exit 1\n"
+        run: "chmod 700 /etc/pacman.d/gnupg || exit 1\npacman-key --init || exit 1\npacman-key --populate archlinux || exit 1\npacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq base-devel gawk gettext acl pax-utils python-pyelftools python-yaml actionlint shellcheck || exit 1\npacman-key --populate archlinux || exit 1\n"
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -206,7 +206,7 @@ jobs:
         run: python scripts/package-pipeline/validate_manifest.py
 
       - name: Run unit tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_package_transport.py" -v
+        run: python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_package_transport.py" -v
 
       - name: Validate release policies and candidate decisions
         run: |
@@ -544,6 +544,16 @@ jobs:
           command -v setfacl
           command -v getfacl
           python -I -B -m unittest discover -s tests/package-pipeline -p 'test_native_candidate_member_receiver.py' -v
+
+      - name: Verify restricted repository database boundaries
+        timeout-minutes: 15
+        env:
+          PACKAGE_PIPELINE_NATIVE_TESTS: "1"
+        run: |
+          set -euo pipefail
+          test "$(id -u)" = 0
+          python -I -B -m unittest discover -s tests/package-pipeline -p 'test_repository_databases.py' -v
+          python -I -B -m unittest discover -s tests/package-pipeline -p 'test_assembly.py' -v
 
       - name: Run real-package integration tests
         run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v

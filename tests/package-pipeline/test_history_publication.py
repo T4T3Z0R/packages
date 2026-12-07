@@ -269,7 +269,16 @@ class HistoryMetadataTests(unittest.TestCase):
 
             return "[GNUPG:] VALIDSIG " + self.signer
 
-        if args[0] == "bsdtar":
+        if args[0] == "/usr/bin/bash":
+            self.assertEqual(len(args), 7)
+            self.assertEqual(args[1:3], ("-p", "-c"))
+            self.assertEqual(args[3], 'set -euo pipefail; source "$1"; inspect_package_metadata "$2"')
+            self.assertEqual(args[4], "bash")
+            self.assertEqual(
+                Path(args[5]).name,
+                "restricted-candidate-inspection.sh",
+            )
+            self.assertTrue(Path(args[6]).is_file())
             self.operations.append("metadata")
             return self.metadata
 

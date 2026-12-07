@@ -49,7 +49,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl pax-utils python-pyelftools \
             base-devel cargo cmake git pkgconf python \
             bash fontconfig libgcc glib2 glibc \
             hicolor-icon-theme libgit2 libssh2 \
@@ -161,11 +161,31 @@ jobs:
             bash "$GITHUB_WORKSPACE/scripts/package-pipeline/build/makepkg-cleanbuild-nocheck.sh" \
              "$GITHUB_WORKSPACE/build/wezterm"
 
+      - name: Prepare protected candidate family
+        run: |
+          set -euo pipefail
+          mkdir -p candidate evidence
+
+          bash scripts/package-pipeline/prepare-protected-publisher.sh \
+            "wezterm" "${PKGVER}-${PKGREL}" builder \
+            "$GITHUB_WORKSPACE/build/wezterm"
+
       - name: Inspect both packages and record checksums
         run: |
           set -euo pipefail
+
+          source scripts/package-pipeline/restricted-candidate-inspection.sh
+
+          test -d candidate
+          test ! -L candidate
+          test -d evidence
+          test ! -L evidence
+          test -s evidence/protected-family-receipt.json
+
+          (cd candidate && sha256sum --strict -c ../evidence/protected-family-SHA256SUMS)
+
           shopt -s nullglob
-          packages=(build/wezterm/*.pkg.tar.zst)
+          packages=(candidate/*.pkg.tar.zst)
           main=()
           debug=()
           for package in "${packages[@]}"; do
@@ -180,18 +200,25 @@ jobs:
             exit 1
           fi
 
+          for package in "${packages[@]}"; do
+            test -s "$package"
+            test ! -L "$package"
+            inspect_candidate test -r "$package"
+            inspect_candidate test ! -w "$package"
+          done
+
           main_file="${main[0]##*/}"
           debug_file="${debug[0]##*/}"
           [[ "$main_file" == "wezterm-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           [[ "$debug_file" == "wezterm-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
-          bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm' >/dev/null
-          bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm-debug' >/dev/null
-          bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
-          bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
+          inspect_candidate bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm' >/dev/null
+          inspect_candidate bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm-debug' >/dev/null
+          inspect_candidate bsdtar -xOf "${main[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
+          inspect_candidate bsdtar -xOf "${debug[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
 
           listing="$(mktemp)"
           trap 'rm -f "$listing"' EXIT
-          bsdtar -tf "${main[0]}" | sed 's#^\./##' > "$listing"
+          inspect_candidate bsdtar -tf "${main[0]}" | sed 's#^\./##' > "$listing"
           for binary in \
             usr/bin/wezterm \
             usr/bin/wezterm-gui \
@@ -203,11 +230,16 @@ jobs:
             }
           done
 
-          mkdir -p candidate evidence
-          cp -- "${main[0]}" "${debug[0]}" candidate/
           printf '%s\n' "$main_file" "$debug_file" > evidence/package-names.txt
           (cd candidate && sha256sum "$main_file" "$debug_file" > ../evidence/package-SHA256SUMS)
           (cd candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
+          test -s evidence/package-names.txt
+
+          cmp -- \
+            <(LC_ALL=C sort evidence/protected-family-SHA256SUMS) \
+            <(LC_ALL=C sort evidence/package-SHA256SUMS)
+
+          (cd candidate && sha256sum --strict -c ../evidence/protected-family-SHA256SUMS)
           {
             echo '## Unsigned WezTerm candidate'
             echo
@@ -292,7 +324,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl \
             git github-cli gnupg python libarchive diffutils zstd || exit 1
           pacman-key --populate archlinux || exit 1
 
@@ -323,6 +355,9 @@ jobs:
       - name: Verify validated candidate
         run: |
           set -euo pipefail
+
+          # shellcheck source=scripts/package-pipeline/restricted-candidate-inspection.sh
+          source scripts/package-pipeline/restricted-candidate-inspection.sh
           test -s /tmp/w01-package-transport/validated/evidence/package-names.txt
           test -s /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
           mapfile -t files < /tmp/w01-package-transport/validated/evidence/package-names.txt
@@ -330,12 +365,20 @@ jobs:
           [[ "${files[0]}" == "wezterm-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           [[ "${files[1]}" == "wezterm-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           (cd /tmp/w01-package-transport/validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fx 'pkgname = wezterm' >/dev/null
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fx 'pkgname = wezterm-debug' >/dev/null
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[0]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
-          bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[1]}" .PKGINFO | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
-          mkdir -p package-output
+          inspect_package_metadata "/tmp/w01-package-transport/validated/candidate/${files[0]}" | grep -Fx 'pkgname = wezterm' >/dev/null
+          inspect_package_metadata "/tmp/w01-package-transport/validated/candidate/${files[1]}" | grep -Fx 'pkgname = wezterm-debug' >/dev/null
+          inspect_package_metadata "/tmp/w01-package-transport/validated/candidate/${files[0]}" | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
+          inspect_package_metadata "/tmp/w01-package-transport/validated/candidate/${files[1]}" | grep -Fx "pkgver = ${PKGVER}-${PKGREL}" >/dev/null
+          test ! -e package-output
+          test ! -L package-output
+          mkdir -m 0700 package-output
+          test "$(stat -c '%u:%a' package-output)" = "$(id -u):700"
           cp -- "/tmp/w01-package-transport/validated/candidate/${files[0]}" "/tmp/w01-package-transport/validated/candidate/${files[1]}" package-output/
+          (
+            cd package-output
+            sha256sum --strict -c /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
+          )
+
           {
             echo "PACKAGE_FILE=${files[0]}"
             echo "ADDITIONAL_PACKAGE_FILES=${files[1]}"

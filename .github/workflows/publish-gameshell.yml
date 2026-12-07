@@ -228,7 +228,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl pax-utils python-pyelftools \
             base-devel bash gawk gettext git namcap python || exit 1
           pacman-key --populate archlinux || exit 1
 
@@ -505,23 +505,43 @@ jobs:
             bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/gameshell-build-unsigned-package-1.sh" "$GITHUB_WORKSPACE/build/gameshell" \
               "$GITHUB_WORKSPACE"
 
-      - name: Inspect and smoke-test candidate
+      - name: Prepare protected candidate family
+        env:
+          VALIDATION_VERSION: ${{ needs.detect.outputs.pkgver }}-${{ needs.detect.outputs.pkgrel }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-pipeline/prepare-protected-publisher.sh \
+            "gameshell" "${VALIDATION_VERSION}" builduser \
+            "$GITHUB_WORKSPACE/build/gameshell"
+
+      - name: Inspect protected candidate
         env:
           SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
           EXPECTED_PACKAGE: ${{ needs.detect.outputs.package_file }}
         run: |
           set -euo pipefail
 
-          mkdir -p candidate evidence/package-root
-          pkg="build/gameshell/${EXPECTED_PACKAGE}"
+          test -d candidate
+          test -d evidence
+          pkg="candidate/${EXPECTED_PACKAGE}"
           test -f "$pkg"
-          cp "$pkg" candidate/
+          test ! -L "$pkg"
 
-          pacman -Qip "$pkg" | tee evidence/package-info.txt
-          bsdtar -tf "$pkg" \
+          source scripts/package-pipeline/restricted-candidate-inspection.sh
+
+          test "$(id -u nobody)" -ne 0
+          test "$(id -g nobody)" -ne 0
+          inspect_candidate test -r "$pkg"
+          inspect_candidate test ! -w "$pkg"
+
+          test -s evidence/protected-family-receipt.json
+          (cd candidate && sha256sum --strict -c ../evidence/protected-family-SHA256SUMS)
+
+          inspect_candidate pacman -Qip "$pkg" | tee evidence/package-info.txt
+          inspect_candidate bsdtar -tf "$pkg" \
             | sed 's#^\./##' \
             | tee evidence/package-files.txt
-          bsdtar -xOf "$pkg" .PKGINFO > evidence/PKGINFO
+          inspect_candidate bsdtar -xOf "$pkg" .PKGINFO > evidence/PKGINFO
 
           required_files=(
             usr/bin/gameshell
@@ -566,12 +586,7 @@ jobs:
             test "${#matches[@]}" -eq 1
 
             actual="$(
-              runuser -u builduser -- \
-                env -i \
-                HOME=/home/builduser \
-                PATH=/usr/bin:/bin \
-                LANG=C.UTF-8 \
-                bsdtar -xOf "$GITHUB_WORKSPACE/candidate/$EXPECTED_PACKAGE" \
+              inspect_candidate bsdtar -xOf "$GITHUB_WORKSPACE/candidate/$EXPECTED_PACKAGE" \
                   -- "${matches[0]}" |
                 sha256sum
             )"
@@ -594,12 +609,7 @@ jobs:
 
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
 
-          runuser -u builduser -- \
-            env -i \
-            HOME=/home/builduser \
-            PATH=/usr/bin:/bin \
-            LANG=C.UTF-8 \
-            bsdtar -tf "$GITHUB_WORKSPACE/candidate/$EXPECTED_PACKAGE" \
+          inspect_candidate bsdtar -tf "$GITHUB_WORKSPACE/candidate/$EXPECTED_PACKAGE" \
               > evidence/package-members-raw.txt
 
           : > evidence/packaged-source-SHA256SUMS
@@ -616,29 +626,43 @@ jobs:
 
           test "$(wc -l < evidence/packaged-source-SHA256SUMS)" -eq 2
 
-          namcap build/gameshell/PKGBUILD \
-            > evidence/namcap-PKGBUILD.txt 2>&1 || true
-          namcap "$pkg" \
-            > evidence/namcap-package.txt 2>&1 || true
-          if grep -Eq ' E: ' \
+          if inspect_candidate namcap build/gameshell/PKGBUILD \
+            > evidence/namcap-PKGBUILD.txt 2>&1
+          then
+            :
+          else
+            status=$?
+            cat -- evidence/namcap-PKGBUILD.txt >&2
+            exit "$status"
+          fi
+          if inspect_candidate namcap "$pkg" \
+            > evidence/namcap-package.txt 2>&1
+          then
+            :
+          else
+            status=$?
+            cat -- evidence/namcap-package.txt >&2
+            exit "$status"
+          fi
+          if grep -E ' E: ' \
             evidence/namcap-PKGBUILD.txt \
-            evidence/namcap-package.txt
+            evidence/namcap-package.txt >/dev/null
           then
             cat evidence/namcap-PKGBUILD.txt >&2
             cat evidence/namcap-package.txt >&2
             exit 1
+          else
+            status=$?
+            test "$status" -eq 1 || exit "$status"
           fi
-
-          pacman -U --noconfirm "$pkg"
-          install -d -m700 -o builduser -g builduser \
-            /home/builduser/.local/share
-          runuser -u builduser -- \
-            bash "$GITHUB_WORKSPACE/scripts/package-pipeline/build/gameshell-smoke-test.sh"
 
           package_sha256="$(sha256sum "$pkg" | awk '{print $1}')"
           printf '%s  %s\n' \
             "$package_sha256" "$EXPECTED_PACKAGE" \
             > evidence/package-SHA256SUMS
+
+          cmp -- evidence/protected-family-SHA256SUMS evidence/package-SHA256SUMS
+          (cd candidate && sha256sum --strict -c ../evidence/protected-family-SHA256SUMS)
 
           {
             echo "PACKAGE_FILE=$EXPECTED_PACKAGE"
@@ -678,12 +702,181 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  runtime-smoke:
+    name: Smoke-test unsigned GameShell in disposable runner
+    needs:
+    - detect
+    - validate
+    if: needs.detect.outputs.update == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: Checkout package infrastructure
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - name: Receive verified package candidate
+      uses: ./scripts/package-pipeline/actions/receive-candidate
+      with:
+        family: gameshell
+        version: ${{ needs.validate.outputs.transport_version }}
+        artifact_ids: ${{ needs.validate.outputs.transport_ids }}
+        count: ${{ needs.validate.outputs.transport_count }}
+        manifest_sha256: ${{ needs.validate.outputs.transport_digest }}
+        producer_attempt: ${{ needs.validate.outputs.transport_attempt }}
+    - name: Install and smoke-test exact unsigned candidate
+      env:
+        EXPECTED_PACKAGE: ${{ needs.detect.outputs.package_file }}
+      run: |
+        set -euo pipefail
+        umask 077
+
+        directory=/tmp/w01-package-transport/validated
+
+        [[ "$EXPECTED_PACKAGE" =~ ^gameshell-[0-9A-Za-z._+]+-[0-9]+-any\.pkg\.tar\.zst$ ]]
+
+        pkg="$directory/candidate/$EXPECTED_PACKAGE"
+
+        test -f "$pkg"
+        test ! -L "$pkg"
+
+        (cd "$directory/candidate" &&
+          sha256sum --strict -c ../evidence/package-SHA256SUMS)
+
+        inventory="$(
+          find "$directory/candidate" -mindepth 1 -maxdepth 1 -printf '%f\n'
+        )"
+
+        test "$inventory" = "$EXPECTED_PACKAGE"
+
+        scratch="$(mktemp -d)"
+
+        image_tag="w01-gameshell-smoke:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+        container_name="w01-gameshell-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+        cleanup() {
+          local status=$?
+          trap - EXIT
+
+          if docker container inspect "$container_name" >/dev/null 2>&1; then
+            docker rm -f "$container_name" >/dev/null || status=1
+          fi
+
+          if docker image inspect "$image_tag" >/dev/null 2>&1; then
+            docker image rm "$image_tag" >/dev/null || status=1
+          fi
+
+          rm -rf -- "$scratch" || status=1
+
+          exit "$status"
+        }
+
+        trap cleanup EXIT
+
+        command -v docker
+        command -v timeout
+
+        # Build the trusted runtime image before introducing
+        # any unsigned candidate bytes into its build context.
+        mkdir "$scratch/context"
+
+        cat > "$scratch/context/Dockerfile" <<'DOCKERFILE'
+        FROM docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+        RUN chmod 700 /etc/pacman.d/gnupg \
+         && pacman-key --init \
+         && pacman-key --populate archlinux \
+         && pacman -Syu --noconfirm --needed bash gawk gettext \
+         && pacman-key --populate archlinux \
+         && useradd -m builduser \
+         && install -d -m700 -o builduser -g builduser /home/builduser/.local/share
+        DOCKERFILE
+
+        docker build \
+          --pull \
+          --tag "$image_tag" \
+          "$scratch/context"
+
+        # Stage opaque inputs outside the image build context.
+        mkdir -m 0755 "$scratch/input"
+
+        install -m 0444 -- "$pkg" \
+          "$scratch/input/$EXPECTED_PACKAGE"
+
+        install -m 0444 -- \
+          "$GITHUB_WORKSPACE/scripts/package-pipeline/build/gameshell-smoke-test.sh" \
+          "$scratch/input/smoke-test.sh"
+
+        cmp -- "$pkg" "$scratch/input/$EXPECTED_PACKAGE"
+
+        # No workspace, runner socket, credentials, or writable
+        # host directory is supplied to candidate execution.
+        timeout --kill-after=15s 300s \
+          docker run \
+            --rm \
+            --name "$container_name" \
+            --network none \
+            --log-driver none \
+            --security-opt no-new-privileges=true \
+            --cap-drop ALL \
+            --cap-add CHOWN \
+            --cap-add DAC_OVERRIDE \
+            --cap-add FOWNER \
+            --cap-add SETUID \
+            --cap-add SETGID \
+            --cap-add SETPCAP \
+            --pids-limit 256 \
+            --memory 1g \
+            --cpus 2 \
+            --mount "type=bind,src=$scratch/input,dst=/candidate-input,readonly" \
+            --entrypoint /usr/bin/bash \
+            "$image_tag" \
+            -euo pipefail -c '
+              pkg="/candidate-input/$1"
+
+              test -f "$pkg"
+
+              mkdir -p /run/w01-disabled-hooks
+
+              shopt -s nullglob
+
+              for hook in \
+                /usr/share/libalpm/hooks/*.hook \
+                /etc/pacman.d/hooks/*.hook
+              do
+                ln -sfn /dev/null \
+                  "/run/w01-disabled-hooks/${hook##*/}"
+              done
+
+              pacman -U --noconfirm --noscriptlet \
+                --hookdir /run/w01-disabled-hooks "$pkg"
+
+              exec setpriv \
+                --reuid="$(id -u builduser)" \
+                --regid="$(id -g builduser)" \
+                --clear-groups \
+                --bounding-set=-all \
+                --inh-caps=-all \
+                --ambient-caps=-all \
+                --no-new-privs \
+                env -i \
+                  HOME=/home/builduser \
+                  PATH=/usr/bin:/bin \
+                  LANG=C.UTF-8 \
+                  bash /candidate-input/smoke-test.sh
+            ' bash "$EXPECTED_PACKAGE" </dev/null >/dev/null 2>&1
+
+        echo "PASS: Exact unsigned GameShell candidate smoke-tested."
   approval-ready:
     environment: packages-notifications
     name: Notify signing approval ready
-    needs:
-      - detect
-      - validate
+    needs: [detect, validate, runtime-smoke]
     if: ${{ github.repository == 'T4T3Z0R/packages' && github.ref == 'refs/heads/main' && (needs.detect.outputs.update == 'true' && github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
     runs-on: ubuntu-latest
 
@@ -713,10 +906,7 @@ jobs:
 
   publish:
     name: Sign and publish approved candidate
-    needs:
-      - detect
-      - validate
-      - approval-ready
+    needs: [detect, validate, approval-ready, runtime-smoke]
     if: ${{ github.repository == 'T4T3Z0R/packages' && github.ref == 'refs/heads/main' && (needs.detect.outputs.update == 'true' && github.event_name == 'workflow_dispatch' && inputs.publish == true) }}
     runs-on: ubuntu-latest
 
@@ -745,7 +935,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl \
             git github-cli gnupg python libarchive diffutils || exit 1
           pacman-key --populate archlinux || exit 1
 
@@ -783,8 +973,16 @@ jobs:
           actual_sha="$(sha256sum "$pkg" | awk '{print $1}')"
           [[ "$actual_sha" == "$expected_sha" ]]
 
-          mkdir -p package-output
+          test ! -e package-output
+          test ! -L package-output
+          mkdir -m 0700 package-output
+          test "$(stat -c '%u:%a' package-output)" = "$(id -u):700"
           cp "$pkg" package-output/
+          (
+            cd package-output
+            sha256sum --strict -c /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
+          )
+
           {
             echo "PACKAGE_FILE=$package_file"
             echo "PACKAGE_SHA256=$actual_sha"

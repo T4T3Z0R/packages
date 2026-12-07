@@ -719,6 +719,10 @@ class NativeCombinedFamilyTests(unittest.TestCase):
             "candidate_linkage.py",
             "candidate_privileges.py",
             "package_release_contract.py",
+            "candidate_member_receiver.py",
+            "candidate_intake.py",
+            "stage-protected-candidate.py",
+            "validate-protected-candidate.py",
         ):
             original = SCRIPTS / name
             target = self.helpers / name
@@ -1557,6 +1561,273 @@ class NativeCombinedFamilyTests(unittest.TestCase):
         )
 
         self.assertTrue(result.stderr)
+
+
+    def run_protected_candidate_cli(self):
+        return self.native_run(
+            [
+                "/usr/bin/python",
+                "-I", "-B",
+                str(
+                    self.helpers
+                    / "validate-protected-candidate.py"
+                ),
+                "--family", self.family,
+                "--version", self.VERSION,
+                "--candidate-dir", str(self.packages_dir),
+                "--checksums", str(self.manifest),
+                "--workspace", str(self.workspace),
+            ],
+            check=False,
+            timeout=120,
+        )
+
+    def test_native_protected_candidate_cli(self):
+        import json
+
+        self.prepare_family("noctalia-custom")
+        result = self.run_protected_candidate_cli()
+
+        self.assertEqual(
+            result.returncode, 0, result.stderr
+        )
+        self.assert_success(
+            json.loads(result.stdout), 2
+        )
+
+    def test_native_protected_candidate_cli_extra_file(self):
+        self.prepare_family("broot")
+
+        unexpected = self.packages_dir / "unexpected"
+        unexpected.write_bytes(b"unexpected")
+
+        result = self.run_protected_candidate_cli()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assert_workspace_empty()
+
+    def test_native_protected_candidate_cli_bad_digest(self):
+        self.prepare_family("broot")
+
+        filename = next(iter(self.checksums))
+        digest_value = self.checksums[filename]
+
+        incorrect = (
+            ("0" if digest_value[0] != "0" else "1")
+            + digest_value[1:]
+        )
+
+        self.manifest.write_text(
+            f"{incorrect}  {filename}\\n".replace(
+                "\\n", "\n"
+            ),
+            encoding="ascii",
+        )
+
+        result = self.run_protected_candidate_cli()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assert_workspace_empty()
+
+
+    def prepare_staging_fixture(self, family="broot"):
+        import shutil
+
+        self.prepare_family(family)
+
+        self.builder_source = self.root / "builder-source"
+        self.builder_source.mkdir(mode=0o700)
+
+        self.staged = self.root / "staged"
+        self.staged.mkdir(mode=0o755)
+        self.staged.chmod(0o755)
+
+        self.staged_manifest = (
+            self.root / "staged-SHA256SUMS"
+        )
+
+        account = pwd.getpwnam("nobody")
+        self.builder_name = account.pw_name
+
+        for filename, package in self.packages.items():
+            destination = self.builder_source / filename
+            shutil.copyfile(package, destination)
+            os.chown(
+                destination,
+                account.pw_uid,
+                account.pw_gid,
+            )
+            destination.chmod(0o600)
+
+        os.chown(
+            self.builder_source,
+            account.pw_uid,
+            account.pw_gid,
+        )
+        self.builder_source.chmod(0o700)
+
+    def run_staging_cli(self, filenames=None):
+        if filenames is None:
+            filenames = sorted(self.packages)
+
+        arguments = [
+            "/usr/bin/python",
+            "-I", "-B",
+            str(
+                self.helpers
+                / "stage-protected-candidate.py"
+            ),
+            "--family", self.family,
+            "--version", self.VERSION,
+            "--builder", self.builder_name,
+            "--source-dir", str(self.builder_source),
+            "--candidate-dir", str(self.staged),
+            "--checksums", str(self.staged_manifest),
+        ]
+
+        for filename in filenames:
+            arguments.extend(["--filename", filename])
+
+        return self.native_run(
+            arguments,
+            check=False,
+            timeout=120,
+        )
+
+    def assert_staging_rejected(self, result):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.staged_manifest.exists())
+        self.assertEqual(list(self.staged.iterdir()), [])
+        self.assert_workspace_empty()
+
+    def test_native_staging_to_validation(self):
+        import hashlib
+        import json
+        import stat
+
+        self.prepare_staging_fixture("noctalia-custom")
+
+        result = self.run_staging_cli()
+
+        self.assertEqual(
+            result.returncode, 0, result.stderr
+        )
+
+        self.assertEqual(
+            self.archive.read_checksum_manifest(
+                self.staged_manifest
+            ),
+            self.checksums,
+        )
+
+        self.assertEqual(
+            {entry.name for entry in self.staged.iterdir()},
+            set(self.packages),
+        )
+
+        for filename, expected in self.checksums.items():
+            package = self.staged / filename
+            info = package.stat()
+
+            self.assertEqual(info.st_uid, 0)
+            self.assertEqual(info.st_nlink, 1)
+            self.assertEqual(
+                stat.S_IMODE(info.st_mode), 0o644
+            )
+            self.assertEqual(
+                hashlib.sha256(
+                    package.read_bytes()
+                ).hexdigest(),
+                expected,
+            )
+
+        self.packages_dir = self.staged
+        self.manifest = self.staged_manifest
+        self.packages = {
+            filename: str(self.staged / filename)
+            for filename in self.packages
+        }
+
+        validated = self.run_protected_candidate_cli()
+
+        self.assertEqual(
+            validated.returncode, 0, validated.stderr
+        )
+
+        self.assert_success(
+            json.loads(validated.stdout), 2
+        )
+
+    def test_native_staging_unexpected_filename(self):
+        self.prepare_staging_fixture()
+
+        result = self.run_staging_cli([
+            "unexpected-1.0-1-x86_64.pkg.tar.zst"
+        ])
+
+        self.assert_staging_rejected(result)
+
+    def test_native_staging_duplicate_filename(self):
+        self.prepare_staging_fixture()
+
+        filename = next(iter(self.packages))
+
+        result = self.run_staging_cli([
+            filename, filename
+        ])
+
+        self.assert_staging_rejected(result)
+
+    def test_native_staging_rejects_source_symlink(self):
+        self.prepare_staging_fixture()
+
+        filename = next(iter(self.packages))
+        source = self.builder_source / filename
+
+        source.unlink()
+        source.symlink_to(self.packages[filename])
+
+        result = self.run_staging_cli()
+
+        self.assert_staging_rejected(result)
+
+    def test_native_staging_refuses_existing_destination(self):
+        self.prepare_staging_fixture()
+
+        first = self.run_staging_cli()
+
+        self.assertEqual(
+            first.returncode, 0, first.stderr
+        )
+
+        before = {
+            entry.name: entry.read_bytes()
+            for entry in self.staged.iterdir()
+        }
+        manifest = self.staged_manifest.read_bytes()
+
+        second = self.run_staging_cli()
+
+        self.assertNotEqual(second.returncode, 0)
+
+        self.assertEqual(
+            {
+                entry.name: entry.read_bytes()
+                for entry in self.staged.iterdir()
+            },
+            before,
+        )
+
+        self.assertEqual(
+            self.staged_manifest.read_bytes(),
+            manifest,
+        )
+
+        self.assert_workspace_empty()
+
+
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl pax-utils python-pyelftools \
             base-devel git namcap python \
             meson ninja pkgconf \
             wayland wayland-protocols \
@@ -320,36 +320,47 @@ jobs:
             bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/noctalia-custom-build-pacman-package-1.sh" "$GITHUB_WORKSPACE/build/noctalia-custom" \
               "$GITHUB_WORKSPACE"
 
+      - name: Prepare protected candidate family
+        run: |
+          set -euo pipefail
+          bash scripts/package-pipeline/prepare-protected-publisher.sh \
+            "noctalia-custom" "${PKGVER}-2" builduser \
+            "$GITHUB_WORKSPACE/build/noctalia-custom"
+
       - name: Inspect candidate package
         run: |
           set -euo pipefail
 
-          mkdir -p candidate evidence/package-root
+          test -d candidate
+          test -d evidence
 
-          pkg="$(
-            find build/noctalia-custom \
-              -maxdepth 1 \
-              -type f \
-              -name 'noctalia-custom-*.pkg.tar.zst' \
-              -print -quit
-          )"
+          package_file="noctalia-custom-${PKGVER}-2-x86_64.pkg.tar.zst"
+          pkg="candidate/$package_file"
+          test -f "$pkg"
+          test ! -L "$pkg"
 
-          test -n "$pkg"
+          source scripts/package-pipeline/restricted-candidate-inspection.sh
+          # All candidate readers must operate without root authority.
+          test "$(id -u nobody)" -ne 0
+          test "$(id -g nobody)" -ne 0
+          inspect_candidate test -r "$pkg"
+          inspect_candidate test ! -w "$pkg"
 
-          package_file="$(basename "$pkg")"
-          cp "$pkg" candidate/
+          test -s evidence/protected-family-receipt.json
+          (cd candidate && sha256sum --strict -c \
+            ../evidence/protected-family-SHA256SUMS)
 
-          pacman -Qip "$pkg" \
+          inspect_candidate pacman -Qip "$pkg" \
             | tee evidence/package-info.txt
 
-          pacman -Qlp "$pkg" \
+          inspect_candidate pacman -Qlp "$pkg" \
             > evidence/pacman-package-files.txt
 
-          bsdtar -tf "$pkg" \
+          inspect_candidate bsdtar -tf "$pkg" \
             | sed 's#^\./##' \
             | tee evidence/package-files.txt
 
-          bsdtar -xOf "$pkg" .PKGINFO \
+          inspect_candidate bsdtar -xOf "$pkg" .PKGINFO \
             > evidence/PKGINFO
 
           if ! grep -Fxq \
@@ -381,22 +392,7 @@ jobs:
             fi
           done
 
-          bsdtar -xf "$pkg" \
-            -C evidence/package-root
-
-          file evidence/package-root/usr/bin/noctalia \
-            > evidence/noctalia-file.txt
-
-          if grep -q 'ELF' evidence/noctalia-file.txt; then
-            ldd evidence/package-root/usr/bin/noctalia \
-              > evidence/ldd.txt
-
-            if grep -q 'not found' evidence/ldd.txt; then
-              echo "Unresolved runtime linkage detected" >&2
-              cat evidence/ldd.txt >&2
-              exit 1
-            fi
-          fi
+          echo "PASS: Protected static linkage validation completed."
 
           notice_pairs=(
             "LICENSE|usr/share/licenses/noctalia-custom/LICENSE"
@@ -413,18 +409,45 @@ jobs:
           for pair in "${notice_pairs[@]}"; do
             IFS='|' read -r source_notice packaged_notice <<< "$pair"
 
-            cmp \
-              "source/noctalia/$source_notice" \
-              "evidence/package-root/$packaged_notice"
+            # Select the exact archive member spelling.
+            member="$(
+              inspect_candidate bsdtar -tf "$pkg" |
+                awk -v wanted="$packaged_notice" '
+                  $0 == wanted || $0 == "./" wanted {
+                    print
+                    count++
+                  }
+                  END {
+                    if (count != 1) exit 1
+                  }
+                '
+            )"
+
+            inspect_candidate bsdtar -xOf "$pkg" -- "$member" |
+              cmp -- "source/noctalia/$source_notice" -
           done
 
-          namcap build/noctalia-custom/PKGBUILD \
-            > evidence/namcap-PKGBUILD.txt \
-            2>&1 || true
+          if inspect_candidate namcap build/noctalia-custom/PKGBUILD \
+            > evidence/namcap-PKGBUILD.txt 2>&1
+          then
+            :
+          else
+            status=$?
+            cat -- evidence/namcap-PKGBUILD.txt >&2
+            echo "Namcap execution failed: $status" >&2
+            exit "$status"
+          fi
 
-          namcap "$pkg" \
-            > evidence/namcap-package.txt \
-            2>&1 || true
+          if inspect_candidate namcap "$pkg" \
+            > evidence/namcap-package.txt 2>&1
+          then
+            :
+          else
+            status=$?
+            cat -- evidence/namcap-package.txt >&2
+            echo "Namcap execution failed: $status" >&2
+            exit "$status"
+          fi
 
           python scripts/package-pipeline/validate_noctalia_namcap.py \
             evidence/namcap-PKGBUILD.txt evidence/namcap-package.txt
@@ -438,6 +461,9 @@ jobs:
             "$package_sha256" \
             "$package_file" \
             > evidence/package-SHA256SUMS
+
+          cmp -- evidence/protected-family-SHA256SUMS evidence/package-SHA256SUMS
+          (cd candidate && sha256sum --strict -c ../evidence/protected-family-SHA256SUMS)
 
           {
             echo "PACKAGE_FILE=$package_file"
@@ -584,7 +610,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl \
             git \
             github-cli \
             gnupg \
@@ -645,8 +671,16 @@ jobs:
             exit 1
           fi
 
-          mkdir -p package-output
+          test ! -e package-output
+          test ! -L package-output
+          mkdir -m 0700 package-output
+          test "$(stat -c '%u:%a' package-output)" = "$(id -u):700"
           cp "$pkg" package-output/
+
+          (
+            cd package-output
+            sha256sum --strict -c /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
+          )
 
           {
             echo "PACKAGE_FILE=$package_file"

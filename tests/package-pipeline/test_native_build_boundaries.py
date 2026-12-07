@@ -539,7 +539,7 @@ for operation in (
 
         script = workflow_step(
             "publish-gameshell.yml",
-            "Inspect and smoke-test candidate",
+            "Inspect protected candidate",
         )
 
         start_marker = "# Verify packaged source bytes"
@@ -563,7 +563,10 @@ for operation in (
         return self.execute(
             [
                 "bash", "-e", "-o", "pipefail",
-                "-c", script[start:end],
+                "-c",
+                (ROOT / "scripts/package-pipeline/"
+                 "restricted-candidate-inspection.sh").read_text()
+                + "\n" + script[start:end],
             ],
             SOURCE_SHA=revision,
             EXPECTED_PACKAGE=package_name,

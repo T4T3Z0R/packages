@@ -50,7 +50,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl pax-utils python-pyelftools \
             base-devel git python gnupg libarchive \
             gtksourceview4 desktop-file-utils hicolor-icon-theme \
             glib2-devel gspell libxfce4ui meson polkit xfce4-dev-tools || exit 1
@@ -93,26 +93,47 @@ jobs:
           runuser -u builder -- \
             bash -euo pipefail "$GITHUB_WORKSPACE/scripts/package-pipeline/build/makepkg-cleanbuild.sh" "$GITHUB_WORKSPACE/build/mousepad"
 
+      - name: Prepare protected candidate family
+        run: |
+          set -euo pipefail
+          mkdir -p candidate evidence
+
+          bash scripts/package-pipeline/prepare-protected-publisher.sh \
+            "mousepad" "${PKGVER}-${PKGREL}" builder \
+            "$GITHUB_WORKSPACE/build/mousepad"
+
       - name: Inspect candidate and record checksums
         run: |
           set -euo pipefail
+
+          source scripts/package-pipeline/restricted-candidate-inspection.sh
+
+          test -d candidate
+          test ! -L candidate
+          test -d evidence
+          test ! -L evidence
+          test -s evidence/protected-family-receipt.json
+
+          (cd candidate && sha256sum --strict -c ../evidence/protected-family-SHA256SUMS)
+
           shopt -s nullglob
-          archives=(build/mousepad/*.pkg.tar.zst)
+          archives=(candidate/*.pkg.tar.zst)
           (( ${#archives[@]} == 1 || ${#archives[@]} == 2 ))
           names=(mousepad)
-          if [[ -f build/mousepad/mousepad-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst ]]; then
+          if [[ -f candidate/mousepad-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst ]]; then
             names+=(mousepad-debug)
           fi
           (( ${#names[@]} == ${#archives[@]} ))
 
-          mkdir -p candidate evidence
           : > evidence/package-names.txt
           for name in "${names[@]}"; do
             file="${name}-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst"
-            source="build/mousepad/$file"
+            source="candidate/$file"
             test -s "$source"
-            bsdtar -xOf "$source" .PKGINFO | grep -Fx "pkgname = $name" >/dev/null
-            cp -- "$source" candidate/
+            test ! -L "$source"
+            inspect_candidate test -r "$source"
+            inspect_candidate test ! -w "$source"
+            inspect_candidate bsdtar -xOf "$source" .PKGINFO | grep -Fx "pkgname = $name" >/dev/null
             printf '%s\n' "$file" >> evidence/package-names.txt
           done
           for archive in "${archives[@]}"; do
@@ -122,7 +143,7 @@ jobs:
           main=candidate/mousepad-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst
           listing="$(mktemp)"
           trap 'rm -f "$listing"' EXIT
-          bsdtar -tf "$main" | sed 's#^\./##' > "$listing"
+          inspect_candidate bsdtar -tf "$main" | sed 's#^\./##' > "$listing"
           for path in \
             usr/bin/mousepad \
             usr/lib/libmousepad.so \
@@ -143,6 +164,13 @@ jobs:
 
           (cd candidate && sha256sum -- *.pkg.tar.zst > ../evidence/package-SHA256SUMS)
           (cd candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
+          test -s evidence/package-names.txt
+
+          cmp -- \
+            <(LC_ALL=C sort evidence/protected-family-SHA256SUMS) \
+            <(LC_ALL=C sort evidence/package-SHA256SUMS)
+
+          (cd candidate && sha256sum --strict -c ../evidence/protected-family-SHA256SUMS)
           {
             echo '## Unsigned Mousepad candidate'
             echo
@@ -227,7 +255,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed \
+          pacman -Syu --noconfirm --needed acl \
             git github-cli gnupg python libarchive diffutils zstd || exit 1
           pacman-key --populate archlinux || exit 1
 
@@ -258,6 +286,9 @@ jobs:
       - name: Verify validated candidate
         run: |
           set -euo pipefail
+
+          # shellcheck source=scripts/package-pipeline/restricted-candidate-inspection.sh
+          source scripts/package-pipeline/restricted-candidate-inspection.sh
           test -s /tmp/w01-package-transport/validated/evidence/package-names.txt
           test -s /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
           mapfile -t files < /tmp/w01-package-transport/validated/evidence/package-names.txt
@@ -268,18 +299,28 @@ jobs:
             [[ "${files[i]}" == "${expected[i]}-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           done
           (cd /tmp/w01-package-transport/validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
-          mapfile -t actual < <(find /tmp/w01-package-transport/validated/candidate -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
-          mapfile -t expected_files < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
+          actual_inventory="$(find /tmp/w01-package-transport/validated/candidate -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+          mapfile -t actual <<< "$actual_inventory"
+          expected_inventory="$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)"
+          mapfile -t expected_files <<< "$expected_inventory"
           [[ "${actual[*]}" == "${expected_files[*]}" ]]
           for i in "${!files[@]}"; do
-            bsdtar -xOf "/tmp/w01-package-transport/validated/candidate/${files[i]}" .PKGINFO |
+            inspect_package_metadata "/tmp/w01-package-transport/validated/candidate/${files[i]}" |
               grep -Fx "pkgname = ${expected[i]}" >/dev/null
           done
-          mkdir -p package-output
+          test ! -e package-output
+          test ! -L package-output
+          mkdir -m 0700 package-output
+          test "$(stat -c '%u:%a' package-output)" = "$(id -u):700"
           for file in "${files[@]}"; do
             cp -- "/tmp/w01-package-transport/validated/candidate/$file" package-output/
           done
           additional="$(printf '%s ' "${files[@]:1}")"
+          (
+            cd package-output
+            sha256sum --strict -c /tmp/w01-package-transport/validated/evidence/package-SHA256SUMS
+          )
+
           {
             echo "PACKAGE_FILE=${files[0]}"
             echo "ADDITIONAL_PACKAGE_FILES=${additional% }"

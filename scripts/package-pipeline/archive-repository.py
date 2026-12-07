@@ -70,18 +70,8 @@ def main():
     if signature not in files:
         raise ValueError("Missing staged package signature")
 
-    metadata = command(
-        "bsdtar", "-xOf", str(package), ".PKGINFO"
-    )
-
-    identities = [
-        line.partition(" = ")[2]
-        for line in metadata.splitlines()
-        if line.startswith("pkgname = ")
-    ]
-
-    if identities != [args.package]:
-        raise ValueError("Staged package identity mismatch")
+    if package.is_symlink() or signature.is_symlink():
+        raise ValueError("Unsafe staged package or signature")
 
     workspace = Path(os.environ.get("GITHUB_WORKSPACE", ROOT))
     keyfile = (
@@ -117,6 +107,25 @@ def main():
 
     if signers != [fingerprint]:
         raise ValueError("Unauthorized or ambiguous package signature")
+
+    metadata = command(
+        "/usr/bin/bash", "-p", "-c",
+        'set -euo pipefail; source "$1"; inspect_package_metadata "$2"',
+        "bash",
+        str(Path(__file__).resolve().with_name(
+            "restricted-candidate-inspection.sh"
+        )),
+        str(package),
+    )
+
+    identities = [
+        line.partition(" = ")[2]
+        for line in metadata.splitlines()
+        if line.startswith("pkgname = ")
+    ]
+
+    if identities != [args.package]:
+        raise ValueError("Staged package identity mismatch")
 
     print(json.dumps({
         "package": args.package,

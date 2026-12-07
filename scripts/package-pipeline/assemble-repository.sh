@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=scripts/package-pipeline/restricted-candidate-inspection.sh
+source "$script_dir/restricted-candidate-inspection.sh"
+
+test "$(id -u)" -eq 0
 
 : "${PACKAGE_NAME:?PACKAGE_NAME is required}"
 : "${PACKAGE_FILE:?PACKAGE_FILE is required}"
@@ -79,11 +87,20 @@ if [[ ! "$PACKAGE_FILE" =~ ^[a-zA-Z0-9._+-]+[.]pkg[.]tar[.]zst$ ]]; then
 fi
 
 candidate="package-output/$PACKAGE_FILE"
-test -f "$candidate"
-test -f "${candidate}.sig"
+if [[ ! -f "$candidate" || -L "$candidate" ]]; then
+  echo "Missing or unsafe candidate package" >&2
+  exit 1
+fi
+
+if [[ ! -f "${candidate}.sig" || -L "${candidate}.sig" ]]; then
+  echo "Missing or unsafe candidate signature" >&2
+  exit 1
+fi
+
+verify_signed_file "${candidate}.sig" "$candidate"
 
 candidate_name="$(
-  bsdtar -xOf "$candidate" .PKGINFO |
+  inspect_package_metadata "$candidate" |
     sed -n "s/^pkgname = //p"
 )"
 
@@ -91,8 +108,6 @@ if [[ "$candidate_name" != "$PACKAGE_NAME" ]]; then
   echo "Candidate package identity mismatch" >&2
   exit 1
 fi
-
-verify_signed_file "${candidate}.sig" "$candidate"
 
 # Optional additional packages from the same validated build.
 candidate_files=("$PACKAGE_FILE")
@@ -112,11 +127,20 @@ if [[ -n "${ADDITIONAL_PACKAGE_FILES:-}" ]]; then
   for extra_file in "${extra_files[@]}"; do
     extra_path="package-output/$extra_file"
 
-    test -f "$extra_path"
-    test -f "${extra_path}.sig"
+    if [[ ! -f "$extra_path" || -L "$extra_path" ]]; then
+      echo "Missing or unsafe additional package" >&2
+      exit 1
+    fi
+
+    if [[ ! -f "${extra_path}.sig" || -L "${extra_path}.sig" ]]; then
+      echo "Missing or unsafe additional signature" >&2
+      exit 1
+    fi
+
+    verify_signed_file "${extra_path}.sig" "$extra_path"
 
     extra_name="$(
-      bsdtar -xOf "$extra_path" .PKGINFO |
+      inspect_package_metadata "$extra_path" |
         sed -n 's/^pkgname = //p'
     )"
 
@@ -126,8 +150,6 @@ if [[ -n "${ADDITIONAL_PACKAGE_FILES:-}" ]]; then
       exit 1
     fi
 
-    verify_signed_file "${extra_path}.sig" "$extra_path"
-
     selected_names["$extra_name"]=1
     candidate_files+=("$extra_file")
     candidate_names+=("$extra_name")
@@ -135,7 +157,10 @@ if [[ -n "${ADDITIONAL_PACKAGE_FILES:-}" ]]; then
 fi
 
 
-mkdir -p repo-output
+test ! -e repo-output
+test ! -L repo-output
+mkdir -m 0700 repo-output
+test "$(stat -c '%u:%a' repo-output)" = 0:700
 
 # The rolling repository must already exist. A GitHub/API error
 # must never masquerade as an empty repository.
@@ -167,7 +192,7 @@ declare -A package_owners=()
 
 for existing_pkg in "${existing_packages[@]}"; do
   existing_name="$(
-    bsdtar -xOf "$existing_pkg" .PKGINFO |
+    inspect_package_metadata "$existing_pkg" |
       sed -n "s/^pkgname = //p"
   )"
 
@@ -271,7 +296,7 @@ declare -A displaced_by_name=()
 # Remove only versions of the selected package.
 for existing_pkg in "${existing_packages[@]}"; do
   existing_name="$(
-    bsdtar -xOf "$existing_pkg" .PKGINFO |
+    inspect_package_metadata "$existing_pkg" |
       sed -n "s/^pkgname = //p"
   )"
 
@@ -303,19 +328,10 @@ if (( ${#packages[@]} == 0 )); then
   exit 1
 fi
 
-repo-add \
-  --include-sigs \
-  "${REPO_NAME}.db.tar.zst" \
+generate_restricted_repository_databases \
+  "$REPO_NAME" \
+  "$script_dir/receive-repository-databases.py" \
   "${packages[@]}"
-
-rm -f "${REPO_NAME}.db" "${REPO_NAME}.files"
-
-cp -L "${REPO_NAME}.db.tar.zst" "${REPO_NAME}.db"
-cp -L "${REPO_NAME}.files.tar.zst" "${REPO_NAME}.files"
-
-rm -f \
-  "${REPO_NAME}.db.tar.zst" \
-  "${REPO_NAME}.files.tar.zst"
 
 sign_file() {
   local file="$1"

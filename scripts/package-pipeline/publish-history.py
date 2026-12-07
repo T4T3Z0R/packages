@@ -283,7 +283,13 @@ def collect_history_metadata(package, fingerprint, keyfile):
             )
 
             metadata = run(
-                "bsdtar", "-xOf", str(payload), ".PKGINFO"
+                "/usr/bin/bash", "-p", "-c",
+                'set -euo pipefail; source "$1"; inspect_package_metadata "$2"',
+                "bash",
+                str(Path(__file__).resolve().with_name(
+                    "restricted-candidate-inspection.sh"
+                )),
+                str(payload),
             )
 
             fields = {}

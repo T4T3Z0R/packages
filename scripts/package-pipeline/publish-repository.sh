@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=scripts/package-pipeline/restricted-candidate-inspection.sh
+source "$script_dir/restricted-candidate-inspection.sh"
+
 : "${RELEASE_TAG:?RELEASE_TAG is required}"
 : "${PACKAGE_FILE:?PACKAGE_FILE is required}"
 : "${GH_TOKEN:?GH_TOKEN is required}"
@@ -196,7 +201,7 @@ else
     seen_names["$name"]=1
 
     actual_name="$(
-      bsdtar -xOf "repo-output/$file" .PKGINFO |
+      inspect_package_metadata "repo-output/$file" |
         sed -n 's/^pkgname = //p'
     )"
 
