@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 SIGNER = "bash scripts/package-pipeline/sign-approved-repository.sh"
 PUBLISHER = "bash scripts/package-pipeline/publish-verified-repository.sh"
+AUTHORIZER = "python3 -I -B scripts/package-pipeline/authorize-protected-release.py signing"
 
 SIGNING_ENV = {
     "ARCH_REPO_SIGNING_KEY":
@@ -150,7 +151,13 @@ def verify_signing_policy(filename, document):
         verify = names.index("Verify validated candidate")
         checkout = names.index("Checkout package infrastructure")
 
-        assert checkout < receive < verify < sign
+        authorize = sign - 1
+        assert checkout < receive < verify < authorize
+        assert steps[authorize] == {
+            "name": "Authorize fresh protected release",
+            "env": PUBLICATION_ENV,
+            "run": AUTHORIZER,
+        }
 
         for i, step in enumerate(steps):
             if i == sign:

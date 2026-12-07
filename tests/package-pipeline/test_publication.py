@@ -1,6 +1,7 @@
 """Offline publication contract tests: the gh executable is always a local stub."""
 import hashlib
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,23 @@ if operation == "unexpected":
 """
 
 
+MUTATION_STUB = (
+    "#!/bin/bash\n"
+    'if [[ $# == 4 && $1 == -I && $2 == -B && '
+    '${3##*/} == authorize-protected-release.py && $4 == mutation ]]; then\n'
+    "  exit 0\n"
+    "fi\n"
+)
+
+
+def stub_mutation_authorization(bin_dir, other_calls=""):
+    """Isolate the existing publication transaction tests from Actions."""
+    stub = bin_dir / "python3"
+    executable = shlex.quote(sys.executable)
+    stub.write_text(MUTATION_STUB + other_calls + f'exec {executable} "$@"\n')
+    stub.chmod(0o755)
+
+
 class PublicationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -77,6 +95,7 @@ class PublicationTests(unittest.TestCase):
         )
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
+        stub_mutation_authorization(bin_dir)
         stub = bin_dir / "gh"
         stub.write_text(MOCK_GH)
         stub.chmod(0o755)
@@ -225,9 +244,8 @@ class PublicationTests(unittest.TestCase):
         )
 
         # First archive gate succeeds; second fails.
-        shim = self.root / "bin" / "python3"
-        shim.write_text(
-            '#!/usr/bin/env bash\n'
+        stub_mutation_authorization(
+            self.root / "bin",
             'if [[ "${1:-}" == */publication-archive-gate.py ]]; then\n'
             '  printf "%s\\n" "$*" >> "$TEST_GATE_LOG"\n'
             '  case " $* " in\n'
@@ -236,13 +254,10 @@ class PublicationTests(unittest.TestCase):
             '  printf "%s\\n" \'{"gate_passed":true}\'\n'
             '  exit 0\n'
             'fi\n'
-            'exec "$TEST_REAL_PYTHON" "$@"\n'
         )
-        shim.chmod(0o755)
 
         log = self.root / "archive-gates.log"
         self.env["TEST_GATE_LOG"] = str(log)
-        self.env["TEST_REAL_PYTHON"] = sys.executable
 
         result = self.execute()
 
@@ -368,11 +383,17 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.operations(), [])
 
     def install_gate_shim(self, mode):
-        shim = self.root / "bin" / "python3"
-        shim.write_text('#!/usr/bin/env bash\nif [[ "$1" == */publication-archive-gate.py ]]; then\n  case "$TEST_GATE_MODE" in\n    fail) exit 17 ;;\n    deny) echo "{\\"gate_passed\\":false}"; exit 0 ;;\n    invalid) echo not-json; exit 0 ;;\n  esac\nfi\nexec "$TEST_REAL_PYTHON" "$@"\n')
-        shim.chmod(0o755)
+        stub_mutation_authorization(
+            self.root / "bin",
+            'if [[ "$1" == */publication-archive-gate.py ]]; then\n'
+            '  case "$TEST_GATE_MODE" in\n'
+            '    fail) exit 17 ;;\n'
+            '    deny) echo "{\\"gate_passed\\":false}"; exit 0 ;;\n'
+            '    invalid) echo not-json; exit 0 ;;\n'
+            '  esac\n'
+            'fi\n',
+        )
         self.env["TEST_GATE_MODE"] = mode
-        self.env["TEST_REAL_PYTHON"] = sys.executable
 
     def test_invalid_displaced_package_blocks_live_github(self):
         old = "yazi-1.0-1-any.pkg.tar.zst"
@@ -536,11 +557,9 @@ class PublicationTests(unittest.TestCase):
 
         self.env["TEST_REAL_PYTHON"] = sys.executable
 
-        shim = self.root / "bin" / "python3"
-
-        shim.write_text(
-            """#!/usr/bin/env bash
-case "${1:-}" in
+        stub_mutation_authorization(
+            self.root / "bin",
+            """case "${1:-}" in
   */publication-archive-gate.py)
     shift
     exec "$TEST_REAL_PYTHON" -c '
@@ -582,11 +601,8 @@ print(json.dumps({
 ' "$@"
     ;;
 esac
-exec "$TEST_REAL_PYTHON" "$@"
 """
         )
-
-        shim.chmod(0o755)
         return targets
 
     def pruning_operations(self):

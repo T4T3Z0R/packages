@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_publication import stub_mutation_authorization
+
 ROOT = Path(__file__).resolve().parents[2]
 ASSEMBLER = ROOT / "scripts/package-pipeline/assemble-repository.sh"
 ARCHIVER = ROOT / "scripts/package-pipeline/archive-repository.py"
@@ -354,8 +356,9 @@ class RepositoryIntegrationTests(unittest.TestCase):
             if file.is_file() and not file.is_symlink()
         )
 
-        # Simulate GitHub only. All signing, repository assembly,
-        # archive authorization and publication scripts are real.
+        # Simulate GitHub and the admission check. Exercise the real
+        # signing, assembly, archive and publication scripts.
+        stub_mutation_authorization(self.root / "bin")
         stub = self.root / "bin/gh"
         stub.write_text(MOCK_GH)
         stub.chmod(0o755)
@@ -400,6 +403,7 @@ class RepositoryIntegrationTests(unittest.TestCase):
         # The older yazi package has been displaced. Refuse the
         # historical release lookup, blocking live publication.
         stub = self.root / "bin/gh"
+        stub_mutation_authorization(self.root / "bin")
 
         stub.write_text(
             "#!/usr/bin/env bash\n"
@@ -442,6 +446,7 @@ class RepositoryIntegrationTests(unittest.TestCase):
         return self.run_command(["bash", str(ASSEMBLER)])
 
     def test_history_release_failure_blocks_live_publication(self):
+        stub_mutation_authorization(self.root / "bin")
         self.env["PACKAGE_NAME"] = "gameshell"
         self.env["PACKAGE_FILE"] = (
             "gameshell-2.0-1-any.pkg.tar.zst"

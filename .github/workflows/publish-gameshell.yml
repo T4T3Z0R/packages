@@ -932,7 +932,16 @@ jobs:
       name: arch-repo-publish
 
     permissions:
+      actions: read
       contents: write
+      issues: read
+      pull-requests: read
+
+    env:
+      TRANSPORT_IDS: ${{ needs.validate.outputs.transport_ids }}
+      TRANSPORT_DIGEST: ${{ needs.validate.outputs.transport_digest }}
+      TRANSPORT_ATTEMPT: ${{ needs.validate.outputs.transport_attempt }}
+      TRANSPORT_VERSION: ${{ needs.validate.outputs.transport_version }}
 
     concurrency:
       group: arch-repo-publish
@@ -1005,6 +1014,12 @@ jobs:
             echo "PACKAGE_FILE=$package_file"
             echo "PACKAGE_SHA256=$actual_sha"
           } >> "$GITHUB_ENV"
+
+      - name: Authorize fresh protected release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 -I -B scripts/package-pipeline/authorize-protected-release.py signing
 
       - name: Sign and assemble approved repository
         env:

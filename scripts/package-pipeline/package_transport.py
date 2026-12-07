@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import stat
+from contextlib import nullcontext
 from pathlib import Path
 
 from candidate_archive import (
@@ -173,17 +174,20 @@ def transfer(source, destination, expected, size=None):
             "Package size mismatch",
         )
 
-        descriptor = os.open(
-            destination,
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | os.O_NOFOLLOW
-            | os.O_CLOEXEC,
-            0o600,
-        )
+        output = nullcontext()
+        if destination is not None:
+            descriptor = os.open(
+                destination,
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | os.O_NOFOLLOW
+                | os.O_CLOEXEC,
+                0o600,
+            )
+            output = os.fdopen(descriptor, "wb")
 
-        with os.fdopen(descriptor, "wb") as outgoing:
+        with output as outgoing:
             while block := incoming.read(CHUNK_BYTES):
                 count += len(block)
 
@@ -193,7 +197,8 @@ def transfer(source, destination, expected, size=None):
                 )
 
                 digest.update(block)
-                outgoing.write(block)
+                if outgoing is not None:
+                    outgoing.write(block)
 
             require(
                 count == before.st_size
@@ -490,13 +495,9 @@ def prepare(candidate, evidence, destination, *,
         raise
 
 
-def receive(source, destination, *,
-            family, version, run, attempt,
-            manifest_sha256):
+def load_verified_manifest(source, *, family, version, run, attempt,
+                           manifest_sha256):
     source = directory(source)
-    destination = Path(destination)
-    trusted_parent(destination)
-
     prefix = transport_prefix(family, run, attempt)
     manifest_name = f"{prefix}-manifest.json"
 
@@ -519,10 +520,20 @@ def receive(source, destination, *,
         "Transport manifest checksum mismatch",
     )
 
-    manifest = parse_manifest(
-        data, family, version, run, attempt
-    )
+    return parse_manifest(data, family, version, run, attempt)
 
+
+def receive(source, destination, *,
+            family, version, run, attempt,
+            manifest_sha256):
+    source = directory(source)
+    destination = Path(destination)
+    trusted_parent(destination)
+    manifest = load_verified_manifest(
+        source, family=family, version=version, run=run, attempt=attempt,
+        manifest_sha256=manifest_sha256,
+    )
+    manifest_name = f"{transport_prefix(family, run, attempt)}-manifest.json"
     records = manifest["files"]
 
     require(

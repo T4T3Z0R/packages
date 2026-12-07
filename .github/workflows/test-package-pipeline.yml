@@ -7,6 +7,11 @@ on:
         description: Exact commit requiring pipeline validation
         required: true
         type: string
+      api_probe:
+        description: Optional JSON sample for read-only release API qualification
+        required: false
+        type: string
+        default: ""
   push:
     branches:
       - feature/shared-package-pipeline
@@ -102,7 +107,30 @@ permissions:
 cache-mode: none
 
 jobs:
+  release-api-probe:
+    if: github.repository == 'T4T3Z0R/packages' && github.event_name == 'workflow_dispatch' && inputs.api_probe != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout qualification source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check workflow token read access and response contracts
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          API_PROBE_SAMPLE: ${{ inputs.api_probe }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B tests/package-pipeline/probe_protected_release_api.py
+
   validate:
+    if: github.event_name != 'workflow_dispatch' || inputs.api_probe == ''
     name: Validate package pipeline
     runs-on: ubuntu-latest
 
@@ -241,6 +269,7 @@ jobs:
           python -m unittest discover -s tests/package-pipeline -p 'test_merged_selection_validation.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_dispatch_unsigned_validation.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_policy.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_protected_release_authorization.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_dispatch.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_candidate_issue_state.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_reconcile_candidate_publication.py' -v

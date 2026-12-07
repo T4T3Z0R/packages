@@ -266,8 +266,15 @@ PUBLISHERS = {
 
 READ_ONLY = {"contents": "read"}
 
+PUBLICATION_PERMISSIONS = {
+    "actions": "read",
+    "contents": "write",
+    "issues": "read",
+    "pull-requests": "read",
+}
+
 WRITERS = {
-    (name, "publish"): {"contents": "write"}
+    (name, "publish"): PUBLICATION_PERMISSIONS
     for name in PUBLISHERS
 }
 
@@ -506,7 +513,7 @@ class WorkflowPermissionTests(unittest.TestCase):
             "permissions": READ_ONLY,
             "jobs": {
                 "publish": {
-                    "permissions": {"contents": "write"},
+                    "permissions": PUBLICATION_PERMISSIONS.copy(),
                     "environment": {"name": "arch-repo-publish"},
                     "if": expected_guard((filename, "publish")),
                 },

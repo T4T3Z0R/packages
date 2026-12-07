@@ -76,6 +76,10 @@ fi
 
 mapfile -t assembly_state < archive-state.txt
 
+# Reauthorize the assembled candidate before either historical archival or
+# live publication can mutate a release. No prior receipt grants authority.
+python3 -I -B "$script_dir/authorize-protected-release.py" mutation
+
 prune_packages=()
 prune_protected=()
 

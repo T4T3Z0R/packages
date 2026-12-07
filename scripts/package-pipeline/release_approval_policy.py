@@ -57,7 +57,38 @@ def verify(api):
 
     return {
         "environment": ENVIRONMENT,
+        "environment_id": env.get("id"),
         "reviewer": OWNER,
         "branch": "main",
         "admin_bypass": False,
     }
+
+
+def verify_admission(api, run_endpoint):
+    """Verify the exact environment review for a first-attempt run."""
+    policy = verify(api)
+    identity = policy["environment_id"]
+    require(type(identity) is int and identity > 0,
+            "Missing protected environment identity")
+    reviews = api(f"{run_endpoint}/approvals")
+    require(isinstance(reviews, list), "Missing deployment review history")
+    matches = []
+    for review in reviews:
+        require(isinstance(review, dict) and
+                isinstance(review.get("environments"), list) and
+                review["environments"], "Incomplete deployment review")
+        for environment in review["environments"]:
+            require(isinstance(environment, dict) and
+                    type(environment.get("id")) is int and
+                    isinstance(environment.get("name"), str),
+                    "Incomplete reviewed environment identity")
+            if environment["id"] == identity or environment["name"] == ENVIRONMENT:
+                require(environment["id"] == identity and
+                        environment["name"] == ENVIRONMENT,
+                        "Protected environment identity changed")
+                matches.append(review)
+    require(len(matches) == 1 and matches[0].get("state") == "approved" and
+            isinstance(matches[0].get("user"), dict) and
+            matches[0]["user"].get("login") == policy["reviewer"],
+            "Missing or inconsistent owner deployment approval")
+    return identity

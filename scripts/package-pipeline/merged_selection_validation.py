@@ -9,8 +9,9 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
-from candidate_issue_state import classify
+from candidate_issue_state import DECISIONS, classify
 from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
 
 REPO = "T4T3Z0R/packages"
@@ -277,9 +278,13 @@ def changed_source(before, after):
     return differences[0] if differences else None
 
 
-def owner_approved(events, issue, merged_at):
-    require(isinstance(events, list) and isinstance(issue, dict),
-            "Missing approval history")
+class Approval(NamedTuple):
+    created_at: str
+    event_id: int
+
+
+def decision_events(events):
+    require(isinstance(events, list), "Missing approval history")
     actions = []
     identities = set()
     for event in events:
@@ -289,24 +294,83 @@ def owner_approved(events, issue, merged_at):
                 "Duplicate issue history event")
         identities.add(key)
         kind = event.get("event")
+        require(isinstance(kind, str), "Missing issue history event type")
         label = event.get("label")
-        if kind in ("labeled", "unlabeled") and isinstance(label, dict) \
-                and label.get("name") == "candidate:approved":
+        if kind in ("labeled", "unlabeled"):
+            require(isinstance(label, dict) and isinstance(label.get("name"), str),
+                    "Missing label event identity")
+            name = label["name"]
+            if name != "candidate:approved" and (kind != "labeled" or name not in DECISIONS):
+                continue
             timestamp = event.get("created_at")
             require(isinstance(timestamp, str) and STAMP.fullmatch(timestamp),
                     "Invalid approval timestamp")
             actor = event.get("actor")
             require(isinstance(actor, dict), "Missing approval actor")
-            actions.append((timestamp, key, kind, actor.get("login")))
+            actions.append((timestamp, key, kind, name, actor.get("login")))
+    return sorted(actions)
+
+
+def latest_owner_approval(actions):
     require(actions, "No approval label history")
-    actions.sort()
-    timestamp, _, kind, actor = actions[-1]
-    require(kind == "labeled" and actor == OWNER,
+    timestamp, identity, kind, label, actor = actions[-1]
+    require(kind == "labeled" and label == "candidate:approved" and actor == OWNER,
             "Latest approval was not applied by owner")
+    return Approval(timestamp, identity)
+
+
+def owner_approved(events, merged_at=None):
+    approval = latest_owner_approval(decision_events(events))
+    if merged_at is not None:
+        require(isinstance(merged_at, str) and STAMP.fullmatch(merged_at),
+                "Invalid PR merge timestamp")
+        require(approval.created_at <= merged_at,
+                "Approval was applied after the PR was merged")
+    return approval
+
+
+def owner_approval_at_merge(events, merged_at):
     require(isinstance(merged_at, str) and STAMP.fullmatch(merged_at),
             "Invalid PR merge timestamp")
-    require(timestamp <= merged_at,
-            "Approval was applied after the PR was merged")
+    return latest_owner_approval([
+        # These APIs report whole seconds. Equal timestamps cannot prove order.
+        event for event in decision_events(events) if event[0] < merged_at
+    ])
+
+
+def owner_merge(pr, revision):
+    require(pr.get("merge_commit_sha") == revision
+            and isinstance(pr.get("base"), dict)
+            and pr["base"].get("ref") == "main",
+            "Unexpected source or acceptance merge")
+    merged_by = pr.get("merged_by")
+    require(isinstance(merged_by, dict)
+            and merged_by.get("login") == OWNER,
+            "PR must be merged by owner")
+    merged_at = pr.get("merged_at")
+    require(isinstance(merged_at, str) and STAMP.fullmatch(merged_at),
+            "Invalid PR merge timestamp")
+    return merged_at
+
+
+def verify_candidate_issue(issue, history, package, source, merged_at=None):
+    author = issue.get("user")
+    require(isinstance(author, dict)
+            and author.get("login") in (OWNER, "github-actions[bot]"),
+            "Untrusted review issue author")
+    title = issue.get("title")
+    match = TITLE.fullmatch(title) if isinstance(title, str) else None
+    require(match is not None and match.groups() == (package, source),
+            "Review issue describes another candidate")
+    body = issue.get("body")
+    require(isinstance(body, str), "Missing issue evidence")
+    for line in (f"- Package: `{package}`", f"- Candidate: `{source}`"):
+        require(body.splitlines().count(line) == 1,
+                "Review issue source evidence mismatch")
+    result = classify({"title": title}, [issue])
+    require(result.get("action") == "approved",
+            "Source-selection issue is not approved")
+    return owner_approved(history, merged_at)
 
 
 def plan(event, before, after, pulls, issue=None, history=None):
@@ -357,12 +421,33 @@ def plan(event, before, after, pulls, issue=None, history=None):
     pr = matches[0]
     require(type(pr.get("number")) is int and pr["number"] > 0,
             "Invalid merged PR number")
-    merged_by = pr.get("merged_by")
-    require(isinstance(merged_by, dict)
-            and merged_by.get("login") == OWNER,
-            "Source-selection PR must be merged by owner")
-    merged_at = pr["merged_at"]
-    require(isinstance(merged_at, str), "Missing merge timestamp")
+    verify_selection(pr, issue, history, revision, package, old_ref, new_ref)
+    issue_number = issue["number"]
+
+    inputs = {"publish": False}
+    if package == "noctalia-custom":
+        inputs["source_ref"] = new_ref
+    elif package == "noctalia-greeter-t4t3z0r":
+        inputs["source_tag"] = new_ref
+    elif package == "gameshell":
+        require(config.get("tracking_ref") == "refs/tags/latest",
+                "GameShell tracking ref changed")
+        inputs["source_ref"] = "latest"
+
+    return {"decision": "review_validation", "revision": revision,
+            "package": package, "selected": new_ref,
+            "workflow": workflow_file(package), "inputs": inputs,
+            "pr_number": pr.get("number"), "issue_number": issue_number,
+            "validation_dispatched": False, "publication_authorized": False}
+
+
+def verify_selection(pr, issue, history, revision, package, old_ref, new_ref):
+    merged_at = verify_selection_link(pr, issue, revision, package, old_ref, new_ref)
+    verify_candidate_issue(issue, history, package, new_ref, merged_at)
+
+
+def verify_selection_link(pr, issue, revision, package, old_ref, new_ref):
+    merged_at = owner_merge(pr, revision)
 
     body = pr.get("body")
     require(isinstance(body, str), "Missing source-selection PR body")
@@ -385,41 +470,30 @@ def plan(event, before, after, pulls, issue=None, history=None):
             and issue.get("number") == issue_number
             and "pull_request" not in issue,
             "Unrelated review issue")
-    author = issue.get("user")
-    require(isinstance(author, dict)
-            and author.get("login") in (OWNER, "github-actions[bot]"),
-            "Untrusted review issue author")
-    title = issue.get("title")
-    match = TITLE.fullmatch(title) if isinstance(title, str) else None
-    require(match is not None and match.groups() == (package, new_ref),
-            "Review issue describes another candidate")
     issue_body = issue.get("body")
-    require(isinstance(issue_body, str), "Missing issue evidence")
-    for line in (f"- Package: `{package}`", f"- Selected: `{old_ref}`",
-                 f"- Candidate: `{new_ref}`"):
-        require(issue_body.splitlines().count(line) == 1,
-                "Review issue source evidence mismatch")
-    result = classify({"title": title}, [issue])
-    require(result.get("action") == "approved"
-            and result.get("issue_number") == issue_number,
-            "Source-selection issue is not approved")
-    owner_approved(history, issue, merged_at)
+    require(isinstance(issue_body, str)
+            and issue_body.splitlines().count(f"- Selected: `{old_ref}`") == 1,
+            "Review issue source evidence mismatch")
+    return merged_at
 
-    inputs = {"publish": False}
-    if package == "noctalia-custom":
-        inputs["source_ref"] = new_ref
-    elif package == "noctalia-greeter-t4t3z0r":
-        inputs["source_tag"] = new_ref
-    elif package == "gameshell":
-        require(config.get("tracking_ref") == "refs/tags/latest",
-                "GameShell tracking ref changed")
-        inputs["source_ref"] = "latest"
 
-    return {"decision": "review_validation", "revision": revision,
-            "package": package, "selected": new_ref,
-            "workflow": workflow_file(package), "inputs": inputs,
-            "pr_number": pr.get("number"), "issue_number": issue_number,
-            "validation_dispatched": False, "publication_authorized": False}
+def associated_merge(api, revision):
+    associated = collection(api, f"repos/{REPO}/commits/{revision}/pulls")
+    matches = [p for p in associated if p.get("merge_commit_sha") == revision
+               and p.get("merged_at") is not None]
+    require(len(matches) <= 1, "Ambiguous associated merged PRs")
+    if not matches:
+        return None
+    match = matches[0]
+    number = match.get("number")
+    require(type(number) is int and number > 0, "Invalid associated PR")
+    full = api(f"repos/{REPO}/pulls/{number}")
+    require(isinstance(full, dict) and full.get("id") == match["id"]
+            and full.get("number") == number
+            and full.get("merge_commit_sha") == revision
+            and full.get("merged_at") == match["merged_at"],
+            "Full PR record does not match association")
+    return full
 
 
 def cli_api(endpoint):
@@ -448,22 +522,12 @@ def main():
     git(root, "merge-base", "--is-ancestor", before, after)
     original = json.loads(git(root, "show", f"{before}:arch/packages/manifest.json"))
     selected = json.loads(git(root, "show", f"{after}:arch/packages/manifest.json"))
-    associated = collection(cli_api, f"repos/{REPO}/commits/{after}/pulls")
-    candidates = [p for p in associated if p.get("merge_commit_sha") == after
-                  and p.get("merged_at") is not None]
-    require(len(candidates) <= 1, "Ambiguous associated merged PRs")
-    pulls = []
-    if candidates:
-        number = candidates[0].get("number")
-        require(type(number) is int and number > 0, "Invalid associated PR")
-        full = cli_api(f"repos/{REPO}/pulls/{number}")
-        require(isinstance(full, dict) and full.get("id") == candidates[0].get("id"),
-                "Full PR record does not match association")
-        pulls = [full]
+    merged = associated_merge(cli_api, after)
+    pulls = [merged] if merged else []
     issue = history = None
     if changed_source(original, selected):
-        require(len(candidates) == 1, "Ambiguous merged source-selection PR")
-        body = candidates[0].get("body") or ""
+        require(merged is not None, "Missing merged source-selection PR")
+        body = merged.get("body") or ""
         refs = REVIEW.findall(body)
         require(len(refs) == 1, "Missing unique approval issue reference")
         number = int(refs[0])

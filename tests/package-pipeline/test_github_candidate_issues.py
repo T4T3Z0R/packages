@@ -79,6 +79,10 @@ class GitHubCandidateIssueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Overlapping"):
             issue_history(api)
 
+    def test_same_issue_number_with_different_identity_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Overlapping"):
+            issue_history(lambda _: [issue(1), {**issue(1), "id": 1111}])
+
     def test_invalid_response_rejected(self):
         with self.assertRaises(ValueError):
             issue_history(lambda _: {"items": []})
