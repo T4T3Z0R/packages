@@ -50,7 +50,7 @@ build() {
   export CGO_CFLAGS="${CFLAGS}"
   export CGO_CXXFLAGS="${CXXFLAGS}"
   export CGO_LDFLAGS="${LDFLAGS}"
-  export GOFLAGS="-buildmode=pie -ldflags=-linkmode=external -mod=readonly -modcacherw"
+  export GOFLAGS="-buildmode=pie -ldflags=-linkmode=external -mod=readonly -modcacherw -buildvcs=false"
   go run build.go -tags libsqlite3 -no-upgrade -version v${pkgver} build
   go run build.go -no-upgrade -version v${pkgver} build strelaysrv
   go run build.go -no-upgrade -version v${pkgver} build stdiscosrv
@@ -59,6 +59,7 @@ build() {
 check() {
   cd "$_srcdir/${pkgbase}"
   export GOPATH="${srcdir}" GOROOT_FINAL="/usr/bin"
+  export GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false"
   if [ "${CARCH}" == "x86_64" ] ; then
     go run build.go -tags libsqlite3 -no-upgrade test
   fi

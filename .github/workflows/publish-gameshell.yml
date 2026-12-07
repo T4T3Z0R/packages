@@ -792,7 +792,7 @@ jobs:
         RUN chmod 700 /etc/pacman.d/gnupg \
          && pacman-key --init \
          && pacman-key --populate archlinux \
-         && pacman -Syu --noconfirm --needed bash gawk gettext \
+         && pacman -Syu --noconfirm --needed bash gawk gettext diffutils \
          && pacman-key --populate archlinux \
          && useradd -m builduser \
          && install -d -m700 -o builduser -g builduser /home/builduser/.local/share
