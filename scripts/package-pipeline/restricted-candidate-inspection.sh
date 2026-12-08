@@ -326,23 +326,6 @@ generate_restricted_repository_databases() (
     "$scratch/output" "$destination" \
     "$local_repository" "$inspector_uid"
 
-  # Reserve an identity distinct from the database generator.
-  validator_uid=65533
-  validator_gid=65533
-
-  test "$validator_uid" -ne "$inspector_uid"
-  test "$validator_gid" -ne "$inspector_gid"
-
-  if getent passwd "$validator_uid" >/dev/null; then
-    echo "Reserved validator UID already assigned" >&2
-    exit 1
-  fi
-
-  if getent group "$validator_gid" >/dev/null; then
-    echo "Reserved validator GID already assigned" >&2
-    exit 1
-  fi
-
   # Stage only protected copies of the received databases.
   for suffix in db files; do
     install -m 0444 -- \
@@ -356,33 +339,8 @@ generate_restricted_repository_databases() (
 
   validator_path="${local_receiver%/*}/validate-repository-databases.py"
 
-  install -m 0444 -- "$validator_path" \
-    "$scratch/validate-repository-databases.py"
-
-  mkdir -m 0700 "$scratch/verification"
-  chown "$validator_uid:$validator_gid" "$scratch/verification"
-
-  # Do not expose the generator's writable directory,
-  # original repository, or GnuPG home to the verifier.
-  (
-    cd "$scratch/verification"
-
-    validator_run() {
-      _restricted_process \
-        "$validator_uid" "$validator_gid" \
-        900 1048576 "$scratch/verification" closed "$@"
-    }
-
-    validator_run test ! -x "$scratch/output"
-    validator_run test ! -x "$destination"
-    validator_run test ! -x "$GNUPGHOME"
-    validator_run test ! -w "$scratch/input"
-
-    validator_run python3 -I -B \
-      "$scratch/validate-repository-databases.py" \
-      "$scratch/input" "$local_repository" \
-      </dev/null
-  )
+  verify_restricted_repository_databases \
+    "$scratch" "$destination" "$validator_path" "$local_repository"
 
   for suffix in db files; do
     cmp -- \
@@ -394,4 +352,40 @@ generate_restricted_repository_databases() (
     cmp -- "$package" "$scratch/input/$package"
     cmp -- "$package.sig" "$scratch/input/$package.sig"
   done
+)
+
+# Both repository readers expose only root-owned copies to the bounded,
+# credential-free database validator. Its identity differs from the generator.
+verify_restricted_repository_databases() (
+  set -euo pipefail
+  local scratch="$1" private_input="$2" validator_path="$3" repository="$4"
+  shift 4
+  local validator_uid=65533 validator_gid=65533
+
+  test "$(id -u)" -eq 0
+  test "$validator_uid" -ne "$(id -u nobody)"
+  test "$validator_gid" -ne "$(id -g nobody)"
+  if getent passwd "$validator_uid" >/dev/null ||
+     getent group "$validator_gid" >/dev/null; then
+    echo "Reserved database validator identity already assigned" >&2
+    exit 1
+  fi
+
+  install -m 0444 -- "$validator_path" "$scratch/validate-repository-databases.py"
+  mkdir -m 0700 "$scratch/verification"
+  chown "$validator_uid:$validator_gid" "$scratch/verification"
+  cd "$scratch/verification"
+
+  validator_run() {
+    _restricted_process \
+      "$validator_uid" "$validator_gid" \
+      900 1048576 "$scratch/verification" closed "$@"
+  }
+
+  validator_run test ! -x "$scratch/output"
+  validator_run test ! -x "$private_input"
+  validator_run test ! -x "$GNUPGHOME"
+  validator_run test ! -w "$scratch/input"
+  validator_run python3 -I -B "$scratch/validate-repository-databases.py" \
+    "$scratch/input" "$repository" "$@" </dev/null
 )

@@ -1,6 +1,9 @@
 import os
 import re
+import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -291,6 +294,17 @@ class RepositoryIntegrationTests(unittest.TestCase):
         )
 
     def run_isolated_signer(self):
+        self.stage_predecessor_fixture()
+        # This fixture exercises signing and assembly with disposable keys.
+        # The actual eligibility boundary has its own tests.
+        stub = self.root / "bin" / "python3"
+        stub.write_text(
+            "#!/bin/bash\n"
+            'if [[ $# == 4 && $1 == -I && $2 == -B && '
+            '${3##*/} == live_publication.py && $4 == signing-inputs ]]; then exit 0; fi\n'
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        )
+        stub.chmod(0o755)
         signer = (
             ROOT / "scripts/package-pipeline/"
             "sign-approved-repository.sh"
@@ -442,7 +456,11 @@ class RepositoryIntegrationTests(unittest.TestCase):
 
         self.assert_isolated_cleanup(result)
 
+    def stage_predecessor_fixture(self):
+        shutil.copytree(self.fixture, self.root / "live-predecessor/assets")
+
     def assemble(self):
+        self.stage_predecessor_fixture()
         return self.run_command(["bash", str(ASSEMBLER)])
 
     def test_history_release_failure_blocks_live_publication(self):

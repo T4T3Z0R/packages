@@ -321,6 +321,10 @@ for file in "${candidate_files[@]}"; do
   )
 done
 
+# Archival can take time and can mutate historical releases. Recheck the
+# same authority and predecessor immediately before the first live upload.
+python3 -I -B "$script_dir/authorize-protected-release.py" mutation
+
 gh release upload "$RELEASE_TAG" \
   "${upload_assets[@]}" \
   --clobber

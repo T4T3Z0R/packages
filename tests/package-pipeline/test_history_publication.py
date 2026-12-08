@@ -1347,6 +1347,27 @@ class PruningTransactionTests(unittest.TestCase):
             journal["versions"][FILE], "1.7.0-1"
         )
 
+    def test_partial_recovery_preserves_durable_legacy_version_identity(self):
+        journal = self.journal()
+        legacy = self.old.replace("-1-x86_64", "-1.2.3-x86_64")
+        original = journal["snapshot"]["assets"]
+        for suffix in ("", ".sig"):
+            original[legacy + suffix] = original.pop(self.old + suffix)
+        del journal["versions"][self.old]
+        journal["versions"][legacy] = "1.6.0-1.2.3"
+        for target in journal["delete"]:
+            if target["name"] in (self.old, self.old + ".sig"):
+                target["name"] = legacy + target["name"][len(self.old):]
+
+        journal = publisher.decode_pruning_journal(publisher.encode_pruning_journal(journal))
+        actual = self.copy(journal["snapshot"])
+        del actual["assets"][journal["delete"][0]["name"]]
+        result = self.state(journal, actual)
+        self.assertEqual(result["completed"], 1)
+        self.assertEqual(result["remaining"], journal["delete"][1:])
+        self.assertEqual(result["remaining"][-2]["id"], original[legacy]["id"])
+        self.assertEqual(journal["versions"][legacy], "1.6.0-1.2.3")
+
     def test_recovery_wrong_retained_version_rejected(self):
         self.plan["previous_versions_to_keep"] = 2
         self.plan["keep"] = [

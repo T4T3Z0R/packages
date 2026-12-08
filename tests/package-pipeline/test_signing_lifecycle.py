@@ -109,6 +109,10 @@ class SigningLifecycleTests(unittest.TestCase):
                 PIPELINE / name, self.helpers / name
             )
 
+        (self.helpers / "live_publication.py").write_text(
+            "import sys\nassert sys.argv[1:] == ['signing-inputs']\n"
+        )
+
         keydir = self.workspace / "arch/keys"
         keydir.mkdir(parents=True)
 

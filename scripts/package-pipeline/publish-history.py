@@ -9,6 +9,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_package_version import HISTORICAL_VERSION
+from release_asset_snapshot import read_snapshot
+
 ROOT = Path(__file__).resolve().parents[2]
 PREFLIGHT = ROOT / "scripts/package-pipeline/archive-repository.py"
 
@@ -96,90 +100,9 @@ def download(release, name, directory):
 
 def history_snapshot(release):
     """Read stable release and asset identities without mutation."""
-
-    repo = os.environ["GH_REPO"]
-
-    if not re.fullmatch(
-        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo
-    ):
-        raise ValueError("Invalid repository identity")
-
     if not re.fullmatch(r"arch-history-[a-z][a-z0-9-]*", release):
         raise ValueError("Invalid historical release tag")
-
-    document = json.loads(run(
-        "gh", "api", f"repos/{repo}/releases/tags/{release}"
-    ))
-
-    release_id = document.get("id")
-
-    if (
-        type(release_id) is not int
-        or release_id <= 0
-        or document.get("tag_name") != release
-        or document.get("draft") is not False
-    ):
-        raise ValueError("Invalid historical release identity")
-
-    pages = json.loads(run(
-        "gh", "api", "--paginate", "--slurp",
-        f"repos/{repo}/releases/{release_id}/assets?per_page=100"
-    ))
-
-    if not isinstance(pages, list) or not pages:
-        raise ValueError("Invalid historical asset inventory")
-
-    assets = {}
-    ids = set()
-
-    for page in pages:
-        if not isinstance(page, list):
-            raise ValueError("Invalid historical asset page")
-
-        for asset in page:
-            name = asset.get("name")
-            asset_id = asset.get("id")
-            size = asset.get("size")
-            checksum = asset.get("digest")
-            updated = asset.get("updated_at")
-
-            if (
-                not isinstance(name, str)
-                or not re.fullmatch(r"[A-Za-z0-9._+-]+", name)
-                or name in (".", "..")
-                or type(asset_id) is not int
-                or asset_id <= 0
-                or type(size) is not int
-                or size <= 0
-                or not isinstance(checksum, str)
-                or not re.fullmatch(
-                    r"sha256:[a-f0-9]{64}", checksum
-                )
-                or asset.get("state") != "uploaded"
-                or not isinstance(updated, str)
-                or not updated
-            ):
-                raise ValueError("Invalid historical asset metadata")
-
-            if name in assets or asset_id in ids:
-                raise ValueError("Duplicate historical asset identity")
-
-            ids.add(asset_id)
-
-            assets[name] = {
-                "id": asset_id,
-                "size": size,
-                "sha256": checksum.removeprefix("sha256:"),
-                "state": asset["state"],
-                "updated_at": updated,
-            }
-
-    return {
-        "repository": repo,
-        "release": release,
-        "release_id": release_id,
-        "assets": assets,
-    }
+    return read_snapshot(run, os.environ["GH_REPO"], release)
 
 
 def verify_snapshot_asset(path, record):
@@ -317,10 +240,7 @@ def collect_history_metadata(package, fingerprint, keyfile):
             if (
                 fields["pkgname"] != package
                 or fields["arch"] != arch
-                or not re.fullmatch(
-                    r"(?:[0-9]+:)?[A-Za-z0-9._+]+-[0-9.]+",
-                    full,
-                )
+                or not HISTORICAL_VERSION.fullmatch(full)
                 or full.split(":")[-1] != f"{version}-{rel}"
             ):
                 raise ValueError(

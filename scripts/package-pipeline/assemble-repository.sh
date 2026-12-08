@@ -162,18 +162,19 @@ test ! -L repo-output
 mkdir -m 0700 repo-output
 test "$(stat -c '%u:%a' repo-output)" = 0:700
 
-# The rolling repository must already exist. A GitHub/API error
-# must never masquerade as an empty repository.
-gh release view "$RELEASE_TAG" >/dev/null
-
-gh release download "$RELEASE_TAG" \
-  --pattern '*.pkg.tar.zst' \
-  --pattern '*.pkg.tar.zst.sig' \
-  --dir repo-output
+# The signer has checked this stage against the preflight snapshot.
+# Carry forward only package/signature pairs. Generate new databases below.
+shopt -s nullglob
+predecessor=live-predecessor/assets
+test -d "$predecessor" && test ! -L "$predecessor"
+for asset in "$predecessor"/*.pkg.tar.zst "$predecessor"/*.pkg.tar.zst.sig; do
+  test -f "$asset"
+  test ! -L "$asset"
+  cp -- "$asset" repo-output/
+done
 
 # Verify every package already trusted by the repository before
 # using it to construct the next repository state.
-shopt -s nullglob
 existing_packages=( repo-output/*.pkg.tar.zst )
 
 for existing_pkg in "${existing_packages[@]}"; do
@@ -213,55 +214,14 @@ done
 # Required companions must always be present in the candidate.
 # Optional companions must be replaced if already published.
 # Reject incomplete updates before displacement or archive staging.
-required_companions=()
-optional_companions=()
-
-case "$PACKAGE_NAME" in
-  ghostty)
-    required_companions=(
-      ghostty-shell-integration
-      ghostty-terminfo
-      ghostty-nautilus
-    )
-    optional_companions=(ghostty-debug)
-    ;;
-  keepassxc)
-    optional_companions=(keepassxc-debug)
-    ;;
-  moonlight-qt)
-    optional_companions=(moonlight-qt-debug)
-    ;;
-  engrampa)
-    optional_companions=(engrampa-debug)
-    ;;
-  mousepad)
-    optional_companions=(mousepad-debug)
-    ;;
-  thunar)
-    optional_companions=(thunar-debug)
-    ;;
-  broot)
-    optional_companions=(broot-debug)
-    ;;
-  yazi)
-    optional_companions=(yazi-debug)
-    ;;
-  syncthing)
-    required_companions=(
-      syncthing-discosrv
-      syncthing-relaysrv
-    )
-    optional_companions=(
-      syncthing-debug
-      syncthing-discosrv-debug
-      syncthing-relaysrv-debug
-    )
-    ;;
-  wezterm)
-    required_companions=(wezterm-debug)
-    ;;
-esac
-
+companions="$(python3 -I -B -c '
+import runpy, sys
+contract = runpy.run_path(sys.argv[1])["output_contract"](sys.argv[2])
+print(" ".join(name for name in contract.required if name != sys.argv[2])
+      + "|" + " ".join(contract.optional))
+' "$script_dir/package_release_contract.py" "$PACKAGE_NAME")"
+read -r -a required_companions <<< "${companions%%|*}"
+read -r -a optional_companions <<< "${companions#*|}"
 for companion in "${required_companions[@]}"; do
   if [[ -z "${selected_names[$companion]+present}" ]]; then
     echo "Incomplete package family $PACKAGE_NAME: missing required companion $companion" >&2

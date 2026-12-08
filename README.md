@@ -78,3 +78,45 @@ must observe the environment's `can_admins_bypass` field, the branch policy's
 `type`, direct artifact digest and run attribution, and a nonempty protected
 review response. Record endpoint failures and missing fields before deciding
 whether the same token can obtain equivalent evidence.
+
+### Ordinary version eligibility
+
+The shared pre-signing gate downloads the live rolling release by exact asset
+ID. It verifies the release digests, package and database signatures, and both
+database inventories using the restricted validator. It compares complete
+package metadata versions with Arch `vercmp`. Every existing output in a family
+must advance, including optional companions already present. First publication
+requires proven absence and explicit owner acceptance. Rebuilding identical
+bytes at an equal native version is ineligible.
+
+Assembly reuses the verified predecessor package pairs. The publisher checks
+current authority, version eligibility, candidate bytes and the exact
+predecessor before archival and again immediately before the first live
+upload. A refusal at the second check can leave the archived copies in history.
+Serialization covers cooperating jobs.
+Other GitHub writers can still change state between API calls. Durable exact
+resumption and separately authorized rollback require W03.
+
+A present explicit acceptance record must be valid for the current inputs,
+candidate issue and approval generation. Removing it ends that explicit
+authority. A fresh run can still use independently valid historical authority
+for a replacement. Verified first publication always requires explicit
+acceptance, and an in-flight run remains bound to its original authority.
+Historical pruning keeps the version grammar used by its existing durable
+journals and uses the same native comparator as ordinary publication.
+
+For W02-C CI qualification, use the existing `test-package-pipeline.yml`
+workflow at the exact reviewed qualification commit. An ordinary dispatch
+with `expected_revision` runs the native regressions. A separate dispatch with
+`expected_revision` and `production_inventory=true` runs only the read-only
+production inventory job. Leave `api_probe` empty in inventory mode. The job
+checks the sealed predecessor from the W02-C inventory, prints the verified
+full versions, and reports the native Noctalia comparison. The sealed metadata
+matches the production checksum manifest convention and the pinned public key.
+CI still needs to confirm binary asset access with the read token, the exact
+signer for every pair, and compatibility of the signed database records and
+archive inventories with the restricted W01 verifier. Follow
+`DECISION-github-actions-execution-standard.md` for each authorized launch,
+including a single dispatch, bounded run discovery and API availability
+retries, exact identity verification, an automatic noninteractive watcher,
+and persistent, checksum-sealed evidence.

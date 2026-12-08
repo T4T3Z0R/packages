@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: ""
+      production_inventory:
+        description: Verify the sealed production inventory using read-only signed metadata
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - feature/shared-package-pipeline
@@ -108,7 +113,7 @@ cache-mode: none
 
 jobs:
   release-api-probe:
-    if: github.repository == 'T4T3Z0R/packages' && github.event_name == 'workflow_dispatch' && inputs.api_probe != ''
+    if: github.repository == 'T4T3Z0R/packages' && github.event_name == 'workflow_dispatch' && inputs.api_probe != '' && !inputs.production_inventory
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -129,8 +134,60 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B tests/package-pipeline/probe_protected_release_api.py
 
+  production-inventory:
+    if: github.repository == 'T4T3Z0R/packages' && github.event_name == 'workflow_dispatch' && inputs.production_inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    container:
+      image: docker.io/archlinux/archlinux@sha256:b7a32ec7d45aec1ff470ab93f5f8d886de774e718a452957fbb99a457cc9178c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify requested inventory qualification revision
+        env:
+          EXPECTED_REVISION: ${{ inputs.expected_revision }}
+          API_PROBE: ${{ inputs.api_probe }}
+        run: |
+          set -euo pipefail
+          test -z "$API_PROBE"
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_REVISION" = "$GITHUB_SHA"
+
+      - name: Install read-only verification tooling
+        run: |
+          set -euo pipefail
+          chmod 700 /etc/pacman.d/gnupg
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed acl git github-cli gnupg python libarchive zstd util-linux pacman
+          pacman-key --populate archlinux
+
+      - name: Checkout inventory qualification source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify signed production inventory and native ordering
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO_NAME: t4t3z0r
+          SIGNING_SUBKEY: A2A5AEC28C6D94EF2FB3EC75AC3E97B561D89610
+        run: |
+          set -euo pipefail
+          for tool in gh git gpg gpgconf python3 bsdtar zstd vercmp setpriv setfacl; do
+            command -v "$tool"
+          done
+          pacman -Q acl git github-cli gnupg python libarchive zstd util-linux pacman
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I -B tests/package-pipeline/qualify_live_inventory.py
+
   validate:
-    if: github.event_name != 'workflow_dispatch' || inputs.api_probe == ''
+    if: github.event_name != 'workflow_dispatch' || (inputs.api_probe == '' && !inputs.production_inventory)
     name: Validate package pipeline
     runs-on: ubuntu-latest
 
@@ -161,7 +218,7 @@ jobs:
       - name: Verify package tooling
         run: |
           set -eu
-          for tool in bash python git gpg bsdtar zstd repo-add repo-remove makepkg diff; do
+          for tool in bash python git gpg bsdtar zstd repo-add repo-remove makepkg diff vercmp; do
             command -v "$tool" >/dev/null
             echo "PASS: $tool"
           done
@@ -205,6 +262,12 @@ jobs:
           do
             bash -n "$script"
           done
+
+      - name: Verify live repository verifier shell
+        run: |
+          set -euo pipefail
+          bash -n scripts/package-pipeline/verify-live-repository.sh
+          shellcheck -x scripts/package-pipeline/verify-live-repository.sh
 
       - name: Verify signing lifecycle policy
         run: python -m unittest discover -s tests/package-pipeline -p 'test_signing_workflow_policy.py' -v
@@ -583,6 +646,7 @@ jobs:
           test "$(id -u)" = 0
           python -I -B -m unittest discover -s tests/package-pipeline -p 'test_repository_databases.py' -v
           python -I -B -m unittest discover -s tests/package-pipeline -p 'test_assembly.py' -v
+          python -I -B -m unittest discover -s tests/package-pipeline -p 'test_live_publication.py' -v
 
       - name: Run real-package integration tests
         run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v

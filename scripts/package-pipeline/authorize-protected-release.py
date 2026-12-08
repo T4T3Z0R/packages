@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from github_candidate_issues import issue_history
 from github_validation_history import github_api, run_attempt_evidence
+from live_publication import prepare as prepare_live, recheck as recheck_live
 from merged_selection_validation import (
     SHA, TITLE, associated_merge, changed_source, collection,
     owner_approval_at_merge, owner_merge, require, verify_candidate_issue,
@@ -219,8 +221,29 @@ def acceptance_binding(source, origin, inputs, issue, approval):
     }
 
 
+def validate_explicit_acceptance(record, expected, package):
+    require(isinstance(record, dict) and record.keys() == expected.keys()
+            and type(record["schema"]) is int and record["schema"] == 2
+            and isinstance(record["source_ref"], str)
+            and TITLE.fullmatch(f"Package candidate: {package} @ {record['source_ref']}")
+            and isinstance(record["source_revision"], str)
+            and SHA.fullmatch(record["source_revision"])
+            and all(isinstance(record[key], str) and re.fullmatch(r"[0-9a-f]{64}", record[key])
+                    for key in ("fingerprint", "policy_fingerprint")),
+            "Malformed explicit release acceptance")
+    issue, event = record["candidate_issue"], record["approval_event"]
+    require((issue is None and event is None)
+            or (type(issue) is int and issue > 0 and type(event) is int and event > 0),
+            "Malformed explicit release acceptance issue and approval binding")
+    require(issue == expected["candidate_issue"],
+            "Explicit release acceptance is inconsistent with the current candidate issue")
+    require(object_matches(record, expected),
+            "Explicit release acceptance is superseded or inconsistent with current inputs or approval")
+
+
 def accept_selection(root, api, current, package, source, origin, before, inputs):
     issue, history, approval = candidate_evidence(api, package, source)
+    historical_authority = None
     merge = associated_merge(api, origin)
     if merge is not None:
         body = merge.get("body")
@@ -239,15 +262,27 @@ def accept_selection(root, api, current, package, source, origin, before, inputs
             if approval == historical and inputs == (
                     fingerprint(root, origin, package),
                     policy_fingerprint(root, origin, package)):
-                return {"mode": "source-selection", "issue": issue["number"],
-                        "approval_event": approval.event_id, "merge": origin}
+                historical_authority = {
+                    "mode": "source-selection", "issue": issue["number"],
+                    "approval_event": approval.event_id, "merge": origin,
+                }
 
     path = f".github/release-acceptance/{package}.json"
-    explicit = read_git_json(root, current, path, optional=True)
-    require(explicit is not None, "Missing explicit release acceptance")
+    entry = git(root, "ls-tree", current, "--", path)
+    if not entry:
+        require(historical_authority is not None, "Missing explicit release acceptance")
+        return historical_authority
+
+    # A present record selects explicit authority. Invalid records must never
+    # fall back to historical authority, including a JSON null at this path.
+    require(entry.split(maxsplit=1)[0] in {"100644", "100755"},
+            "Explicit release acceptance must be a regular Git file")
+    try:
+        explicit = read_git_json(root, current, path)
+    except ValueError as exc:
+        raise ValueError(f"Malformed explicit release acceptance: {exc}") from exc
     expected = acceptance_binding(source, origin, inputs, issue, approval)
-    require(object_matches(explicit, expected) and explicit.keys() == expected.keys(),
-            "Explicit release acceptance is superseded or inconsistent")
+    validate_explicit_acceptance(explicit, expected, package)
     revision = git(root, "log", "-1", "--first-parent", "--format=%H",
                    current, "--", path)
     require(SHA.fullmatch(revision) and
@@ -327,6 +362,7 @@ def authorize(root, api, env, direct, staged, sync=fetch_main):
                 "producer_attempt": producer, "execution_attempt": 1,
                 "artifacts": ids, "version": manifest["version"],
                 "manifest_sha256": env["TRANSPORT_DIGEST"],
+                "files": manifest["files"],
             }
     raise ValueError("Main kept moving during protected release authorization")
 
@@ -345,7 +381,7 @@ def describe(root, api, package):
     return acceptance_binding(source, origin, inputs, issue, approval)
 
 
-def main(*, direct=DIRECT, sync=fetch_main):
+def main(*, direct=DIRECT, sync=fetch_main, prepare=prepare_live, recheck=recheck_live):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("boundary", choices=("signing", "mutation", "describe"))
     parser.add_argument("package", nargs="?")
@@ -359,10 +395,17 @@ def main(*, direct=DIRECT, sync=fetch_main):
         require(Path.cwd() == root and bool(os.environ.get("GH_TOKEN")),
                 "Protected checkout and workflow token required")
         staged = root / ("package-output" if args.boundary == "signing" else "repo-output")
-        print(json.dumps(authorize(root, github_api, os.environ, direct, staged, sync),
-                         sort_keys=True))
+        def refresh():
+            return authorize(root, github_api, os.environ, direct, staged, sync)
+
+        auth = refresh()
+        if args.boundary == "signing":
+            predecessor = prepare(root, auth, refresh)
+        else:
+            predecessor = recheck(root, auth)
+        print(json.dumps({**auth, "live_predecessor": predecessor}, sort_keys=True))
     except (KeyError, AttributeError, TypeError, ValueError, OSError,
-            subprocess.CalledProcessError) as exc:
+            subprocess.SubprocessError) as exc:
         parser.exit(1, f"Protected release refused at {args.boundary}: {exc}\n")
 
 

@@ -310,6 +310,7 @@ class HistoryPruningTests(unittest.TestCase):
         self.assertGreater(compare("2.10-1", "2.9-1"), 0)
         self.assertGreater(compare("2.9-2", "2.9-1"), 0)
         self.assertGreater(compare("1:1.0-1", "9.0-1"), 0)
+        self.assertGreater(compare("1:2.9-1.2.3", "1:2.9-1.2.2"), 0)
 
         plan = self.plan(compare=compare)
         self.assertEqual(

@@ -21,6 +21,7 @@ import test_publication
 from test_signing_workflow_policy import AUTHORIZER, SIGNER, PUBLISHER
 from test_workflow_credentials import PUBLISHERS, PUBLICATION_PERMISSIONS, load_workflow
 from test_release_approval_policy import ENV, BRANCHES
+import live_publication as live
 from package_transport import prepare
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -247,6 +248,60 @@ class ProtectedReleaseTests(unittest.TestCase):
         self.assertEqual(result["artifacts"], ["101", "102"])
         self.assertEqual(result["acceptance"]["approval_event"], 40)
 
+    def test_first_publication_can_use_explicit_acceptance_with_valid_historical_link(self):
+        def eligibility(auth, predecessor):
+            return live.eligible(
+                FAMILY, predecessor, {FAMILY: self.candidate_metadata()},
+                explicit=auth["acceptance"]["mode"] == "explicit",
+                compare=lambda left, right: int(left != right),
+            )
+
+        historical = self.authorize()
+        self.assertEqual(historical["acceptance"]["mode"], "source-selection")
+        with self.assertRaisesRegex(ValueError, "First publication.*requires explicit"):
+            eligibility(historical, {})
+        self.explicit(ISSUE)
+        explicit = self.authorize()
+        self.assertEqual(explicit["acceptance"]["mode"], "explicit")
+        self.assertEqual(eligibility(explicit, {}), {})
+
+        (self.root / EXPLICIT_PATH).unlink()
+        self.commit("withdraw the explicit authorization")
+        replacement = self.authorize()
+        self.assertEqual(replacement["acceptance"], historical["acceptance"])
+        self.assertNotEqual(live.binding(explicit), live.binding(replacement))
+        with self.assertRaisesRegex(ValueError, "First publication.*requires explicit"):
+            eligibility(replacement, {})
+        predecessor = self.candidate_metadata(version="1.62.0-1")
+        self.assertEqual(eligibility(replacement, {FAMILY: predecessor}), {FAMILY: predecessor})
+
+    def candidate_metadata(self, version="1.63.0-1"):
+        return {"name": FAMILY, "version": version, "architecture": "x86_64",
+                "filename": f"{FAMILY}-{version}-x86_64.pkg.tar.zst"}
+
+    def test_present_explicit_record_blocks_historical_fallback_on_invalid_evidence(self):
+        self.assertEqual(self.authorize()["acceptance"]["mode"], "source-selection")
+        for overrides, diagnostic in (
+            ({"fingerprint": "0" * 64}, "superseded"),
+            ({"approval_event": 39}, "superseded"),
+            ({"candidate_issue": 99}, "inconsistent with the current candidate issue"),
+            ({"approval_event": True}, "Malformed explicit"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.explicit(ISSUE, **overrides)
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    self.authorize()
+        for contents in ("null", "{"):
+            with self.subTest(contents=contents):
+                self.write(EXPLICIT_PATH, contents)
+                self.commit("malformed acceptance")
+                with self.assertRaisesRegex(ValueError, "Malformed explicit"):
+                    self.authorize()
+        revision = self.explicit(ISSUE)
+        self.merges[revision]["merged_by"]["login"] = "other"
+        with self.assertRaisesRegex(ValueError, "must be merged by owner"):
+            self.authorize()
+
     def revoke(self):
         self.issue_events.append({
             **self.issue_events[0], "id": 41, "event": "unlabeled",
@@ -275,6 +330,10 @@ class ProtectedReleaseTests(unittest.TestCase):
                              self.selection, FAMILY, OLD, SOURCE)
         self.explicit(ISSUE)
         self.assertEqual(self.authorize()["acceptance"]["approval_event"], 42)
+        (self.root / EXPLICIT_PATH).unlink()
+        self.commit("withdraw authority for the renewed approval generation")
+        with self.assertRaisesRegex(ValueError, "Missing explicit"):
+            self.authorize()
 
     def test_old_explicit_acceptance_stays_revoked_after_owner_reapproval(self):
         self.rebuild()
@@ -329,7 +388,7 @@ class ProtectedReleaseTests(unittest.TestCase):
                           {"candidate_issue": "20"}, {"extra": 1}):
             with self.subTest(overrides=overrides):
                 self.explicit(ISSUE, **overrides)
-                with self.assertRaisesRegex(ValueError, "superseded or inconsistent"):
+                with self.assertRaisesRegex(ValueError, "Malformed explicit"):
                     self.authorize()
 
     def test_superseded_source_during_protected_wait(self):
@@ -548,9 +607,35 @@ class ProtectedReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "superseded or inconsistent"):
             self.authorize()
 
-    def boundary_command(self, command):
+    def boundary_command(self, command, *, revoke_during_archive=False):
         """Run the real CLI and shell with offline HTTP and local Git objects."""
         shutil.copytree(PIPELINE, self.root / "scripts/package-pipeline", dirs_exist_ok=True)
+        if revoke_during_archive:
+            # The production archive gate invokes this fixture in place of the
+            # remote historical archival command. It changes only issue evidence.
+            self.write("scripts/package-pipeline/publish-history.py",
+                       "import json, os, sys\n"
+                       "from pathlib import Path\n"
+                       "def value(flag):\n"
+                       "    return sys.argv[sys.argv.index(flag) + 1]\n"
+                       f"assert value('--package') == {FAMILY!r} and '--publish' in sys.argv\n"
+                       "assets = sorted(path.name for path in Path(value('--staging')).iterdir())\n"
+                       "assert assets == ['broot-1.62.0-1-x86_64.pkg.tar.zst', "
+                       "'broot-1.62.0-1-x86_64.pkg.tar.zst.sig']\n"
+                       "records = Path(os.environ['OFFLINE_RESPONSES'])\n"
+                       "responses = json.loads(records.read_text())\n"
+                       f"issue = responses[{ISSUE_API!r}]\n"
+                       "issue['labels'] = []\n"
+                       "for endpoint in responses:\n"
+                       "    if '/issues?state=all&' in endpoint:\n"
+                       "        responses[endpoint] = [issue]\n"
+                       f"events = responses[{(ISSUE_API + '/events?per_page=100&page=1')!r}]\n"
+                       "events.append(dict(events[0], id=41, event='unlabeled', "
+                       "created_at='2026-11-03T00:00:00Z'))\n"
+                       "records.write_text(json.dumps(responses))\n"
+                       "records.with_name('archived.json').write_text(json.dumps(assets))\n"
+                       f"print(json.dumps(dict(published=True, verified=True, "
+                       f"release={'arch-history-' + FAMILY!r}, assets=assets)))\n")
         bindir = self.work / "bin"
         bindir.mkdir(exist_ok=True)
         driver = self.work / "gate-driver.py"
@@ -561,7 +646,18 @@ class ProtectedReleaseTests(unittest.TestCase):
             "entry = runpy.run_path(sys.argv[0])['main']\n"
             "def sync(root, revision):\n"
             "    subprocess.run(['git', '-C', str(root), 'cat-file', '-e', revision], check=True)\n"
-            "entry(direct=Path(os.environ['OFFLINE_TRANSPORT']), sync=sync)\n"
+            "snapshot = Path(os.environ['OFFLINE_RESPONSES']).with_name('snapshot.json')\n"
+            "def recheck(root, auth):\n"
+            "    if not snapshot.exists():\n"
+            "        return 'offline-eligibility'\n"
+            "    import json\n"
+            "    from live_publication import recheck as real_recheck\n"
+            "    def compare(candidate, previous):\n"
+            "        assert (candidate, previous) == ('1.63.0-1', '1.62.0-1')\n"
+            "        return 1\n"
+            "    return real_recheck(root, auth, read=lambda: json.loads(snapshot.read_text()), compare=compare)\n"
+            "entry(direct=Path(os.environ['OFFLINE_TRANSPORT']), sync=sync,\n"
+            "      prepare=lambda *_: 'offline-eligibility', recheck=recheck)\n"
         )
         shim = bindir / "python3"
         python = shlex.quote(sys.executable)
@@ -579,6 +675,9 @@ class ProtectedReleaseTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             "from pathlib import Path\n"
+            "if sys.argv[1:] == ['release', 'view', 'arch-repo'] and "
+            "Path(os.environ['OFFLINE_RESPONSES']).with_name('archived.json').exists():\n"
+            "    sys.exit(0)\n"
             "if len(sys.argv) != 5 or sys.argv[1:4] != ['api', '--method', 'GET']:\n"
             "    Path(os.environ['OFFLINE_SIDE_EFFECT']).touch()\n"
             "    sys.exit(99)\n"
@@ -630,7 +729,7 @@ class ProtectedReleaseTests(unittest.TestCase):
         self.assertIn("Protected release refused at signing: Built source was superseded", rejected.stderr)
         self.assertNotIn("reached-signing", rejected.stdout)
 
-    def test_attributed_revoked_run_stops_real_publisher_before_any_remote_mutation(self):
+    def assemble_fixture(self, displaced=""):
         output = self.root / "repo-output"
         output.mkdir()
         (output / self.package).write_bytes((self.staged / self.package).read_bytes())
@@ -641,7 +740,10 @@ class ProtectedReleaseTests(unittest.TestCase):
             f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
             for f in sorted(output.iterdir())
         ))
-        (self.root / "archive-state.txt").write_text(f"{FAMILY}\n{self.package}\n\n")
+        (self.root / "archive-state.txt").write_text(f"{FAMILY}\n{self.package}\n{displaced}\n")
+
+    def test_attributed_revoked_run_stops_real_publisher_before_any_remote_mutation(self):
+        self.assemble_fixture()
         positive = self.boundary_command(AUTHORIZER.removesuffix("signing") + "mutation")
         self.assertEqual(positive.returncode, 0, positive.stderr)
         self.revoke()
@@ -649,6 +751,44 @@ class ProtectedReleaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("Protected release refused at mutation:", result.stderr)
         self.assertIn("Closed review has no decision", result.stderr)
+
+    def test_revocation_during_archival_blocks_first_live_upload(self):
+        auth = self.authorize()
+        predecessor = self.candidate_metadata(version="1.62.0-1")
+        old = predecessor["filename"]
+        self.assemble_fixture(displaced=old)
+        for name in (old, old + ".sig"):
+            self.write(f"archive-output/{name}", f"offline archived {name}")
+        snapshot_assets = sorted(
+            (self.root / "archive-output").iterdir()
+        ) + sorted(
+            path for path in (self.root / "repo-output").iterdir() if path.name in live.METADATA
+        )
+        snapshot = {
+            "repository": gate.REPOSITORY, "release": "arch-repo", "release_id": 123,
+            "assets": {
+                file.name: {"id": index, "size": file.stat().st_size,
+                            "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+                            "state": "uploaded", "updated_at": "2026-11-02T00:00:00Z"}
+                for index, file in enumerate(snapshot_assets, 1)
+            },
+        }
+        snapshot_path = self.work / "snapshot.json"
+        snapshot_path.write_text(json.dumps(snapshot))
+        live.prepare(self.root, auth, lambda: auth, read=lambda: snapshot,
+                     collect_live=lambda *_a, **_kw: (snapshot, {FAMILY: predecessor}),
+                     inspect=lambda *_: {FAMILY: self.candidate_metadata()}, compare=lambda *_: 1)
+        self.env["SIGNING_SUBKEY"] = "A" * 40
+
+        result = self.boundary_command("bash scripts/package-pipeline/publish-repository.sh",
+                                       revoke_during_archive=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        successful = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(len(successful), 1)
+        self.assertEqual(successful[0]["live_predecessor"], live.digest_json(snapshot))
+        self.assertEqual(json.loads((self.work / "archived.json").read_text()), [old, old + ".sig"])
+        self.assertEqual(json.loads(snapshot_path.read_text()), snapshot)
+        self.assertIn("Protected release refused at mutation: Closed review has no decision", result.stderr)
 
     def test_probe_distinguishes_api_denial_from_sampled_review(self):
         ns = runpy.run_path(str(Path(__file__).with_name("probe_protected_release_api.py")))

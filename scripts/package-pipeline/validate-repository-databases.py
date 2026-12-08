@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 import os
 import re
 import resource
@@ -406,7 +407,7 @@ def read_database(path, directories, include_files):
     return records
 
 
-def verify(directory, repository):
+def verify(directory, repository, *, allow_empty=False):
     require(
         re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9._-]*", repository
@@ -422,7 +423,7 @@ def verify(directory, repository):
     packages = sorted(directory.glob("*.pkg.tar.zst"))
 
     require(
-        0 < len(packages) <= MAX_PACKAGES,
+        (allow_empty or bool(packages)) and len(packages) <= MAX_PACKAGES,
         "Invalid repository package count",
     )
 
@@ -481,11 +482,18 @@ def verify(directory, repository):
             f"Package database file inventory mismatch: {name}",
         )
 
-    print(f"PASS: Independently verified {len(expected)} packages")
+    return [
+        {
+            "name": record["NAME"][0], "version": record["VERSION"][0],
+            "architecture": record["ARCH"][0], "filename": record["FILENAME"][0],
+        }
+        for record, _ in expected.values()
+    ]
 
 
 def main():
-    require(len(sys.argv) == 3, "Invalid validator arguments")
+    inventory = sys.argv[3:] == ["--inventory"]
+    require(len(sys.argv) == 3 or inventory, "Invalid validator arguments")
 
     require_restricted_identity()
 
@@ -495,7 +503,11 @@ def main():
         (2 * 1024**3, 2 * 1024**3),
     )
 
-    verify(Path(sys.argv[1]), sys.argv[2])
+    packages = verify(Path(sys.argv[1]), sys.argv[2], allow_empty=inventory)
+    if inventory:
+        print(json.dumps(packages))
+    else:
+        print(f"PASS: Independently verified {len(packages)} packages")
 
 
 if __name__ == "__main__":

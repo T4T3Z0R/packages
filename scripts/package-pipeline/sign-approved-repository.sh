@@ -10,6 +10,8 @@ source "$script_dir/isolated-gnupg.sh"
 : "${ARCH_REPO_SIGNING_PASSPHRASE:?Signing passphrase required}"
 : "${PACKAGE_FILE:?Package filename required}"
 
+python3 -I -B "$script_dir/live_publication.py" signing-inputs
+
 initialize_gnupg
 import_repository_public_key
 

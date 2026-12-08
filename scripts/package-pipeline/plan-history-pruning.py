@@ -4,25 +4,14 @@
 import argparse
 import json
 import re
-import subprocess
+import sys
 from functools import cmp_to_key
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def compare_versions(left, right):
-    result = subprocess.run(
-        ["vercmp", left, right],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-    if result not in ("-1", "0", "1"):
-        raise ValueError("Invalid vercmp result")
-
-    return int(result)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from native_package_version import compare_historical_versions as compare_versions
+from native_package_version import historical_filename_version
 
 
 def plan_pruning(
@@ -90,16 +79,7 @@ def plan_pruning(
 
         full = versions[name]
 
-        if not isinstance(full, str):
-            raise ValueError("Invalid full package version")
-
-        if not re.fullmatch(
-            r"(?:[0-9]+:)?[A-Za-z0-9._+]+-[0-9.]+",
-            full,
-        ):
-            raise ValueError("Invalid full package version")
-
-        if full.split(":")[-1] != f"{version}-{release}":
+        if historical_filename_version(full) != f"{version}-{release}":
             raise ValueError(
                 "Metadata version disagrees with filename"
             )
