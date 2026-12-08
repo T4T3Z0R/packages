@@ -162,7 +162,7 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm --needed acl git github-cli gnupg python libarchive zstd util-linux pacman
+          pacman -Syu --noconfirm --needed acl bash coreutils diffutils gawk git github-cli glibc gnupg grep python libarchive zstd util-linux pacman
           pacman-key --populate archlinux
 
       - name: Checkout inventory qualification source
@@ -178,10 +178,12 @@ jobs:
           SIGNING_SUBKEY: A2A5AEC28C6D94EF2FB3EC75AC3E97B561D89610
         run: |
           set -euo pipefail
-          for tool in gh git gpg gpgconf python3 bsdtar zstd vercmp setpriv setfacl; do
+          for tool in bash gh git gpg gpgconf python3 bsdtar zstd vercmp setpriv setfacl \
+            cmp awk grep getent id install stat mktemp chmod chown mkdir rm \
+            timeout env sleep dirname head test pacman; do
             command -v "$tool"
           done
-          pacman -Q acl git github-cli gnupg python libarchive zstd util-linux pacman
+          pacman -Q acl bash coreutils diffutils gawk git github-cli glibc gnupg grep python libarchive zstd util-linux pacman
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -I -B tests/package-pipeline/qualify_live_inventory.py
