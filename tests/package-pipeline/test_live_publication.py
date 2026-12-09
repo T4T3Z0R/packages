@@ -430,9 +430,10 @@ class NativeLiveVerificationTests(unittest.TestCase):
         lines = self.run_command("gpg", "--with-colons", "--list-keys", name).stdout.splitlines()
         return next(line.split(":")[9] for line in lines if line.startswith("fpr:"))
 
-    def build(self, version, payload):
+    def build(self, version, payload, pkgtype="pkg"):
         (self.root / ".PKGINFO").write_text(
             f"pkgname = gameshell\npkgbase = gameshell\npkgver = {version}\n"
+            f"xdata = pkgtype={pkgtype}\n"
             "pkgdesc = Disposable game fixture\narch = any\nsize = 10\nlicense = MIT\n"
         )
         (self.root / "data").write_text(payload)
@@ -458,6 +459,67 @@ class NativeLiveVerificationTests(unittest.TestCase):
         candidate = live.inspect_candidates(self.assets, [record])
         self.assertEqual(candidate["gameshell"]["version"], "2:1.0-1")
         live.eligible("gameshell", family(*records), candidate, explicit=False)
+
+    def test_native_xdata_remote_projection(self):
+        import importlib.util
+
+        validator_path = PIPELINE / "validate-repository-databases.py"
+
+        spec = importlib.util.spec_from_file_location(
+            "remote_metadata_validator", validator_path
+        )
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+
+        for pkgtype in ("pkg", "debug", "split"):
+            with self.subTest(pkgtype=pkgtype):
+                self.build("1.0-1", "disposable payload", pkgtype=pkgtype)
+                self.sign(self.payload)
+
+                raw = self.run_command(
+                    "bsdtar", "-xOf", str(self.payload), ".PKGINFO"
+                ).stdout.encode()
+
+                fields = validator.read_pkginfo(raw)
+
+                self.assertEqual(
+                    fields["xdata"], [f"pkgtype={pkgtype}"]
+                )
+
+                for name in (
+                    "t4t3z0r.db",
+                    "t4t3z0r.files",
+                    "t4t3z0r.db.sig",
+                    "t4t3z0r.files.sig",
+                ):
+                    (self.assets / name).unlink()
+
+                self.run_command(
+                    "bash", "-ec",
+                    'source "$1"; generate_restricted_repository_databases t4t3z0r "$2" "$3"',
+                    "_",
+                    str(PIPELINE / "restricted-candidate-inspection.sh"),
+                    str(PIPELINE / "receive-repository-databases.py"),
+                    self.payload.name,
+                    cwd=self.assets,
+                )
+
+                for name in ("t4t3z0r.db", "t4t3z0r.files"):
+                    self.sign(self.assets / name)
+
+                records = json.loads(self.verify().stdout)
+
+                self.assertEqual(
+                    records, [package("gameshell", "1.0-1", "any")]
+                )
+
+                desc = self.run_command(
+                    "bsdtar", "-xOf",
+                    str(self.assets / "t4t3z0r.db"),
+                    "gameshell-1.0-1/desc",
+                ).stdout
+
+                self.assertNotIn("%XDATA%", desc)
 
     def test_missing_invalid_and_unauthorized_signatures(self):
         sig = Path(str(self.payload) + ".sig")

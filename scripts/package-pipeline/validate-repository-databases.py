@@ -242,9 +242,13 @@ def package_expectations(package):
         "Package filename does not match metadata",
     )
 
+    # PKGINFO xdata is package-local metadata. Pacman's remote
+    # repository description format does not project it into desc.
+    # Preserve strict equality for the defined remote representation.
     expected = {
         FIELD_MAP[key]: value
         for key, value in fields.items()
+        if key != "xdata"
     }
 
     with signature.open("rb") as source:
@@ -407,76 +411,6 @@ def read_database(path, directories, include_files):
     return records
 
 
-def metadata_diagnostic(name, expected, observed):
-    """Report bounded differences without authorizing mismatched records."""
-
-    def describe(values, field):
-        if values is None:
-            return None
-
-        encoded = json.dumps(
-            values, ensure_ascii=True, separators=(",", ":")
-        ).encode("ascii")
-
-        result = {
-            "count": len(values),
-            "sha256": hashlib.sha256(encoded).hexdigest(),
-        }
-
-        # Never dump embedded signature material.
-        if field != "PGPSIG":
-            result["sample"] = [
-                value[:160] for value in values[:3]
-            ]
-            result["sample_truncated"] = (
-                len(values) > 3
-                or any(len(value) > 160 for value in values[:3])
-            )
-
-        return result
-
-    missing = sorted(set(expected) - set(observed))
-    additional = sorted(set(observed) - set(expected))
-    different = sorted(
-        key for key in expected.keys() & observed.keys()
-        if expected[key] != observed[key]
-    )
-
-    result = {
-        "package": name,
-        "missing": missing[:64],
-        "additional": additional[:64],
-        "different": different[:64],
-        "missing_count": len(missing),
-        "additional_count": len(additional),
-        "different_count": len(different),
-        "fields": [],
-    }
-
-    for key in (missing + additional + different)[:32]:
-        wanted = expected.get(key)
-        actual = observed.get(key)
-
-        result["fields"].append({
-            "field": key,
-            "expected": describe(wanted, key),
-            "observed": describe(actual, key),
-            "order_only": (
-                wanted is not None
-                and actual is not None
-                and wanted != actual
-                and sorted(wanted) == sorted(actual)
-            ),
-        })
-
-    print(
-        "W02-C-METADATA-DIAGNOSTIC "
-        + json.dumps(result, ensure_ascii=True, sort_keys=True),
-        file=sys.stderr,
-        flush=True,
-    )
-
-
 def verify(directory, repository, *, allow_empty=False):
     require(
         re.fullmatch(
@@ -521,12 +455,6 @@ def verify(directory, repository, *, allow_empty=False):
         True,
     )
 
-    mismatched = []
-
-    # Diagnostic aggregation is bounded. Exceeding the limit
-    # remains a rejection, never successful qualification.
-    diagnostic_limit = 64
-
     for name, (record, inventory) in expected.items():
         key = f"{name}/desc"
 
@@ -537,15 +465,10 @@ def verify(directory, repository, *, allow_empty=False):
 
         observed = read_record(database[key])
 
-        if observed != record:
-            mismatched.append(("metadata", name))
-
-            require(
-                len(mismatched) <= diagnostic_limit,
-                "Repository diagnostic limit exceeded",
-            )
-
-            metadata_diagnostic(name, record, observed)
+        require(
+            observed == record,
+            f"Package database metadata mismatch: {name}",
+        )
 
         raw_inventory = decode(files[f"{name}/files"])
         lines = raw_inventory.splitlines()
@@ -558,39 +481,9 @@ def verify(directory, repository, *, allow_empty=False):
         while lines and lines[-1] == "":
             lines.pop()
 
-        if lines[1:] != inventory:
-            mismatched.append(("files", name))
-
-            require(
-                len(mismatched) <= diagnostic_limit,
-                "Repository diagnostic limit exceeded",
-            )
-
-            actual = lines[1:]
-
-            print(
-                "W02-C-FILES-DIAGNOSTIC "
-                + json.dumps({
-                    "package": name,
-                    "expected_count": len(inventory),
-                    "observed_count": len(actual),
-                    "order_only": sorted(actual) == sorted(inventory),
-                    "missing_count": len(set(inventory) - set(actual)),
-                    "additional_count": len(set(actual) - set(inventory)),
-                }, ensure_ascii=True, sort_keys=True),
-                file=sys.stderr,
-                flush=True,
-            )
-
-    # Preserve rejection of every metadata and inventory mismatch.
-    # No verified inventory is returned after a discrepancy.
-    if mismatched:
-        kind, name = mismatched[0]
-        label = "metadata" if kind == "metadata" else "file inventory"
-
-        raise ValueError(
-            f"Package database {label} mismatch: {name}; "
-            f"{len(mismatched)} discrepancy records"
+        require(
+            lines[1:] == inventory,
+            f"Package database file inventory mismatch: {name}",
         )
 
     return [
