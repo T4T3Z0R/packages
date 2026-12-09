@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -8,7 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_publication import stub_mutation_authorization
+from publication_fixture import CONFIG, RESULTS, asset, setup_api
+import live_publication as live
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSEMBLER = ROOT / "scripts/package-pipeline/assemble-repository.sh"
@@ -109,8 +112,8 @@ class RepositoryIntegrationTests(unittest.TestCase):
             capture_output=True, text=True, check=check,
         )
 
-    def make_package(self, name, version, destination):
-        build = self.root / "build" / name / version
+    def make_package(self, name, version, destination, *, arch="any"):
+        build = self.root / "build" / name / version / arch
         build.mkdir(parents=True)
 
         metadata = "\n".join([
@@ -122,13 +125,13 @@ class RepositoryIntegrationTests(unittest.TestCase):
             "builddate = 1",
             "packager = Pipeline Test",
             "size = 0",
-            "arch = any",
+            f"arch = {arch}",
             "license = MIT",
             "",
         ])
         (build / ".PKGINFO").write_text(metadata)
 
-        package = destination / f"{name}-{version}-1-any.pkg.tar.zst"
+        package = destination / f"{name}-{version}-1-{arch}.pkg.tar.zst"
 
         self.run_command([
             "bsdtar", "-c", "--zstd", "-f", str(package), ".PKGINFO"
@@ -293,18 +296,19 @@ class RepositoryIntegrationTests(unittest.TestCase):
             re.search(r"^D [0-9]+$", agent.stdout, re.M)
         )
 
-    def run_isolated_signer(self):
-        self.stage_predecessor_fixture()
-        # This fixture exercises signing and assembly with disposable keys.
-        # The actual eligibility boundary has its own tests.
-        stub = self.root / "bin" / "python3"
-        stub.write_text(
-            "#!/bin/bash\n"
-            'if [[ $# == 4 && $1 == -I && $2 == -B && '
-            '${3##*/} == live_publication.py && $4 == signing-inputs ]]; then exit 0; fi\n'
-            f'exec {shlex.quote(sys.executable)} "$@"\n'
-        )
-        stub.chmod(0o755)
+    def run_isolated_signer(self, *, prepared=False):
+        if not prepared:
+            self.stage_predecessor_fixture()
+            # This fixture exercises signing and assembly with disposable keys.
+            # The actual eligibility boundary has its own tests.
+            stub = self.root / "bin" / "python3"
+            stub.write_text(
+                "#!/bin/bash\n"
+                'if [[ $# == 4 && $1 == -I && $2 == -B && '
+                '${3##*/} == live_publication.py && $4 == signing-inputs ]]; then exit 0; fi\n'
+                f'exec {shlex.quote(sys.executable)} "$@"\n'
+            )
+            stub.chmod(0o755)
         signer = (
             ROOT / "scripts/package-pipeline/"
             "sign-approved-repository.sh"
@@ -349,112 +353,89 @@ class RepositoryIntegrationTests(unittest.TestCase):
             (self.root / "gh-mutation").exists()
         )
 
-    def test_isolated_signing_and_publication(self):
-        from test_publication import MOCK_GH
+    def prepare_native_publication(self, *, displaced):
+        for directory in (self.fixture, self.root / "package-output"):
+            for path in directory.iterdir():
+                path.unlink()
 
+        def record(name, version, destination):
+            filename = self.make_package(name, version, destination, arch="x86_64").name
+            return {"name": name, "version": version + "-1", "architecture": "x86_64",
+                    "filename": filename}
+
+        unrelated = record("broot", "1.0", self.fixture)
+        predecessor = [unrelated]
+        old = None
+        if displaced:
+            old = record("yazi", "1.0", self.fixture)
+            predecessor.append(old)
+        candidate = record("yazi", "2.0", self.root / "package-output")
+        new = {candidate["name"]: candidate}
+        self.env["PACKAGE_FILE"] = candidate["filename"]
         self.prepare_isolated_signing_fixture()
 
-        # No historical displacement in this success case.
-        # Keep unrelated existing packages to test their retention.
-        old = self.fixture / "yazi-1.0-1-any.pkg.tar.zst"
-        old.unlink()
-        Path(str(old) + ".sig").unlink()
+        original = {name: ("previous " + name).encode() for name in live.METADATA}
+        original[live.KEY] = (self.root / "arch/keys" / live.KEY).read_bytes()
+        original.update({path.name: path.read_bytes() for path in self.fixture.iterdir()})
+        current = {"repository": live.REPOSITORY, "release": live.TAG, "release_id": 40,
+                   "assets": {name: asset(data, i) for i, (name, data) in enumerate(original.items(), 1)}}
+        candidate_path = self.root / "package-output" / candidate["filename"]
+        auth = {
+            "operation": "ordinary", "repository": live.REPOSITORY, "package": "yazi",
+            "run": 30, "execution_attempt": 1, "manifest_sha256": "a" * 64,
+            "signing_subkey": self.key,
+            "acceptance": {"mode": "explicit"}, "retention": {"yazi": 2},
+            "files": [{"filename": candidate_path.name, "size": candidate_path.stat().st_size,
+                       "sha256": hashlib.sha256(candidate_path.read_bytes()).hexdigest()}],
+        }
+        self.env.update({"GITHUB_RUN_ID": "30", "GITHUB_RUN_ATTEMPT": "1",
+                         "TRANSPORT_DIGEST": auth["manifest_sha256"]})
+        previous = live.package_index(predecessor)
 
-        self.run_isolated_signer()
+        def collect_fixture(_root, stage, **_kwargs):
+            assets = stage / "assets"
+            assets.mkdir()
+            for name, data in original.items():
+                (assets / name).write_bytes(data)
+            return current, previous
 
-        output = self.root / "repo-output"
+        # The signed-predecessor downloader has independent native tests.
+        # This test runs the real signing and successor checks on package bytes.
+        live.prepare(self.root, auth, lambda: auth, read=lambda: current,
+                     collect_live=collect_fixture, inspect=lambda *_: new)
+        config = setup_api(self.root, self.env, current, original, {**previous, **new},
+                           history=("yazi",) if displaced else (), native=True)
+        config["retention"] = auth["retention"]
+        (self.root / CONFIG).write_text(json.dumps(config))
+        self.run_isolated_signer(prepared=True)
+        return old["filename"] if old else None
 
-        expected = sorted(
-            file.name
-            for file in output.iterdir()
-            if file.is_file() and not file.is_symlink()
-        )
+    def publish_fixture(self):
+        script = ROOT / "scripts/package-pipeline/publish-verified-repository.sh"
+        published = self.run_command(["bash", str(script)])
+        return published, json.loads((self.root / RESULTS).read_text())
 
-        # Simulate GitHub and the admission check. Exercise the real
-        # signing, assembly, archive and publication scripts.
-        stub_mutation_authorization(self.root / "bin")
-        stub = self.root / "bin/gh"
-        stub.write_text(MOCK_GH)
-        stub.chmod(0o755)
-
-        log = self.root / "publication.log"
-
-        self.env.update({
-            "TEST_GH_LOG": str(log),
-            "TEST_EXPECTED_ASSETS": ",".join(expected),
-        })
-
-        publisher = (
-            ROOT / "scripts/package-pipeline/"
-            "publish-verified-repository.sh"
-        )
-
-        published = self.run_command(["bash", str(publisher)])
-
-        self.assertEqual(
-            published.returncode, 0,
-            published.stdout + published.stderr,
-        )
-
+    def test_isolated_signing_and_publication(self):
+        self.prepare_native_publication(displaced=False)
+        published, report = self.publish_fixture()
+        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
         self.assert_isolated_cleanup(published)
-
-        operations = log.read_text().splitlines()
-
-        self.assertTrue(any(
-            operation.startswith("upload:")
-            for operation in operations
-        ))
-
-        self.assertIn(
-            "upload:t4t3z0r.db,t4t3z0r.db.sig",
-            operations,
-        )
+        expected = {path.name for path in (self.root / "repo-output").iterdir()}
+        self.assertEqual(set(report["release"][live.TAG]["assets"]), expected)
+        self.assertEqual(report["operations"][-1], ["POST", live.TAG, "t4t3z0r.db", 40])
+        self.assertEqual(report["prunes"], [])
 
     def test_isolated_publication_failure_cleans_keyring(self):
-        self.prepare_isolated_signing_fixture()
-        self.run_isolated_signer()
-
-        # The older yazi package has been displaced. Refuse the
-        # historical release lookup, blocking live publication.
-        stub = self.root / "bin/gh"
-        stub_mutation_authorization(self.root / "bin")
-
-        stub.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            'if [[ "$1 $2" == "release view" && '
-            '"${3:-}" == "arch-history-yazi" ]]; then\n'
-            '  echo attempted > "$TEST_ROOT/history-attempt"\n'
-            "  exit 17\n"
-            "fi\n"
-            'echo unexpected > "$TEST_ROOT/gh-mutation"\n'
-            "exit 99\n"
-        )
-
-        stub.chmod(0o755)
-
-        publisher = (
-            ROOT / "scripts/package-pipeline/"
-            "publish-verified-repository.sh"
-        )
-
-        result = self.run_command(["bash", str(publisher)])
-
-        self.assertNotEqual(result.returncode, 0)
-
-        self.assertIn(
-            "Archive authorization failed", result.stderr
-        )
-
-        self.assertTrue(
-            (self.root / "history-attempt").exists()
-        )
-
-        self.assertFalse(
-            (self.root / "gh-mutation").exists()
-        )
-
-        self.assert_isolated_cleanup(result)
+        self.prepare_native_publication(displaced=True)
+        config_path = self.root / CONFIG
+        config = json.loads(config_path.read_text())
+        del config["release"]["arch-history-yazi"]
+        config_path.write_text(json.dumps(config))
+        published, report = self.publish_fixture()
+        self.assertNotEqual(published.returncode, 0)
+        self.assertIn("Missing fixture release arch-history-yazi", published.stderr)
+        self.assertEqual(report["operations"], [])
+        self.assert_isolated_cleanup(published)
 
     def stage_predecessor_fixture(self):
         shutil.copytree(self.fixture, self.root / "live-predecessor/assets")
@@ -463,55 +444,53 @@ class RepositoryIntegrationTests(unittest.TestCase):
         self.stage_predecessor_fixture()
         return self.run_command(["bash", str(ASSEMBLER)])
 
-    def test_history_release_failure_blocks_live_publication(self):
-        stub_mutation_authorization(self.root / "bin")
-        self.env["PACKAGE_NAME"] = "gameshell"
-        self.env["PACKAGE_FILE"] = (
-            "gameshell-2.0-1-any.pkg.tar.zst"
-        )
-        self.env["REPO_NAME"] = "t4t3z0r"
-        self.env["GH_TOKEN"] = "offline-test-token"
-        self.env["GH_REPO"] = "fixture/offline"
-
-        self.make_package("gameshell", "1.0", self.fixture)
-        self.make_package(
-            "gameshell", "2.0", self.root / "package-output"
-        )
-
-        assembled = self.assemble()
-        self.assertEqual(
-            assembled.returncode, 0,
-            assembled.stdout + assembled.stderr
-        )
-
-        stub = self.root / "bin/gh"
-        original = stub.read_text()
-        anchor = "if [[ \"$1 $2\" == \"release view\" ]]; then exit 0; fi"
-        replacement = "\n".join([
-            "if [[ \"$1 $2\" == \"release view\" && \"${3:-}\" == \"arch-history-gameshell\" ]]; then",
-            "  echo attempted > \"$TEST_ROOT/history-attempt\"",
-            "  exit 17",
-            "fi",
-            anchor,
-        ])
-        assert original.count(anchor) == 1
-        stub.write_text(original.replace(anchor, replacement, 1))
-
-        publisher = (
-            ROOT / "scripts/package-pipeline/publish-repository.sh"
-        )
-        published = self.run_command(["bash", str(publisher)])
-
+    def test_history_readback_failure_blocks_live_publication(self):
+        old = self.prepare_native_publication(displaced=True)
+        config_path = self.root / CONFIG
+        config = json.loads(config_path.read_text())
+        config["after-1"] = [["corrupt", "arch-history-yazi", old]]
+        config_path.write_text(json.dumps(config))
+        published, report = self.publish_fixture()
         self.assertNotEqual(published.returncode, 0)
-        self.assertIn(
-            "Archive authorization failed", published.stderr
-        )
-        self.assertTrue(
-            (self.root / "history-attempt").exists()
-        )
-        self.assertFalse(
-            (self.root / "gh-mutation").exists()
-        )
+        self.assertIn("size mismatch", published.stderr)
+        self.assertEqual(report["operations"], [["POST", "arch-history-yazi", old, 200]])
+
+    def test_native_successor_validation_blocks_before_archive_and_live_mutations(self):
+        self.prepare_native_publication(displaced=True)
+        output = self.root / "repo-output"
+        database = output / "t4t3z0r.db"
+        signature = output / "t4t3z0r.db.sig"
+        valid_signature = signature.read_bytes()
+        for defect in ("signature", "signed invalid database"):
+            with self.subTest(defect=defect):
+                if defect == "signature":
+                    signature.write_bytes((output / "t4t3z0r.files.sig").read_bytes())
+                else:
+                    signature.write_bytes(valid_signature)
+                    database.write_bytes(b"invalid database bytes")
+                    self.run_command([
+                        "gpg", "--batch", "--yes", "--local-user", self.key + "!",
+                        "--output", str(signature), "--detach-sign", str(database),
+                    ], check=True)
+                (output / "SHA256SUMS").write_text("".join(
+                    f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                    for path in sorted(output.iterdir()) if path.name != "SHA256SUMS"
+                ))
+                published, report = self.publish_fixture()
+                self.assertNotEqual(published.returncode, 0, published.stdout + published.stderr)
+                self.assertIn("Invalid or unauthorized live signature" if defect == "signature"
+                              else "Repository validation failed", published.stderr)
+                self.assertEqual(report["operations"], [])
+
+    def test_archive_substitution_with_another_native_signed_package(self):
+        old = self.prepare_native_publication(displaced=True)
+        substitute = self.make_package("yazi", "0.9", self.fixture, arch="x86_64")
+        staging = self.root / "archive-output"
+        for suffix in ("", ".sig"):
+            shutil.copyfile(str(substitute) + suffix, staging / (old + suffix))
+        published, report = self.publish_fixture()
+        self.assertNotEqual(published.returncode, 0)
+        self.assertEqual(report["operations"], [])
 
     def prepare_family_update(
         self, name, required=(), existing_optional=(),

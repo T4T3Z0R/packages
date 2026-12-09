@@ -25,6 +25,7 @@ METADATA = {KEY, "SHA256SUMS", "t4t3z0r.db", "t4t3z0r.db.sig",
             "t4t3z0r.files", "t4t3z0r.files.sig"}
 STAGING = "live-predecessor"
 MAX_RECEIPT = 4 * 1024**2
+AUTHORITY_ENV = "W02_PREPARED_SHA256"
 
 
 def require(ok, message):
@@ -33,7 +34,7 @@ def require(ok, message):
 
 
 def digest_json(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(canonical_json(value)).hexdigest()
 
 
 def snapshot():
@@ -63,7 +64,7 @@ def inventory(snapshot_record):
     return packages
 
 
-def download_asset(name, record, destination):
+def download_asset(name, record, destination, *, repository=REPOSITORY):
     maximum = record["size"]
 
     def limit_output():
@@ -72,7 +73,7 @@ def download_asset(name, record, destination):
     with (destination / name).open("xb") as output:
         subprocess.run(
             ["gh", "api", "--method", "GET", "-H", "Accept: application/octet-stream",
-             f"repos/{REPOSITORY}/releases/assets/{record['id']}"],
+             f"repos/{repository}/releases/assets/{record['id']}"],
             stdin=subprocess.DEVNULL, stdout=output, check=True, timeout=300,
             preexec_fn=limit_output,
         )
@@ -218,43 +219,125 @@ def enforce(state, compare):
                     explicit=auth["acceptance"]["mode"] == "explicit", compare=compare)
 
 
+def displacement_authority(state, predecessor):
+    auth = state["authorization"]
+    current = state["snapshot"]
+    assets = current["assets"]
+    require(current["repository"] == auth["repository"] == REPOSITORY
+            and current["release"] == TAG and type(current["release_id"]) is int
+            and current["release_id"] > 0, "Unexpected rolling release identity")
+    require(len({record["id"] for record in assets.values()}) == len(assets),
+            "Duplicate predecessor asset identity")
+    require(all(index == package_index(list(index.values()))
+                for index in (state["live"], state["candidates"])),
+            "Inconsistent verified package index")
+    old_files = inventory(current)
+    require(old_files == {item["filename"] for item in state["live"].values()},
+            "Prepared package membership disagrees with the predecessor")
+    validate_live_families(state["live"])
+    candidates = {item["filename"]: item for item in state["candidates"].values()}
+    require(len(candidates) == len(state["candidates"])
+            and set(candidates) == {item["filename"] for item in auth["files"]}
+            and len(candidates) == len(auth["files"]), "Invalid candidate membership")
+
+    outputs = []
+    for item in auth["files"]:
+        name = item["filename"]
+        require(name not in assets and name + ".sig" not in assets,
+                f"Candidate asset already exists: {name}")
+        candidate = candidates[name]
+        old = predecessor.get(candidate["name"])
+        pair = None
+        if old is not None:
+            pair = {"package": old, "assets": {
+                filename: assets[filename]
+                for filename in (old["filename"], old["filename"] + ".sig")
+            }}
+        outputs.append({
+            "kind": "replacement" if pair else "new",
+            "candidate": candidate, "transport": item, "original": pair,
+        })
+    return {
+        "schema": 1, "operation": auth["operation"],
+        "repository": REPOSITORY, "release": TAG, "release_id": current["release_id"],
+        "predecessor_sha256": digest_json(current),
+        "protected_authorization_sha256": digest_json(auth),
+        "publication": "replacement" if predecessor else "first",
+        "outputs": outputs,
+        "metadata_replacements": {name: assets[name] for name in sorted(METADATA - {KEY})},
+    }
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
 def prepare(root, auth, refresh, *, read=snapshot, collect_live=collect,
             inspect=inspect_candidates, compare=compare_versions):
     stage = root / STAGING
     stage.mkdir(mode=0o700)
     candidates = inspect(root / "package-output", auth["files"])
     current, live = collect_live(root, stage, read=read)
-    state = {"authorization": binding(auth), "snapshot": current,
+    state = {"schema": 1, "authorization": binding(auth), "snapshot": current,
              "live": live, "candidates": candidates}
-    enforce(state, compare)
+    state["displacement"] = displacement_authority(state, enforce(state, compare))
     require(binding(refresh()) == state["authorization"],
             "Release authority changed during live verification")
     check_snapshot(current, read)
-    write_new(stage / "state.json", json.dumps(state, sort_keys=True).encode())
+    payload = canonical_json(state)
+    require(len(payload) <= MAX_RECEIPT, "Prepared authority exceeds size policy")
+    write_new(stage / "state.json", payload)
     return digest_json(current)
 
 
-def prepared(root):
+def prepared_bytes(root):
     stage = directory(root / STAGING)
-    return json.loads(read_small(stage / "state.json", MAX_RECEIPT), object_pairs_hook=unique_object)
+    return read_small(stage / "state.json", MAX_RECEIPT)
+
+
+def prepared(root, *, expected_digest=None):
+    payload = prepared_bytes(root)
+    if expected_digest is not None:
+        require(hashlib.sha256(payload).hexdigest() == expected_digest,
+                "Prepared displacement authority changed")
+    state = json.loads(payload, object_pairs_hook=unique_object)
+    require(set(state) == {"schema", "authorization", "snapshot", "live", "candidates",
+                           "displacement"}
+            and type(state["schema"]) is int and state["schema"] == 1
+            and payload == canonical_json(state), "Invalid prepared authority schema")
+    require(state["displacement"] == displacement_authority(
+        state, family_members(state["authorization"]["package"], state["live"])),
+        "Prepared displacement disagrees with verified identities")
+    return state
+
+
+def anchored_prepared(root, env):
+    digest = env.get(AUTHORITY_ENV, "")
+    require(re.fullmatch(r"[0-9a-f]{64}", digest), "Missing prepared displacement authority")
+    return prepared(root, expected_digest=digest)
 
 
 def signing_inputs(root, env):
-    state = prepared(root)
+    state = anchored_prepared(root, env)
     auth = state["authorization"]
     require(auth["repository"] == REPOSITORY and auth["package"] == env.get("PACKAGE_NAME")
             and str(auth["run"]) == env.get("GITHUB_RUN_ID")
             and str(auth["execution_attempt"]) == env.get("GITHUB_RUN_ATTEMPT")
+            and auth["signing_subkey"] == env.get("SIGNING_SUBKEY", "").upper()
             and auth["manifest_sha256"] == env.get("TRANSPORT_DIGEST"),
             "Pre-signing eligibility belongs to a different candidate")
     require([env.get("PACKAGE_FILE"), *env.get("ADDITIONAL_PACKAGE_FILES", "").split()]
             == [item["filename"] for item in auth["files"]],
             "Signing input names differ from the verified candidate")
     assets = directory(root / STAGING / "assets")
+    require({path.name for path in assets.iterdir()} == set(state["snapshot"]["assets"]),
+            "Staged predecessor membership changed before signing")
     for name, record in state["snapshot"]["assets"].items():
         if name.endswith((PACKAGE_SUFFIX, PACKAGE_SUFFIX + ".sig")):
             verify_file(assets / name, record)
     staged = directory(root / "package-output")
+    require({path.name for path in staged.iterdir()} == {item["filename"] for item in auth["files"]},
+            "Staged candidate membership changed before signing")
     for item in auth["files"]:
         verify_file(staged / item["filename"], item)
 

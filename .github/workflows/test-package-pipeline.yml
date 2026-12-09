@@ -651,7 +651,14 @@ jobs:
           python -I -B -m unittest discover -s tests/package-pipeline -p 'test_live_publication.py' -v
 
       - name: Run real-package integration tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test "$(id -u)" = 0
+          for tool in gpg gpgconf repo-add vercmp zstd bsdtar setpriv setfacl; do
+            command -v "$tool"
+          done
+          python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v
 
       - name: Run publication safety tests
         run: python -m unittest discover -s tests/package-pipeline -p "test_publication.py" -v
@@ -661,4 +668,3 @@ jobs:
           python -m unittest discover -s tests/package-pipeline -p "test_retention.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_history_publication.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_history_maintenance.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_publication_archive_gate.py" -v

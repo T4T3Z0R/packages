@@ -274,8 +274,9 @@ jobs:
           chmod 700 /etc/pacman.d/gnupg || exit 1
           pacman-key --init || exit 1
           pacman-key --populate archlinux || exit 1
-          pacman -Syu --noconfirm --needed acl \
-            git github-cli gnupg python libarchive diffutils zstd || exit 1
+          pacman -Syu --noconfirm --needed acl bash coreutils diffutils findutils \
+            gawk git github-cli glibc gnupg grep libarchive pacman python sed \
+            util-linux zstd || exit 1
           pacman-key --populate archlinux || exit 1
 
       - name: Checkout package infrastructure

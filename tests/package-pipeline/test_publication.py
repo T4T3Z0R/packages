@@ -1,765 +1,626 @@
-"""Offline publication contract tests: the gh executable is always a local stub."""
+"""Use the shared public-key shell entry point against isolated release APIs."""
+
+import copy
 import hashlib
+import json
 import os
-import shlex
+import runpy
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts/package-pipeline/publish-repository.sh"
-PACKAGE = "yazi-2.0-1-any.pkg.tar.zst"
-ASSETS = (
-    PACKAGE, PACKAGE + ".sig", "t4t3z0r-package-signing.asc",
-    "SHA256SUMS", "t4t3z0r.files", "t4t3z0r.files.sig",
-    "t4t3z0r.db", "t4t3z0r.db.sig",
-)
+from publication_fixture import CONFIG, PIPELINE, RESULTS, asset, remote_asset, setup_api
 
-MOCK_GH = """#!/usr/bin/env python3
-import os
-import sys
-from pathlib import Path
-args = sys.argv[1:]
-if args[:2] == ["release", "view"]:
-    operation = "inventory" if "--json" in args else "lookup"
-elif args[:2] == ["release", "upload"]:
-    paths = [Path(a).name for a in args[3:] if a != "--clobber"]
-    operation = "upload:" + ",".join(paths)
-elif args[:2] == ["release", "delete-asset"]:
-    operation = "delete:" + args[3]
-else:
-    operation = "unexpected"
-with open(os.environ["TEST_GH_LOG"], "a", encoding="utf-8") as stream:
-    stream.write(operation + "\\n")
-fail = os.environ.get("TEST_FAIL_OP", "")
-if fail and (operation == fail or operation.startswith(fail)):
-    sys.exit(17)
-if operation == "inventory":
-    log = Path(os.environ["TEST_GH_LOG"]).read_text().splitlines()
-    deleted = "delete:obsolete.pkg.tar.zst" in log
+import live_publication as live
+from exact_release_assets import ReleaseAssets
 
-    if (
-        not deleted
-        or os.environ.get("TEST_FINAL_STALE_ASSET")
-    ):
-        print("obsolete.pkg.tar.zst")
-    omit = os.environ.get("TEST_OMIT_ASSET", "")
-    for asset in os.environ["TEST_EXPECTED_ASSETS"].split(","):
-        if asset != omit:
-            print(asset)
-    if os.environ.get("TEST_DUPLICATE_ASSET"):
-        print(os.environ["TEST_DUPLICATE_ASSET"])
-    if os.environ.get("TEST_EXTRA_ASSET"):
-        print(os.environ["TEST_EXTRA_ASSET"])
-if operation == "unexpected":
-    sys.exit(98)
-"""
+PUBLISHER = PIPELINE / "publish-verified-repository.sh"
 
 
-MUTATION_STUB = (
-    "#!/bin/bash\n"
-    'if [[ $# == 4 && $1 == -I && $2 == -B && '
-    '${3##*/} == authorize-protected-release.py && $4 == mutation ]]; then\n'
-    "  exit 0\n"
-    "fi\n"
-)
+def package(name, version):
+    return {"name": name, "version": version, "architecture": "x86_64",
+            "filename": f"{name}-{version}-x86_64.pkg.tar.zst"}
 
 
-def stub_mutation_authorization(bin_dir, other_calls=""):
-    """Isolate the existing publication transaction tests from Actions."""
-    stub = bin_dir / "python3"
-    executable = shlex.quote(sys.executable)
-    stub.write_text(MUTATION_STUB + other_calls + f'exec {executable} "$@"\n')
-    stub.chmod(0o755)
+def checksum(files):
+    return "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                   for name, data in sorted(files.items())).encode()
 
 
 class PublicationTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        output = self.root / "repo-output"
-        output.mkdir()
-        for name in ASSETS:
-            (output / name).write_bytes(b"offline-fixture")
-        checksum_lines = []
-        for name in ASSETS:
-            if name == "SHA256SUMS":
-                continue
-            digest = hashlib.sha256((output / name).read_bytes()).hexdigest()
-            checksum_lines.append(f"{digest}  {name}")
-        (output / "SHA256SUMS").write_text(chr(10).join(checksum_lines) + chr(10))
-        (self.root / "archive-state.txt").write_text(
-            "yazi" + chr(10) + PACKAGE + chr(10) + chr(10)
-        )
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        stub_mutation_authorization(bin_dir)
-        stub = bin_dir / "gh"
-        stub.write_text(MOCK_GH)
-        stub.chmod(0o755)
-        self.log = self.root / "gh.log"
-        self.env = os.environ.copy()
-        self.env.update({
-            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-            "RELEASE_TAG": "fixture-release",
-            "PACKAGE_FILE": PACKAGE,
-            "PACKAGE_NAME": "yazi",
-            "GH_TOKEN": "offline-test-token",
-            "GH_REPO": "fixture/offline",
-            "TEST_GH_LOG": str(self.log),
-            "TEST_EXPECTED_ASSETS": ",".join(ASSETS),
-        })
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.keys = Path(temp.name)
+        cls.env = {key: value for key, value in os.environ.items() if key not in (
+            "ARCH_REPO_SIGNING_KEY", "ARCH_REPO_SIGNING_PASSPHRASE", "GPG_AGENT_INFO",
+            "ADDITIONAL_PACKAGE_FILES",
+        )}
+        cls.gpg_env = {**cls.env, "GNUPGHOME": str(cls.keys)}
+        cls.addClassCleanup(subprocess.run, ["gpgconf", "--homedir", str(cls.keys), "--kill", "all"],
+                            capture_output=True, check=True)
+        subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+                        "--quick-generate-key", "Fixture publisher", "ed25519", "sign", "0"],
+                       env=cls.gpg_env, capture_output=True, check=True)
+        keys = subprocess.check_output(["gpg", "--batch", "--with-colons", "--list-secret-keys"],
+                                       env=cls.gpg_env, text=True)
+        cls.signer = next(line.split(":")[9] for line in keys.splitlines() if line.startswith("fpr:"))
+        cls.key = subprocess.check_output(["gpg", "--batch", "--armor", "--export", cls.signer],
+                                          env=cls.gpg_env)
 
-    def execute(self, fail=None):
-        env = self.env.copy()
-        if fail:
-            env["TEST_FAIL_OP"] = fail
-        return subprocess.run(
-            ["bash", str(SCRIPT)], cwd=self.root, env=env,
-            text=True, capture_output=True,
-        )
+    def setUp(self):
+        self.configure()
+
+    def sign(self, payload):
+        return subprocess.check_output(["gpg", "--batch", "--pinentry-mode", "loopback",
+                                        "--local-user", self.signer, "--detach-sign"],
+                                       input=payload, env=self.gpg_env)
+
+    def configure(self, *, family="broot", old_names=None, new_names=None, retain=2):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.env = {**type(self).env, "SIGNING_SUBKEY": self.signer,
+                    "PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"]}
+        old_names = (family,) if old_names is None else old_names
+        new_names = (family,) if new_names is None else new_names
+        old = live.package_index([package(name, "1.0-1") for name in (*old_names, "yazi")])
+        new = live.package_index([package(name, "2.0-1") for name in new_names])
+        self.old = {name: old[name]["filename"] for name in old_names}
+        self.new = {name: new[name]["filename"] for name in new_names}
+
+        def signed(files, name, data):
+            files[name] = data
+            files[name + ".sig"] = self.sign(data)
+
+        original = {live.KEY: self.key}
+        for suffix in ("db", "files"):
+            signed(original, f"t4t3z0r.{suffix}", f"original {suffix}".encode())
+        for item in old.values():
+            signed(original, item["filename"], item["filename"].encode())
+        original["SHA256SUMS"] = checksum(original)
+        self.original = original
+        self.snapshot = {"repository": live.REPOSITORY, "release": live.TAG, "release_id": 40,
+                         "assets": {name: asset(data, i)
+                                    for i, (name, data) in enumerate(original.items(), 1)}}
+        signed_candidates = {}
+        for name in self.new.values():
+            signed(signed_candidates, name, name.encode())
+        auth = {"operation": "ordinary", "repository": live.REPOSITORY, "package": family,
+                "run": 30, "execution_attempt": 1, "acceptance": {"mode": "explicit"},
+                "manifest_sha256": "a" * 64, "retention": dict.fromkeys(new_names, retain),
+                "signing_subkey": self.signer,
+                "files": [{"filename": name, **{k: v for k, v in asset(
+                    signed_candidates[name], 1).items() if k in ("size", "sha256")}}
+                          for name in self.new.values()]}
+        self.auth = auth
+        live.prepare(self.root, auth, lambda: auth, read=lambda: self.snapshot,
+                     collect_live=lambda *_a, **_kw: (self.snapshot, old),
+                     inspect=lambda *_: new, compare=lambda *_: int(bool(old_names)))
+        self.state = live.prepared(self.root)
+        key = self.root / "arch/keys" / live.KEY
+        key.parent.mkdir(parents=True)
+        key.write_bytes(self.key)
+        self.output = self.root / "repo-output"
+        self.output.mkdir(mode=0o700)
+        self.staging = self.root / "archive-output"
+        successor = {name: data for name, data in original.items()
+                     if name not in {asset_name for old_file in self.old.values()
+                                     for asset_name in (old_file, old_file + ".sig")}}
+        successor.update(signed_candidates)
+        for suffix in ("db", "files"):
+            signed(successor, f"t4t3z0r.{suffix}", f"successor {suffix}".encode())
+        successor.pop("SHA256SUMS")
+        successor["SHA256SUMS"] = checksum(successor)
+        for name, data in successor.items():
+            (self.output / name).write_bytes(data)
+        if self.old:
+            self.staging.mkdir()
+        self.assembly = self.root / "archive-state.txt"
+        lines = ["batch-v2"] if len(self.new) > 1 else []
+        for name, filename in self.new.items():
+            old_file = self.old.get(name, "")
+            lines.extend((name, filename, old_file))
+            if old_file:
+                for filename in (old_file, old_file + ".sig"):
+                    (self.staging / filename).write_bytes(original[filename])
+        self.assembly.write_text("\n".join(lines) + "\n")
+        self.config = setup_api(self.root, self.env, self.snapshot, original, {**old, **new},
+                                history=self.old)
+        self.config["retention"] = auth["retention"]
+
+    def execute(self):
+        (self.root / CONFIG).write_text(json.dumps(self.config))
+        return subprocess.run(["bash", str(PUBLISHER)], cwd=self.root, env=self.env,
+                              capture_output=True, text=True, timeout=25)
+
+    def results(self):
+        return json.loads((self.root / RESULTS).read_text())
 
     def operations(self):
-        return self.log.read_text().splitlines() if self.log.exists() else []
+        return self.results()["operations"]
 
-    def setup_batch_publication(self):
-        extra = "wezterm-debug-2.0-1-any.pkg.tar.zst"
-        output = self.root / "repo-output"
-
-        for name, filename in (
-            ("yazi", PACKAGE),
-            ("wezterm-debug", extra),
-        ):
-            build = self.root / "build" / name
-            build.mkdir(parents=True)
-            (build / ".PKGINFO").write_text(
-                f"pkgname = {name}\n"
-            )
-            subprocess.run(
-                ["bsdtar", "-c", "--zstd", "-f",
-                 str(output / filename), ".PKGINFO"],
-                cwd=build, check=True, capture_output=True,
-            )
-
-        (output / (extra + ".sig")).write_bytes(b"test-signature")
-
-        lines = [
-            f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}"
-            for f in sorted(output.iterdir())
-            if f.name != "SHA256SUMS"
-        ]
-        (output / "SHA256SUMS").write_text(
-            "\n".join(lines) + "\n"
-        )
-
-        (self.root / "archive-state.txt").write_text(
-            "\n".join((
-                "batch-v2",
-                "yazi", PACKAGE, "",
-                "wezterm-debug", extra, "",
-            )) + "\n"
-        )
-
-        self.env["ADDITIONAL_PACKAGE_FILES"] = extra
-        self.env["TEST_EXPECTED_ASSETS"] = ",".join(
-            ASSETS + (extra, extra + ".sig")
-        )
-        return extra
-
-    def test_batch_upload_order(self):
-        extra = self.setup_batch_publication()
+    def assert_stopped(self, error=None, operations=()):
         result = self.execute()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        if error is not None:
+            self.assertIn(error, result.stderr)
+        self.assertEqual(self.operations(), list(operations))
+        self.assertEqual(self.results()["prunes"], [])
 
-        self.assertEqual(
-            result.returncode, 0, result.stderr + result.stdout
+    def exact_operations(self):
+        old, new = self.old, self.new
+        expected = []
+        for i, (family, name) in enumerate(old.items(), 200):
+            expected.extend([["POST", f"arch-history-{family}", n, i] for n in (name, name + ".sig")])
+        for name in new.values():
+            expected.extend([["POST", live.TAG, n, 40] for n in (name, name + ".sig")])
+        for suffix in ("SHA256SUMS", "t4t3z0r.files.sig", "t4t3z0r.files", "t4t3z0r.db.sig", "t4t3z0r.db"):
+            expected.extend([["DELETE", live.TAG, suffix, self.snapshot["assets"][suffix]["id"]],
+                             ["POST", live.TAG, suffix, 40]])
+        expected.extend(["DELETE", live.TAG, n, self.snapshot["assets"][n]["id"]]
+                        for name in old.values() for n in (name, name + ".sig"))
+        return expected
+
+    def pending_pruning(self, *, conflicting=False, completed=0, archived=False):
+        """Build a canonical journal using the real retention planner."""
+        history = runpy.run_path(str(PIPELINE / "publish-history.py"))
+        planner = runpy.run_path(str(PIPELINE / "plan-history-pruning.py"))
+        tag = "arch-history-broot"
+        release = self.config["release"][tag]
+        remote = release["assets"]
+        versions = {package("broot", version)["filename"]: version
+                    for version in ("2.1-1", "2.2-1", "2.3-1")}
+        old = self.old["broot"]
+        if conflicting or archived:
+            versions[old] = "1.0-1"
+        for i, filename in enumerate(versions, 1):
+            for offset, name in enumerate((filename, filename + ".sig")):
+                data = self.original.get(name)
+                if data is None:
+                    data = self.sign(filename.encode()) if offset else filename.encode()
+                remote[name] = remote_asset(data, 300 + i * 2 + offset)
+        snapshot = {"repository": live.REPOSITORY, "release": tag, "release_id": release["id"],
+                    "assets": {name: record for name, (record, _) in remote.items()}}
+        protected = old if archived else package("broot", "2.3-1")["filename"]
+        plan = planner["plan_pruning"](
+            "broot", list(remote), versions, protected, 2,
+            compare=lambda left, right: (left > right) - (left < right),
         )
-
-        ops = self.operations()
-        self.assertEqual(ops[0], "lookup")
-        self.assertEqual(
-            ops[1],
-            "upload:" + ",".join((
-                PACKAGE, PACKAGE + ".sig",
-                extra, extra + ".sig",
-            )),
-        )
-        self.assertTrue(ops[2].startswith("upload:"))
-        self.assertEqual(
-            ops[3], "upload:t4t3z0r.db,t4t3z0r.db.sig"
-        )
-
-    def test_batch_missing_debug_signature(self):
-        extra = self.setup_batch_publication()
-        (self.root / "repo-output" / (extra + ".sig")).unlink()
-
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.operations(), [])
-
-    def test_batch_identity_mismatch(self):
-        self.setup_batch_publication()
-        state = self.root / "archive-state.txt"
-        state.write_text(
-            state.read_text().replace(
-                "wezterm-debug\n", "wrong-name\n", 1
-            )
-        )
-
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("metadata mismatch", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_batch_upload_failure_stops_database(self):
-        self.setup_batch_publication()
-        result = self.execute("upload")
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(
-            [op.split(":")[0] for op in self.operations()],
-            ["lookup", "upload"],
-        )
-
-    def test_batch_second_archive_failure_blocks_live_release(self):
-        extra = self.setup_batch_publication()
-
-        old_main = "yazi-1.0-1-any.pkg.tar.zst"
-        old_debug = "wezterm-debug-1.0-1-any.pkg.tar.zst"
-
-        archive = self.root / "archive-output"
-        archive.mkdir()
-
-        for old in (old_main, old_debug):
-            (archive / old).write_bytes(b"fixture-package")
-            (archive / (old + ".sig")).write_bytes(b"fixture-signature")
-
-        (self.root / "archive-state.txt").write_text(
-            "\n".join((
-                "batch-v2",
-                "yazi", PACKAGE, old_main,
-                "wezterm-debug", extra, old_debug,
-            )) + "\n"
-        )
-
-        # First archive gate succeeds; second fails.
-        stub_mutation_authorization(
-            self.root / "bin",
-            'if [[ "${1:-}" == */publication-archive-gate.py ]]; then\n'
-            '  printf "%s\\n" "$*" >> "$TEST_GATE_LOG"\n'
-            '  case " $* " in\n'
-            '    *" --package wezterm-debug "*) exit 17 ;;\n'
-            '  esac\n'
-            '  printf "%s\\n" \'{"gate_passed":true}\'\n'
-            '  exit 0\n'
-            'fi\n'
-        )
-
-        log = self.root / "archive-gates.log"
-        self.env["TEST_GATE_LOG"] = str(log)
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            "Archive authorization failed: wezterm-debug",
-            result.stderr,
-        )
-        self.assertEqual(self.operations(), [])
-
-        calls = log.read_text().splitlines()
-        self.assertEqual(len(calls), 2)
-        self.assertIn("--package yazi", calls[0])
-        self.assertIn("--package wezterm-debug", calls[1])
-
-    def test_batch_retry_after_failed_upload(self):
-        self.setup_batch_publication()
-
-        first = self.execute("upload")
-        self.assertNotEqual(first.returncode, 0)
-
-        self.assertEqual(
-            [op.split(":")[0] for op in self.operations()],
-            ["lookup", "upload"],
-        )
-
-        second = self.execute()
-        self.assertEqual(
-            second.returncode, 0,
-            second.stderr + second.stdout,
-        )
-
-        ops = self.operations()
-        retry_ops = ops[2:]
-
-        self.assertEqual(retry_ops[0], "lookup")
-        self.assertEqual(
-            [op.split(":")[0] for op in retry_ops[1:4]],
-            ["upload", "upload", "upload"],
-        )
-        self.assertEqual(retry_ops[4], "inventory")
-
-    def test_batch_unexpected_archive_blocks_publication(self):
-        self.setup_batch_publication()
-
-        archive = self.root / "archive-output"
-        archive.mkdir()
-        (archive / "unexpected").write_bytes(b"unrelated-file")
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            "Unexpected batch archive staging",
-            result.stderr,
-        )
-        self.assertEqual(self.operations(), [])
-
-    def test_missing_assembly_state_blocks_github(self):
-        (self.root / "archive-state.txt").unlink()
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Missing assembly state", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_assembly_identity_mismatch_blocks_github(self):
-        state = self.root / "archive-state.txt"
-        state.write_text(
-            "gameshell" + chr(10) + PACKAGE + chr(10) + chr(10)
-        )
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Assembly identity mismatch", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_missing_displaced_pair_blocks_github(self):
-        old = "yazi-1.0-1-any.pkg.tar.zst"
-        state = self.root / "archive-state.txt"
-        state.write_text(
-            "yazi" + chr(10) + PACKAGE + chr(10)
-            + old + chr(10)
-        )
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Missing displaced package", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_extra_staged_asset_blocks_github(self):
-        old = "yazi-1.0-1-any.pkg.tar.zst"
-        archive = self.root / "archive-output"
-        archive.mkdir()
-        (archive / old).write_bytes(b"old package")
-        (archive / (old + ".sig")).write_bytes(b"old signature")
-        (archive / "unexpected.txt").write_bytes(b"extra")
-
-        state = self.root / "archive-state.txt"
-        state.write_text(
-            "yazi" + chr(10) + PACKAGE + chr(10)
-            + old + chr(10)
-        )
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unexpected archive staging", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_staging_without_displacement_blocks_github(self):
-        archive = self.root / "archive-output"
-        archive.mkdir()
-        (archive / "stale-package").write_bytes(b"stale")
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unexpected archive staging", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def install_gate_shim(self, mode):
-        stub_mutation_authorization(
-            self.root / "bin",
-            'if [[ "$1" == */publication-archive-gate.py ]]; then\n'
-            '  case "$TEST_GATE_MODE" in\n'
-            '    fail) exit 17 ;;\n'
-            '    deny) echo "{\\"gate_passed\\":false}"; exit 0 ;;\n'
-            '    invalid) echo not-json; exit 0 ;;\n'
-            '  esac\n'
-            'fi\n',
-        )
-        self.env["TEST_GATE_MODE"] = mode
-
-    def test_invalid_displaced_package_blocks_live_github(self):
-        old = "yazi-1.0-1-any.pkg.tar.zst"
-        archive = self.root / "archive-output"
-        archive.mkdir()
-
-        (archive / old).write_bytes(b"not a valid Arch package")
-        (archive / (old + ".sig")).write_bytes(
-            b"not a valid signature"
-        )
-
-        (self.root / "archive-state.txt").write_text(
-            chr(10).join(("yazi", PACKAGE, old)) + chr(10)
-        )
-        self.env["SIGNING_SUBKEY"] = "A" * 40
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Archive authorization failed", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_archive_gate_failure_blocks_live_github(self):
-        self.install_gate_shim("fail")
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Archive authorization failed", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_archive_gate_denial_blocks_live_github(self):
-        self.install_gate_shim("deny")
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("did not confirm authorization", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_invalid_archive_gate_response_blocks_live_github(self):
-        self.install_gate_shim("invalid")
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.operations(), [])
-
-    def test_corrupted_asset_stops_before_github(self):
-        asset = self.root / "repo-output/t4t3z0r.db"
-        asset.write_bytes(b"corrupted database")
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("checksum verification failed", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_unlisted_asset_stops_before_github(self):
-        asset = self.root / "repo-output/extra.pkg.tar.zst"
-        asset.write_bytes(b"unexpected package")
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("manifest does not match", result.stderr)
-        self.assertEqual(self.operations(), [])
-
-    def test_missing_asset_stops_before_github(self):
-        (self.root / "repo-output/t4t3z0r.db.sig").unlink()
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.operations(), [])
-
-    def test_missing_credentials_stops_before_github(self):
-        self.env.pop("GH_TOKEN")
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.operations(), [])
-
-    def test_release_lookup_failure_stops_uploads(self):
-        self.assertNotEqual(self.execute("lookup").returncode, 0)
-        self.assertEqual(self.operations(), ["lookup"])
-
-    def test_package_upload_failure_stops_metadata(self):
-        self.assertNotEqual(self.execute("upload").returncode, 0)
-        self.assertEqual(self.operations()[0], "lookup")
-        self.assertEqual(len(self.operations()), 2)
-
-    def test_supporting_upload_failure_stops_database(self):
-        # Fail on the second upload only, by matching its first filename.
-        self.assertNotEqual(self.execute("upload:t4t3z0r-package-signing.asc").returncode, 0)
-        ops = self.operations()
-        self.assertEqual([op.split(":")[0] for op in ops], ["lookup", "upload", "upload"])
-
-    def test_database_upload_failure_prevents_cleanup(self):
-        self.assertNotEqual(self.execute("upload:t4t3z0r.db").returncode, 0)
-        ops = self.operations()
-        self.assertEqual([op.split(":")[0] for op in ops], ["lookup", "upload", "upload", "upload"])
-
-    def test_inventory_failure_prevents_cleanup(self):
-        self.assertNotEqual(self.execute("inventory").returncode, 0)
-        self.assertEqual(self.operations()[-1], "inventory")
-        self.assertFalse(any(op.startswith("delete:") for op in self.operations()))
-
-    def test_incomplete_inventory_prevents_cleanup(self):
-        self.env["TEST_OMIT_ASSET"] = "t4t3z0r.db"
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Expected release asset missing", result.stderr)
-        self.assertFalse(any(op.startswith("delete:") for op in self.operations()))
-
-    def test_duplicate_inventory_prevents_cleanup(self):
-        self.env["TEST_DUPLICATE_ASSET"] = PACKAGE
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Duplicate remote asset", result.stderr)
-        self.assertFalse(any(op.startswith("delete:") for op in self.operations()))
-
-    def test_unknown_metadata_prevents_cleanup(self):
-        self.env["TEST_EXTRA_ASSET"] = "unexpected-metadata.json"
-        result = self.execute()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unexpected non-package release asset", result.stderr)
-        self.assertFalse(any(op.startswith("delete:") for op in self.operations()))
-
-    def setup_pruning_publication(self, batch=False):
-        import json
-
-        if batch:
-            extra = self.setup_batch_publication()
-            targets = [
-                ("yazi", PACKAGE, "yazi-1.0-1-any.pkg.tar.zst"),
-                (
-                    "wezterm-debug", extra,
-                    "wezterm-debug-1.0-1-any.pkg.tar.zst",
-                ),
-            ]
-        else:
-            targets = [
-                ("yazi", PACKAGE, "yazi-1.0-1-any.pkg.tar.zst"),
-            ]
-
-        archive = self.root / "archive-output"
-        archive.mkdir()
-
-        state = ["batch-v2"] if batch else []
-
-        for name, candidate, previous in targets:
-            state.extend((name, candidate, previous))
-            (archive / previous).write_bytes(b"fixture-package")
-            (archive / (previous + ".sig")).write_bytes(
-                b"fixture-signature"
-            )
-
-        (self.root / "archive-state.txt").write_text(
-            "\n".join(state) + "\n"
-        )
-
-        self.env["SIGNING_SUBKEY"] = "A" * 40
-        self.env["TEST_PRUNE_TARGETS"] = json.dumps({
-            name: previous
-            for name, candidate, previous in targets
-        })
-
-        self.env["TEST_REAL_PYTHON"] = sys.executable
-
-        stub_mutation_authorization(
-            self.root / "bin",
-            """case "${1:-}" in
-  */publication-archive-gate.py)
-    shift
-    exec "$TEST_REAL_PYTHON" -c '
-import json, os, sys
-from pathlib import Path
-args = sys.argv[1:]
-name = args[args.index("--package") + 1]
-targets = json.loads(os.environ["TEST_PRUNE_TARGETS"])
-assert name in targets
-print(json.dumps({
-    "gate_passed": True,
-    "displaced": True,
-    "history_verified": (
-        os.environ.get("TEST_SKIP_HISTORY") != name
-    ),
-}))
-' "$@"
-    ;;
-  */publish-history.py)
-    shift
-    exec "$TEST_REAL_PYTHON" -c '
-import json, os, sys
-args = sys.argv[1:]
-name = args[args.index("--package") + 1]
-protected = args[args.index("--protected") + 1]
-targets = json.loads(os.environ["TEST_PRUNE_TARGETS"])
-assert "--apply-pruning" in args
-assert protected == targets[name]
-assert args[args.index("--fingerprint") + 1] == "A" * 40
-with open(os.environ["TEST_GH_LOG"], "a") as stream:
-    stream.write("prune:" + name + ":" + protected + "\\n")
-if os.environ.get("TEST_PRUNE_FAIL") == name:
-    sys.exit(17)
-print(json.dumps({
-    "state": os.environ.get("TEST_PRUNE_RESULT", "complete"),
-    "deleted": 2,
-    "recovered": False,
-}))
-' "$@"
-    ;;
-esac
-"""
-        )
-        return targets
-
-    def pruning_operations(self):
-        return [
-            op for op in self.operations()
-            if op.startswith("prune:")
-        ]
-
-    def test_pruning_follows_verified_live_cleanup(self):
-        targets = self.setup_pruning_publication()
-        result = self.execute()
-
-        self.assertEqual(
-            result.returncode, 0,
-            result.stderr + result.stdout,
-        )
-
-        name, candidate, previous = targets[0]
-
-        self.assertEqual(
-            self.operations()[4:],
-            [
-                "inventory",
-                "delete:obsolete.pkg.tar.zst",
-                "inventory",
-                "prune:" + name + ":" + previous,
-            ],
-        )
-
-    def test_split_packages_pruned_independently(self):
-        targets = self.setup_pruning_publication(batch=True)
-        result = self.execute()
-
-        self.assertEqual(
-            result.returncode, 0,
-            result.stderr + result.stdout,
-        )
-
-        self.assertEqual(
-            self.pruning_operations(),
-            [
-                "prune:" + name + ":" + previous
-                for name, candidate, previous in targets
-            ],
-        )
-
-    def test_unretained_package_not_pruned(self):
-        targets = self.setup_pruning_publication(batch=True)
-        self.env["TEST_SKIP_HISTORY"] = "yazi"
-
-        result = self.execute()
-
-        self.assertEqual(
-            result.returncode, 0,
-            result.stderr + result.stdout,
-        )
-
-        name, candidate, previous = targets[1]
-
-        self.assertEqual(
-            self.pruning_operations(),
-            ["prune:" + name + ":" + previous],
-        )
-
-    def test_no_verified_history_skips_pruning(self):
-        self.setup_pruning_publication()
-        self.env["TEST_SKIP_HISTORY"] = "yazi"
-
-        result = self.execute()
-
-        self.assertEqual(
-            result.returncode, 0,
-            result.stderr + result.stdout,
-        )
-
-        self.assertEqual(self.pruning_operations(), [])
-        self.assertEqual(
-            self.operations().count("inventory"), 1
-        )
-
-    def test_failed_live_database_upload_blocks_pruning(self):
-        self.setup_pruning_publication()
-
-        result = self.execute("upload:t4t3z0r.db")
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.pruning_operations(), [])
-
-    def test_failed_live_cleanup_blocks_pruning(self):
-        self.setup_pruning_publication()
-
-        result = self.execute("delete:")
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.pruning_operations(), [])
-
-    def test_final_live_inventory_mismatch_blocks_pruning(self):
-        self.setup_pruning_publication()
-        self.env["TEST_FINAL_STALE_ASSET"] = "1"
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            "Final live release inventory mismatch",
-            result.stderr,
-        )
-        self.assertEqual(self.pruning_operations(), [])
-
-    def test_pruning_failure_reports_completed_live_publication(self):
-        self.setup_pruning_publication()
-        self.env["TEST_PRUNE_FAIL"] = "yazi"
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            "Live publication completed; historical pruning failed",
-            result.stderr,
-        )
-        self.assertEqual(len(self.pruning_operations()), 1)
-
-    def test_unconfirmed_pruning_reports_failure(self):
-        self.setup_pruning_publication()
-        self.env["TEST_PRUNE_RESULT"] = "no_transaction"
-
-        result = self.execute()
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(
-            "historical pruning unconfirmed",
-            result.stderr,
-        )
-
-    def test_pruning_within_limit_is_success(self):
-        self.setup_pruning_publication()
-        self.env["TEST_PRUNE_RESULT"] = "within_limit"
-
-        result = self.execute()
-
-        self.assertEqual(
-            result.returncode, 0,
-            result.stderr + result.stdout,
-        )
-
-        self.assertEqual(len(self.pruning_operations()), 1)
-
-
-    def test_successful_upload_order_and_cleanup(self):
+        plan["verified_metadata"] = {
+            "package": "broot", "release": tag, "snapshot": snapshot, "names": list(remote),
+            "sha256": {name: record["sha256"] for name, record in snapshot["assets"].items()},
+            "versions": versions,
+        }
+        journal = history["prepare_pruning_transaction"](plan)
+        payload = history["encode_pruning_journal"](journal)
+        journal_name = history["JOURNAL_NAME"]
+        remote[journal_name] = remote_asset(payload, 350)
+        for target in journal["delete"][:completed]:
+            del remote[target["name"]]
+        deletes = [["DELETE", tag, target["name"], target["id"]]
+                   for target in journal["delete"][completed:]]
+        return journal, [*deletes, ["DELETE", tag, journal_name, 350]]
+
+    def assert_success(self, *, expected=None):
         result = self.execute()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        ops = self.operations()
-        self.assertEqual(ops[0], "lookup")
-        self.assertEqual(ops[1], "upload:" + PACKAGE + "," + PACKAGE + ".sig")
-        self.assertEqual(ops[2], "upload:t4t3z0r-package-signing.asc,SHA256SUMS,t4t3z0r.files,t4t3z0r.files.sig")
-        self.assertEqual(ops[3], "upload:t4t3z0r.db,t4t3z0r.db.sig")
-        self.assertEqual(ops[4:], ["inventory", "delete:obsolete.pkg.tar.zst"])
+        self.assertEqual(self.operations(), expected if expected is not None else self.exact_operations())
+        self.assertEqual(self.results()["prunes"], list(self.old))
+        live_assets = self.results()["release"][live.TAG]["assets"]
+        self.assertEqual(set(live_assets), {path.name for path in self.output.iterdir()})
+        new_ids = set()
+        for name, (record, _) in live_assets.items():
+            if name == live.KEY or name.startswith("yazi-"):
+                self.assertEqual(record, self.snapshot["assets"][name])
+            else:
+                self.assertNotEqual(record, self.snapshot["assets"].get(name))
+                new_ids.add(record["id"])
+                self.assertIn([live.TAG, name, record["id"]], self.results()["download_ids"])
+        self.assertEqual(len(new_ids), len(live_assets) - 3)
+        self.assertEqual(self.results()["refreshes"].count("mutation"), 2)
+        return json.loads(result.stdout.splitlines()[-1])
+
+    def test_exact_single_replacement_and_metadata_order(self):
+        result = self.assert_success()
+        pair = self.state["displacement"]["outputs"][0]["original"]
+        receipt = result["archive_evidence"]["broot"]
+        self.assertEqual(receipt["original_sha256"], live.digest_json(pair))
+        self.assertEqual(receipt["historical"]["release_id"], 200)
+        self.assertEqual(set(receipt["historical"]["assets"]), set(pair["assets"]))
+
+    def test_batch_upload_order(self):
+        self.configure(family="wezterm", old_names=("wezterm", "wezterm-debug"),
+                       new_names=("wezterm", "wezterm-debug"))
+        self.assert_success()
+
+    def test_optional_companion_replaced_and_new_optional_is_distinct(self):
+        for old_names in (("broot", "broot-debug"), ("broot",)):
+            with self.subTest(old=old_names):
+                self.configure(old_names=old_names, new_names=("broot", "broot-debug"))
+                self.assertEqual(self.state["displacement"]["outputs"][1]["kind"],
+                                 "replacement" if len(old_names) == 2 else "new")
+                self.assert_success()
+
+    def test_first_publication_does_not_need_durable_archive(self):
+        self.configure(old_names=(), retain=0)
+        self.assertEqual(self.state["displacement"]["publication"], "first")
+        self.assertEqual(self.assert_success()["archive_evidence"], {})
+
+    def test_zero_retention_refuses_displacement(self):
+        self.configure(retain=0)
+        self.assert_stopped("Durable preservation unavailable at zero retention")
+
+    def test_all_pairs_archived_before_first_live_write(self):
+        self.configure(old_names=("broot", "broot-debug"), new_names=("broot", "broot-debug"))
+        self.config["deny"] = 3
+        self.assert_stopped("HTTP 422", self.exact_operations()[:3])
+
+    def test_partial_history_resume_preserves_existing_identity(self):
+        old = self.old["broot"]
+        self.config["release"]["arch-history-broot"]["assets"][old] = remote_asset(self.original[old], 802)
+        receipt = self.assert_success(expected=self.exact_operations()[1:])
+        self.assertEqual(receipt["archive_evidence"]["broot"]["historical"]["assets"][old]["id"], 802)
+
+    def test_unavailable_history_blocks_live(self):
+        self.config["release"].pop("arch-history-broot")
+        self.assert_stopped("Missing fixture release arch-history-broot")
+
+    def test_archive_staging_substitution_with_valid_signed_pair(self):
+        old = self.old["broot"]
+        data = b"validly signed different payload"
+        (self.staging / old).write_bytes(data)
+        (self.staging / (old + ".sig")).write_bytes(self.sign(data))
+        self.assert_stopped()
+
+    def test_stage_missing_extra_changed_or_unsafe(self):
+        for defect in ("missing", "extra", "changed", "symlink", "fifo", "hardlink", "assembly",
+                       "missing-assembly", "directory-symlink", "changed-signature"):
+            with self.subTest(defect=defect):
+                self.configure()
+                old = self.staging / self.old["broot"]
+                if defect == "missing":
+                    old.unlink()
+                elif defect == "extra":
+                    (self.staging / ".unexpected").write_bytes(b"x")
+                elif defect == "changed":
+                    old.write_bytes(b"x" * old.stat().st_size)
+                elif defect == "changed-signature":
+                    signature = Path(str(old) + ".sig")
+                    signature.write_bytes(b"x" * signature.stat().st_size)
+                elif defect == "assembly":
+                    self.assembly.write_text(self.assembly.read_text().replace("1.0-1", "0.5-1"))
+                elif defect == "missing-assembly":
+                    self.assembly.unlink()
+                elif defect == "directory-symlink":
+                    moved = self.staging.with_name("moved")
+                    self.staging.rename(moved)
+                    self.staging.symlink_to(moved)
+                else:
+                    original = old.rename(self.root / "original")
+                    if defect == "symlink":
+                        old.symlink_to(original)
+                    elif defect == "hardlink":
+                        old.hardlink_to(original)
+                    else:
+                        os.mkfifo(old)
+                self.assert_stopped()
+
+    def test_staging_without_displacement_is_rejected(self):
+        self.configure(old_names=())
+        self.staging.mkdir()
+        (self.staging / "extra").touch()
+        self.assert_stopped("Unexpected or missing archive staging files")
+
+    def test_invalid_successor_before_any_mutation(self):
+        for defect in ("candidate", "extra", "missing-signature", "checksum", "pinned-key",
+                       "unrelated-signature", "database", "database-signature"):
+            with self.subTest(defect=defect):
+                self.configure()
+                if defect == "candidate":
+                    (self.output / self.new["broot"]).write_bytes(b"x")
+                elif defect == "extra":
+                    (self.output / "rogue.pkg.tar.zst").touch()
+                elif defect == "missing-signature":
+                    (self.output / (self.new["broot"] + ".sig")).unlink()
+                elif defect == "checksum":
+                    (self.output / "SHA256SUMS").write_bytes(b"x")
+                elif defect in ("pinned-key", "unrelated-signature"):
+                    name = live.KEY if defect == "pinned-key" else package("yazi", "1.0-1")["filename"] + ".sig"
+                    (self.output / name).write_bytes(b"x")
+                elif defect == "database":
+                    self.config["invalid_database"] = True
+                else:
+                    (self.output / "t4t3z0r.db.sig").write_bytes(self.sign(b"different database"))
+                    self.config["verify_signatures"] = True
+                    (self.output / "SHA256SUMS").write_bytes(checksum({
+                        p.name: p.read_bytes() for p in self.output.iterdir() if p.name != "SHA256SUMS"}))
+                self.assert_stopped()
+
+    def test_changed_successor_bytes_at_mutation_boundary(self):
+        self.config["after-2"] = [["local", "repo-output/t4t3z0r.db"]]
+        self.assert_stopped("staging file identity changed", self.exact_operations()[:2])
+
+    def test_false_incomplete_or_mismatched_archive_receipt(self):
+        for field in ("release_id", "signature", "digest", "repository"):
+            with self.subTest(field=field):
+                self.config["false_receipt"] = field
+                self.assert_stopped("Archived pair evidence does not match", self.exact_operations()[:2])
+
+    def test_historical_conflict_and_preexisting_download_mismatch(self):
+        for stale_digest in (False, True):
+            self.configure()
+            name = self.old["broot"]
+            existing = remote_asset(b"conflicting history", 430)
+            if stale_digest:
+                existing[0] = asset(self.original[name], 430)
+            self.config["release"]["arch-history-broot"]["assets"][name] = existing
+            self.assert_stopped("size mismatch" if stale_digest else "conflicting archived asset")
+
+    def test_same_name_archive_replacement_or_disappearance_prevents_live_deletion(self):
+        for mutation in ("replace", "drop", "digest", "corrupt", "replace-release"):
+            with self.subTest(mutation=mutation):
+                self.configure()
+                offset = 14
+                spec = [mutation, "arch-history-broot"]
+                if mutation != "replace-release":
+                    spec.append(self.old["broot"])
+                self.config[f"after-{offset}"] = [spec]
+                self.assert_stopped(operations=self.exact_operations()[:offset])
+
+    def test_predecessor_release_id_and_unexpected_live_assets(self):
+        for change in (["replace-release", live.TAG],
+                       ["insert", live.TAG, "unexpected-1-1-any.pkg.tar.zst"],
+                       ["insert", live.TAG, "orphan-1-1-any.pkg.tar.zst.sig"],
+                       ["insert", live.TAG, "unexpected.txt"]):
+            with self.subTest(change=change):
+                self.config["refresh-1"] = [change]
+                self.assert_stopped("Live predecessor release or asset identity changed")
+
+    def test_duplicate_remote_names_ids_or_incomplete_inventory(self):
+        for defect in ("duplicate-id", "duplicate-name", "incomplete", "error"):
+            with self.subTest(defect=defect):
+                self.config.update(inventory_tag=live.TAG, inventory_defect=defect, at=3)
+                self.assert_stopped(operations=self.exact_operations()[:3])
+
+    def test_collision_between_observation_and_upload_is_not_adopted(self):
+        self.config["before-3"] = [["insert", live.TAG, self.new["broot"]]]
+        self.assert_stopped("HTTP 422", self.exact_operations()[:3])
+        candidate = self.results()["release"][live.TAG]["assets"][self.new["broot"]]
+        self.assertEqual(candidate[0]["id"], 801)
+
+    def test_replaced_metadata_at_delete_boundary_cannot_be_deleted_by_name(self):
+        name = "SHA256SUMS"
+        original_id = self.snapshot["assets"][name]["id"]
+        self.config["before-5"] = [["replace", live.TAG, name]]
+        self.assert_stopped("HTTP 404", [*self.exact_operations()[:4],
+                                        ["DELETE", None, None, original_id]])
+        observed = self.results()["release"][live.TAG]["assets"][name][0]["id"]
+        self.assertEqual(observed, original_id + 10000)
+
+    def test_changes_after_prior_confirmation_are_checked_at_next_boundary(self):
+        original = self.old["broot"]
+        cases = (
+            (6, ["insert", live.TAG, "unexpected-1-1-any.pkg.tar.zst"], 3),
+            (7, ["replace", live.TAG, "SHA256SUMS"], 4),
+            (17, ["replace", "arch-history-broot", original], 14),
+        )
+        for refresh, change, operations in cases:
+            with self.subTest(change=change):
+                field = f"refresh-{refresh}"
+                self.config[field] = [change]
+                self.assert_stopped(operations=self.exact_operations()[:operations])
+                del self.config[field]
+
+    def test_original_asset_id_cannot_be_reused_as_historical_evidence(self):
+        name = self.old["broot"]
+        historical = self.config["release"]["arch-history-broot"]["assets"]
+        historical[name] = remote_asset(self.original[name], self.snapshot["assets"][name]["id"])
+        self.assert_stopped("conflicting archived asset")
+
+    def test_pending_pruning_that_targets_required_package_refuses_all_mutations(self):
+        _, pending = self.pending_pruning(conflicting=True)
+        self.assertEqual(pending[0][2], self.old["broot"])
+        self.assert_stopped("Pending pruning journal conflicts with required archive assets")
+
+    def test_pending_pruning_that_targets_remaining_signature_refuses_partial_pair(self):
+        _, pending = self.pending_pruning(conflicting=True, completed=1)
+        self.assertEqual(pending[0][2], self.old["broot"] + ".sig")
+        self.assert_stopped("Pending pruning journal conflicts with required archive assets")
+
+    def test_pending_pruning_conflict_in_completed_prefix_refuses_recovery(self):
+        for completed in (2, 4):
+            with self.subTest(completed=completed):
+                self.configure()
+                journal, pending = self.pending_pruning(conflicting=True, completed=completed)
+                self.assertEqual([target["name"] for target in journal["delete"][:2]],
+                                 [self.old["broot"], self.old["broot"] + ".sig"])
+                self.assertNotIn(self.old["broot"], {op[2] for op in pending})
+                self.assert_stopped("Pending pruning journal conflicts with required archive assets")
+
+    def test_nonconflicting_recovery_preserves_exact_existing_pair(self):
+        for completed in (0, 1):
+            with self.subTest(completed=completed):
+                self.configure()
+                _, recovery = self.pending_pruning(archived=True, completed=completed)
+                name = self.old["broot"]
+                before = self.config["release"]["arch-history-broot"]["assets"][name][0]
+                receipt = self.assert_success(expected=[*recovery, *self.exact_operations()[2:]])
+                self.assertEqual(receipt["archive_evidence"]["broot"]["historical"]["assets"][name], before)
+
+    def test_recovery_then_partial_archive_can_resume_missing_signature(self):
+        _, recovery = self.pending_pruning()
+        archival = self.exact_operations()
+        self.config["ambiguous"] = len(recovery) + 1
+        self.assert_stopped("Unconfirmed release mutation", [*recovery, archival[0]])
+        self.config["release"] = self.results()["release"]
+        del self.config["ambiguous"]
+        archive = self.config["release"]["arch-history-broot"]["assets"]
+        original_record = archive[self.old["broot"]][0]
+        receipt = self.assert_success(expected=archival[1:])
+        observed = receipt["archive_evidence"]["broot"]["historical"]["assets"]
+        self.assertEqual(observed[self.old["broot"]], original_record)
+
+    def test_journal_replacement_or_progress_change_after_authorization_blocks_first_delete(self):
+        tag = "arch-history-broot"
+        for defect in ("journal", "progress"):
+            with self.subTest(defect=defect):
+                self.configure()
+                _, recovery = self.pending_pruning()
+                change = ["replace", tag, recovery[-1][2]] if defect == "journal" else [
+                    "drop", tag, recovery[0][2]]
+                # The sixth observation is the executor's initial journal load,
+                # after the destination and pending journal were already bound.
+                self.config[f"snapshot:{tag}:0:6"] = [change]
+                self.assert_stopped("Authorized pruning journal changed")
+
+    def test_invalid_historical_destinations_cannot_upload_or_recover(self):
+        tag = "arch-history-broot"
+        for change, error in (
+            ({"id": 40}, "Unauthorized historical archive destination"),
+            ({"id": 0}, "Invalid release identity"),
+            ({"tag_name": "arch-history-yazi"}, "Invalid release identity"),
+            ({"url": "https://api.github.com/repos/other/packages/releases/200"},
+             "Historical destination URL"),
+            ({"url": f"https://api.github.com/repos/{live.REPOSITORY}/releases/201"},
+             "Historical destination URL"),
+        ):
+            for pending in (False, True):
+                with self.subTest(change=change, pending=pending):
+                    self.configure()
+                    if pending:
+                        self.pending_pruning()
+                    self.config["release"][tag].update(change)
+                    self.assert_stopped(error)
+
+    def test_recovery_rejects_unexpected_addition_or_retained_asset_replacement(self):
+        tag = "arch-history-broot"
+        for operation in ("insert", "replace"):
+            with self.subTest(operation=operation):
+                self.configure()
+                journal, recovery = self.pending_pruning()
+                name = package("broot", "4.1-1")["filename"] if operation == "insert" else journal["keep"][0]
+                self.config["after-1"] = [[operation, tag, name]]
+                self.assert_stopped("Unexpected transaction asset change", recovery[:1])
+
+    def test_exact_expected_post_recovery_snapshot_blocks_external_mutation(self):
+        tag = "arch-history-broot"
+        for change in ("insert", "replace", "drop", "digest", "replace-release"):
+            with self.subTest(change=change):
+                self.configure()
+                journal, recovery = self.pending_pruning()
+                spec = [change, tag]
+                if change != "replace-release":
+                    spec.append(package("broot", "4.1-1")["filename"] if change == "insert"
+                                else journal["keep"][0])
+                # The executor sees the exact state after removing the journal.
+                # The change arrives before the caller rechecks that successor.
+                self.config[f"snapshot:{tag}:{len(recovery)}:2"] = [spec]
+                self.assert_stopped("Historical asset snapshot changed", recovery)
+
+    def test_final_historical_receipt_cannot_adopt_same_byte_replacement(self):
+        tag = "arch-history-broot"
+        name = self.old["broot"]
+        # The independent receipt read starts after both uploads were confirmed.
+        self.config[f"snapshot:{tag}:2:7"] = [["replace", tag, name]]
+        self.assert_stopped("Historical asset identity changed during archival",
+                            self.exact_operations()[:2])
+
+    def test_same_name_replaced_live_assets_and_unexpected_intermediate_state(self):
+        for name in (self.old["broot"], self.old["broot"] + ".sig",
+                     "SHA256SUMS", package("yazi", "1.0-1")["filename"]):
+            with self.subTest(name=name):
+                self.config["after-4"] = [["replace", live.TAG, name]]
+                self.assert_stopped("Live predecessor release or asset identity changed",
+                                    self.exact_operations()[:4])
+
+    def test_displacement_deletion_cannot_select_unrelated_or_replaced_id(self):
+        name = package("yazi", "1.0-1")["filename"]
+        record = self.snapshot["assets"][name]
+        snapshot = copy.deepcopy(self.snapshot)
+        release = ReleaseAssets(lambda: snapshot, snapshot, deletions={name: record})
+        with patch("exact_release_assets.delete") as delete:
+            with self.assertRaisesRegex(ValueError, "authorized deletion"):
+                release.remove(name, {**record, "id": record["id"] + 1}, before_mutation=lambda: None)
+            key = self.snapshot["assets"][live.KEY]
+            with self.assertRaisesRegex(ValueError, "authorized deletion"):
+                release.remove(live.KEY, key, before_mutation=lambda: None)
+            delete.assert_not_called()
+
+    def test_unconfirmed_mutation_response_never_retries_or_cleans_up(self):
+        for operation in (1, 3, 5, 14, 15):
+            with self.subTest(operation=operation):
+                self.config["ambiguous"] = operation
+                self.assert_stopped("Unconfirmed release mutation", self.exact_operations()[:operation])
+
+    def test_unrelated_response_id_does_not_authorize_upload_result(self):
+        self.config["response-3"] = {"id": 700}
+        self.assert_stopped("Live predecessor release or asset identity changed",
+                            self.exact_operations()[:3])
+
+    def test_failure_at_each_rolling_upload_or_delete_stops_next_operation(self):
+        for operation in (3, 6, 12, 14, 16):
+            with self.subTest(operation=operation):
+                self.config["deny"] = operation
+                self.assert_stopped("Unconfirmed release mutation", self.exact_operations()[:operation])
+
+    def test_revocation_during_archival_and_later_boundaries(self):
+        for operation in (1, 2, 3, 7, 14, 15):
+            with self.subTest(operation=operation):
+                self.config = {key: value for key, value in self.config.items() if not key.startswith("after-")}
+                self.config[f"after-{operation}"] = [["revoke"]]
+                self.assert_stopped("Publication authority was revoked", self.exact_operations()[:operation])
+
+    def test_final_successor_mismatch_blocks_pruning(self):
+        self.config["after-16"] = [["replace", live.TAG, "t4t3z0r.db"]]
+        self.assert_stopped("Live predecessor release or asset identity changed", self.exact_operations())
+
+    def test_pruning_failure_reports_verified_live_successor(self):
+        for failure in ("error", "bogus"):
+            with self.subTest(failure=failure):
+                self.config["prune"] = failure
+                result = self.execute()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Live successor verified; historical pruning failed", result.stderr)
+                self.assertEqual(self.operations(), self.exact_operations())
+
+    def test_missing_credentials_or_preflight_blocks_remote_mutation(self):
+        token = self.env.pop("GH_TOKEN")
+        self.assert_stopped("workflow token required")
+        self.env["GH_TOKEN"] = token
+        self.env.pop(live.AUTHORITY_ENV)
+        self.assert_stopped("Missing prepared displacement authority")
+
+    def test_incorrectly_changed_preflight_record_cannot_be_used(self):
+        path = self.root / live.STAGING / "state.json"
+        original = path.read_bytes()
+        state = copy.deepcopy(self.state)
+        state["displacement"]["metadata_replacements"]["SHA256SUMS"]["id"] = 700
+        for raw in (live.canonical_json(state), original + b" "):
+            path.write_bytes(raw)
+            self.assert_stopped("Prepared displacement authority changed")
+        malformed = original.replace(b'"schema":1', b'"schema":1,"schema":1', 1)
+        path.write_bytes(malformed)
+        self.env[live.AUTHORITY_ENV] = hashlib.sha256(malformed).hexdigest()
+        self.assert_stopped("Duplicate")
+
+    def test_archive_receipt_binding_cannot_be_transplanted(self):
+        publisher = runpy.run_path(str(PIPELINE / "publish-repository.py"))
+        pair = self.state["displacement"]["outputs"][0]["original"]
+        historical = {"repository": live.REPOSITORY, "release": "arch-history-broot",
+                      "release_id": 200, "assets": {
+                          name: {**record, "id": record["id"] + 1000}
+                          for name, record in pair["assets"].items()}}
+        intent, _ = publisher["assemble_intent"](
+            self.root, self.state, lambda _: self.config["packages"])
+        receipt = publisher["archive_evidence"](intent, "broot", pair, historical)
+        changed = {**intent, "authority_sha256": "0" * 64}
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            publisher["verify_archive_evidence"](
+                receipt, changed, "broot", pair, self.signer, lambda *_, **_kw: historical)
 
 
 if __name__ == "__main__":

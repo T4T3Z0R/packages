@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import importlib.util
 import io
@@ -9,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+from publication_fixture import API, live, remote_asset
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/package-pipeline/publish-history.py"
@@ -51,44 +54,23 @@ class HistoryPublicationTests(unittest.TestCase):
             })
 
         if args[0] == "gpg":
-            signer = "B" * 40 if self.wrong_signer else "A" * 40
-            return "[GNUPG:] VALIDSIG " + signer + " 0 0 0 0 0 0 0 0\\n"
+            downloaded = Path(args[-1]).parent != self.staging
+            signer = "B" * 40 if self.wrong_signer and downloaded else "A" * 40
+            return "[GNUPG:] VALIDSIG " + signer + " 0 0 0 0 0 0 0 0\n"
 
-        self.assertEqual(args[:2], ("gh", "release"))
-        self.assertIn("--repo", args)
-        self.assertEqual(
-            args[args.index("--repo") + 1],
-            "example/disposable",
-        )
-        operation = args[2]
-        self.operations.append(operation)
+        self.operations.append("read")
+        if self.fail_view:
+            raise subprocess.CalledProcessError(1, args)
+        return self.api.get(args)
 
-        if operation == "view":
-            if self.fail_view:
-                raise subprocess.CalledProcessError(1, args)
-            return json.dumps(sorted(self.remote))
-
-        if operation == "upload":
-            if self.fail_upload:
-                raise subprocess.CalledProcessError(1, args)
-            asset = Path(args[4])
-            self.remote[asset.name] = asset.read_bytes()
-            if self.inject_unexpected_asset:
-                self.remote["unexpected.json"] = b"surprise"
-            return ""
-
-        if operation == "download":
-            name = args[args.index("--pattern") + 1]
-            directory = Path(args[args.index("--dir") + 1])
-            if name not in self.remote:
-                raise subprocess.CalledProcessError(1, args)
-            content = self.remote[name]
-            if self.corrupt_download:
-                content = b"corrupted-download"
-            (directory / name).write_bytes(content)
-            return ""
-
-        self.fail("Unexpected GitHub operation: " + operation)
+    def download(self, name, record, directory, *, repository):
+        self.assertEqual(repository, live.REPOSITORY)
+        with (directory / name).open("xb") as stream:
+            self.api.download(
+                ["gh", "api", "--method", "GET", "-H", "Accept: application/octet-stream",
+                 f"repos/{repository}/releases/assets/{record['id']}"],
+                stream,
+            )
 
     def execute(self, publish=True):
         argv = [
@@ -102,16 +84,30 @@ class HistoryPublicationTests(unittest.TestCase):
 
         output = io.StringIO()
 
-        with (
-            patch.object(sys, "argv", argv),
-            patch.object(publisher, "run", side_effect=self.fake_run),
-            patch.dict(os.environ, {
-                "GH_TOKEN": "disposable-test-token",
-                "GH_REPO": "example/disposable",
-            }),
-            contextlib.redirect_stdout(output),
-        ):
-            publisher.main()
+        tag = "arch-history-" + PACKAGE
+        assets = {name: remote_asset(data, i) for i, (name, data) in enumerate(self.remote.items(), 1)}
+        config = {"release": {tag: {"id": 200, "assets": assets}}}
+        if self.fail_upload:
+            config["deny"] = 1
+        if self.inject_unexpected_asset:
+            config["after-1"] = [["insert", tag, "unexpected.json"]]
+        if self.corrupt_download:
+            config["after-1"] = [["corrupt", tag, FILE]]
+        self.api = API(self.root, config)
+        try:
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(publisher, "run", side_effect=self.fake_run),
+                patch.object(publisher, "download_asset", self.download),
+                patch("exact_release_assets.download_asset", self.download),
+                patch("http.client.HTTPSConnection", self.api.connection),
+                patch.dict(os.environ, {"GH_TOKEN": "offline-fixture", "GH_REPO": live.REPOSITORY}),
+                contextlib.redirect_stdout(output),
+            ):
+                publisher.main()
+        finally:
+            self.operations.extend("upload" for method, *_ in self.api.operations if method == "POST")
+            self.remote = {name: base64.b64decode(data) for name, (_, data) in assets.items()}
 
         return json.loads(output.getvalue())
 
@@ -139,7 +135,7 @@ class HistoryPublicationTests(unittest.TestCase):
 
     def test_conflicting_archive_blocks_upload(self):
         self.remote[FILE] = b"conflicting-existing-package"
-        with self.assertRaisesRegex(ValueError, "Conflicting archived asset"):
+        with self.assertRaisesRegex(ValueError, "conflicting archived asset"):
             self.execute()
         self.assertNotIn("upload", self.operations)
 
@@ -151,13 +147,13 @@ class HistoryPublicationTests(unittest.TestCase):
 
     def test_upload_failure_is_not_success(self):
         self.fail_upload = True
-        with self.assertRaises(subprocess.CalledProcessError):
+        with self.assertRaisesRegex(ValueError, "Unconfirmed release mutation"):
             self.execute()
         self.assertEqual(self.remote, {})
 
     def test_corrupted_download_blocks_verification(self):
         self.corrupt_download = True
-        with self.assertRaisesRegex(ValueError, "Archive verification failed"):
+        with self.assertRaisesRegex(ValueError, "Package size mismatch"):
             self.execute()
 
     def test_unauthorized_downloaded_signer_rejected(self):
@@ -218,11 +214,11 @@ class HistoryPublicationTests(unittest.TestCase):
         self.inject_unexpected_asset = True
 
         with self.assertRaisesRegex(
-            ValueError, "Unexpected history release asset"
+            ValueError, "release or asset identity changed"
         ):
             self.execute()
 
-        self.assertEqual(self.operations.count("upload"), 2)
+        self.assertEqual(self.operations.count("upload"), 1)
 
     def test_dry_run_never_contacts_github(self):
         result = self.execute(publish=False)
@@ -295,6 +291,7 @@ class HistoryMetadataTests(unittest.TestCase):
                 return json.dumps({
                     "id": 100,
                     "tag_name": "arch-history-" + PACKAGE,
+                    "url": "https://api.github.com/repos/example/disposable/releases/100",
                     "draft": False,
                 })
 
@@ -813,6 +810,7 @@ class HistorySnapshotTests(unittest.TestCase):
         self.document = {
             "id": 100,
             "tag_name": self.release,
+            "url": "https://api.github.com/repos/example/disposable/releases/100",
             "draft": False,
         }
 
@@ -990,6 +988,7 @@ class HistorySnapshotTests(unittest.TestCase):
     def test_release_replacement_rejected(self):
         expected = self.snapshot()
         self.document["id"] = 101
+        self.document["url"] = "https://api.github.com/repos/example/disposable/releases/101"
 
         with self.assertRaisesRegex(ValueError, "snapshot changed"):
             self.revalidate(expected)
@@ -1517,7 +1516,10 @@ class PruningTransactionTests(unittest.TestCase):
         journal = self.journal()
         remote, payload = self.journal_remote(journal)
 
-        def fetch(release, name, directory):
+        def fetch(name, record, directory, *, repository):
+            self.assertEqual(repository, remote["repository"])
+            self.assertEqual(name, publisher.JOURNAL_NAME)
+            self.assertEqual(record, remote["assets"][name])
             path = directory / name
             path.write_bytes(payload)
             return path
@@ -1528,7 +1530,7 @@ class PruningTransactionTests(unittest.TestCase):
                 return_value=remote,
             ),
             patch.object(
-                publisher, "download", side_effect=fetch
+                publisher, "download_asset", side_effect=fetch
             ),
             patch.object(
                 subprocess, "run",
@@ -1549,7 +1551,10 @@ class PruningTransactionTests(unittest.TestCase):
 
         del remote["assets"][journal["delete"][0]["name"]]
 
-        def fetch(release, name, directory):
+        def fetch(name, record, directory, *, repository):
+            self.assertEqual(repository, remote["repository"])
+            self.assertEqual(name, publisher.JOURNAL_NAME)
+            self.assertEqual(record, remote["assets"][name])
             path = directory / name
             path.write_bytes(payload)
             return path
@@ -1560,7 +1565,7 @@ class PruningTransactionTests(unittest.TestCase):
                 return_value=remote,
             ),
             patch.object(
-                publisher, "download", side_effect=fetch
+                publisher, "download_asset", side_effect=fetch
             ),
             patch.object(
                 subprocess, "run",
@@ -1580,7 +1585,10 @@ class PruningTransactionTests(unittest.TestCase):
         journal = self.journal()
         remote, payload = self.journal_remote(journal)
 
-        def fetch(release, name, directory):
+        def fetch(name, record, directory, *, repository):
+            self.assertEqual(repository, remote["repository"])
+            self.assertEqual(name, publisher.JOURNAL_NAME)
+            self.assertEqual(record, remote["assets"][name])
             path = directory / name
             path.write_bytes(b"x" * len(payload))
             return path
@@ -1591,7 +1599,7 @@ class PruningTransactionTests(unittest.TestCase):
                 return_value=remote,
             ),
             patch.object(
-                publisher, "download", side_effect=fetch
+                publisher, "download_asset", side_effect=fetch
             ),
         ):
             with self.assertRaisesRegex(
@@ -1601,45 +1609,69 @@ class PruningTransactionTests(unittest.TestCase):
                     remote["release"]
                 )
 
-    def test_remote_journal_persisted_without_clobber(self):
+    def persist_remote_journal(self, *, replaced=False, change_destination=False):
         journal = self.journal()
         remote, payload = self.journal_remote(journal)
+        record = remote["assets"][publisher.JOURNAL_NAME]
+        observations = self.copy(self.snapshot)
+        load = publisher.load_pruning_journal
+        writes = []
+        self.journal_writes = writes
 
-        def upload(*args):
-            self.assertEqual(
-                args[:4],
-                ("gh", "release", "upload", remote["release"]),
-            )
-            self.assertNotIn("--clobber", args)
-            self.assertEqual(Path(args[4]).read_bytes(), payload)
-            return ""
+        def upload(repository, release_id, path, content, *, before_mutation):
+            self.assertEqual((repository, release_id), (remote["repository"], remote["release_id"]))
+            self.assertEqual(path.read_bytes(), payload)
+            self.assertEqual(content, {key: record[key] for key in ("sha256", "size")})
+            before_mutation()
+            writes.append((repository, release_id, path.name))
+            observations["assets"][publisher.JOURNAL_NAME] = record
+            return publisher.JOURNAL_NAME, record
 
-        def fetch(release, name, directory):
-            path = directory / name
-            path.write_bytes(payload)
-            return path
+        def fetch(name, expected, directory, *, repository):
+            self.assertEqual(repository, remote["repository"])
+            self.assertEqual(name, publisher.JOURNAL_NAME)
+            self.assertEqual(expected, observations["assets"][name])
+            (directory / name).write_bytes(payload)
+
+        def load_persisted(release):
+            if replaced:
+                observations["assets"][publisher.JOURNAL_NAME] = {**record, "id": record["id"] + 1}
+            return load(release)
+
+        def guard():
+            if change_destination:
+                observations["release_id"] += 1
 
         with (
-            patch.object(
-                publisher, "history_snapshot",
-                side_effect=[self.snapshot, remote, remote],
-            ),
-            patch.object(
-                publisher, "run", side_effect=upload
-            ) as command,
-            patch.object(
-                publisher, "download", side_effect=fetch
-            ),
-            patch.object(
-                subprocess, "run",
-                side_effect=self.fixture_vercmp,
-            ),
+            patch.object(publisher, "history_snapshot", side_effect=lambda _: self.copy(observations)),
+            patch("exact_release_assets.upload", side_effect=upload),
+            patch("exact_release_assets.download_asset", side_effect=fetch),
+            patch.object(publisher, "download_asset", side_effect=fetch),
+            patch.object(publisher, "load_pruning_journal", side_effect=load_persisted),
+            patch.object(subprocess, "run", side_effect=self.fixture_vercmp),
         ):
-            result = publisher.persist_pruning_journal(journal)
+            return publisher.persist_pruning_journal(journal, before_mutation=guard)
 
-        command.assert_called_once()
-        self.assertEqual(result["journal"], journal)
+    def test_remote_journal_persisted_without_clobber(self):
+        result = self.persist_remote_journal()
+        self.assertEqual(self.journal_writes, [
+            (self.snapshot["repository"], self.snapshot["release_id"], publisher.JOURNAL_NAME),
+        ])
+        self.assertEqual(result["journal"], self.journal())
+        self.assertEqual(result["journal_asset"]["id"], 999)
         self.assertEqual(result["state"]["state"], "prepared")
+
+    def test_journal_upload_refuses_replaced_destination_at_mutation_boundary(self):
+        with self.assertRaisesRegex(ValueError, "release or asset identity changed"):
+            self.persist_remote_journal(change_destination=True)
+        self.assertEqual(self.journal_writes, [])
+
+    def test_same_bytes_replacement_journal_is_not_adopted_after_upload(self):
+        with self.assertRaisesRegex(ValueError, "Persisted pruning journal mismatch"):
+            self.persist_remote_journal(replaced=True)
+        self.assertEqual(self.journal_writes, [
+            (self.snapshot["repository"], self.snapshot["release_id"], publisher.JOURNAL_NAME),
+        ])
 
     def test_existing_remote_journal_blocks_upload(self):
         journal = self.journal()
@@ -1650,7 +1682,7 @@ class PruningTransactionTests(unittest.TestCase):
                 publisher, "history_snapshot",
                 return_value=remote,
             ),
-            patch.object(publisher, "run") as command,
+            patch("exact_release_assets.upload") as command,
         ):
             with self.assertRaisesRegex(
                 ValueError, "snapshot changed"
@@ -1667,12 +1699,7 @@ class PruningTransactionTests(unittest.TestCase):
                 publisher, "history_snapshot",
                 return_value=self.snapshot,
             ),
-            patch.object(
-                publisher, "run",
-                side_effect=subprocess.CalledProcessError(
-                    1, ["gh", "release", "upload"]
-                ),
-            ),
+            patch("exact_release_assets.upload", side_effect=ValueError("Unconfirmed journal upload")),
             patch.object(
                 publisher, "load_pruning_journal"
             ) as load,
@@ -1681,7 +1708,7 @@ class PruningTransactionTests(unittest.TestCase):
                 side_effect=self.fixture_vercmp,
             ),
         ):
-            with self.assertRaises(subprocess.CalledProcessError):
+            with self.assertRaisesRegex(ValueError, "Unconfirmed journal upload"):
                 publisher.persist_pruning_journal(journal)
 
         load.assert_not_called()
@@ -1694,7 +1721,7 @@ class PruningTransactionTests(unittest.TestCase):
                 publisher, "history_snapshot",
                 return_value=self.snapshot,
             ),
-            patch.object(publisher, "run", return_value=""),
+            patch.object(publisher.ReleaseAssets, "add"),
             patch.object(
                 publisher, "load_pruning_journal",
                 return_value=None,
@@ -1734,10 +1761,11 @@ class PruningTransactionTests(unittest.TestCase):
             self.assertEqual(release, remote["release"])
             return self.copy(remote)
 
-        def fetch(release, name, directory):
-            path = directory / name
-            path.write_bytes(payload)
-            return path
+        def fetch(name, record, directory, *, repository):
+            self.assertEqual(repository, remote["repository"])
+            self.assertEqual(name, publisher.JOURNAL_NAME)
+            self.assertEqual(record, remote["assets"][name])
+            (directory / name).write_bytes(payload)
 
         def command(*args):
             self.assertEqual(
@@ -1789,7 +1817,7 @@ class PruningTransactionTests(unittest.TestCase):
                 side_effect=snapshot,
             ),
             patch.object(
-                publisher, "download", side_effect=fetch
+                publisher, "download_asset", side_effect=fetch
             ),
             patch.object(
                 publisher, "run", side_effect=command
@@ -2051,6 +2079,23 @@ class PruningTransactionTests(unittest.TestCase):
                 PACKAGE, "A" * 40, FILE
             )
 
+    def test_publish_pruning_refuses_journal_without_exact_preserved_pair(self):
+        journal = self.journal()
+        snapshot = journal["snapshot"]
+        pairs = ({FILE: {**snapshot["assets"][FILE], "id": 999999},
+                  SIGNATURE: snapshot["assets"][SIGNATURE]},
+                 {item["name"]: snapshot["assets"][item["name"]] for item in journal["delete"]})
+        for assets in pairs:
+            preserved = {**snapshot, "assets": assets}
+            with (
+                self.subTest(assets=assets),
+                patch.object(publisher, "load_pruning_journal", return_value={"journal": journal}),
+                patch.object(publisher, "execute_pruning_transaction") as execute,
+            ):
+                with self.assertRaisesRegex(ValueError, "protect the exact newly archived pair"):
+                    publisher.prune_verified_history(PACKAGE, "A" * 40, FILE, preserved=preserved)
+                execute.assert_not_called()
+
     def test_orchestration_persists_before_execution(self):
         result = self.orchestrate()
 
@@ -2239,37 +2284,33 @@ class PruningTransactionTests(unittest.TestCase):
     ):
         release = self.snapshot["release"]
         journal = self.journal()
-        names = set(journal["keep"])
-
-        initial = names.copy()
-
-        if pending:
-            initial.add(publisher.JOURNAL_NAME)
-
-        final = initial.copy() if journal_remains else names
-
-        authorization = {
-            "journal": journal,
-            "journal_asset": {"id": 999},
-            "state": {"state": "interrupted"},
-        }
-
+        initial, _ = self.journal_remote(journal)
+        if not pending:
+            initial["assets"].pop(publisher.JOURNAL_NAME)
+        final = self.copy(self.snapshot)
+        for target in journal["delete"]:
+            del final["assets"][target["name"]]
+        if journal_remains:
+            final["assets"][publisher.JOURNAL_NAME] = initial["assets"][publisher.JOURNAL_NAME]
         calls = []
         self.archive_recovery_calls = calls
-
-        def inventory(tag):
-            self.assertEqual(tag, release)
-            calls.append("inventory")
-            return initial if calls.count("inventory") == 1 else final
 
         def load(tag):
             self.assertEqual(tag, release)
             calls.append("load")
-            return None if missing else authorization
+            if missing:
+                return None
+            return {
+                "journal": journal,
+                "journal_asset": initial["assets"][publisher.JOURNAL_NAME],
+                "state": self.state(journal),
+            }
 
-        def execute(tag, expected=None):
+        def execute(tag, expected=None, *, before_mutation):
             self.assertEqual(tag, release)
-            self.assertEqual(expected, authorization)
+            self.assertEqual(expected["journal"], journal)
+            self.assertEqual(expected["journal_asset"], initial["assets"][publisher.JOURNAL_NAME])
+            self.assertEqual(expected["state"], self.state(journal))
             calls.append("execute")
 
             if failure is not None:
@@ -2277,71 +2318,55 @@ class PruningTransactionTests(unittest.TestCase):
 
             return {"state": result}
 
+        def read(tag):
+            self.assertEqual(tag, release)
+            calls.append("snapshot")
+            return final
+
         with (
-            patch.object(
-                publisher, "inventory", side_effect=inventory
-            ),
-            patch.object(
-                publisher, "load_pruning_journal",
-                side_effect=load,
-            ),
-            patch.object(
-                publisher, "execute_pruning_transaction",
-                side_effect=execute,
-            ),
+            patch.object(publisher, "history_snapshot", side_effect=read),
+            patch.object(publisher, "load_pruning_journal", side_effect=load),
+            patch.object(publisher, "execute_pruning_transaction", side_effect=execute),
         ):
-            return publisher.recover_before_archive(release)
+            return publisher.recover_before_archive(
+                initial, {FILE: initial["assets"][FILE], SIGNATURE: initial["assets"][SIGNATURE]},
+                {FILE, SIGNATURE}, before_mutation=lambda: None,
+            )
 
     def test_archive_without_journal_preserves_normal_path(self):
         result = self.recover_archive(pending=False)
 
-        self.assertEqual(result, set(self.journal()["keep"]))
-        self.assertEqual(
-            self.archive_recovery_calls,
-            ["inventory"],
-        )
+        self.assertEqual(result, self.snapshot)
+        self.assertEqual(self.archive_recovery_calls, [])
 
     def test_archive_recovers_pending_transaction(self):
         result = self.recover_archive()
 
-        self.assertEqual(result, set(self.journal()["keep"]))
-        self.assertEqual(
-            self.archive_recovery_calls,
-            ["inventory", "load", "execute", "inventory"],
-        )
+        self.assertEqual(result, {**self.snapshot, "assets": {
+            name: self.snapshot["assets"][name] for name in self.journal()["keep"]}})
+        self.assertEqual(self.archive_recovery_calls, ["load", "execute", "snapshot"])
 
     def test_archive_missing_pending_journal_blocks(self):
         with self.assertRaisesRegex(ValueError, "disappeared"):
             self.recover_archive(missing=True)
 
-        self.assertEqual(
-            self.archive_recovery_calls,
-            ["inventory", "load"],
-        )
+        self.assertEqual(self.archive_recovery_calls, ["load"])
 
     def test_archive_incomplete_recovery_blocks(self):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.recover_archive(result="no_transaction")
 
-        self.assertEqual(
-            self.archive_recovery_calls,
-            ["inventory", "load", "execute"],
-        )
+        self.assertEqual(self.archive_recovery_calls, ["load", "execute"])
 
     def test_archive_remaining_journal_blocks(self):
-        with self.assertRaisesRegex(ValueError, "journal remains"):
+        with self.assertRaisesRegex(ValueError, "Historical asset snapshot changed"):
             self.recover_archive(journal_remains=True)
 
     def test_archive_recovery_failure_blocks(self):
         with self.assertRaisesRegex(ValueError, "recovery failed"):
-            self.recover_archive(
-                failure=ValueError("recovery failed")
-            )
+            self.recover_archive(failure=ValueError("recovery failed"))
 
-        self.assertEqual(
-            self.archive_recovery_calls,
-            ["inventory", "load", "execute"],
-        )
+        self.assertEqual(self.archive_recovery_calls, ["load", "execute"])
 
 
 if __name__ == "__main__":

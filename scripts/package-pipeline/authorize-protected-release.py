@@ -15,7 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from github_candidate_issues import issue_history
 from github_validation_history import github_api, run_attempt_evidence
-from live_publication import prepare as prepare_live, recheck as recheck_live
+from live_publication import (
+    AUTHORITY_ENV, anchored_prepared, binding, prepare as prepare_live, prepared_bytes,
+    recheck as recheck_live,
+)
 from merged_selection_validation import (
     SHA, TITLE, associated_merge, changed_source, collection,
     owner_approval_at_merge, owner_merge, require, verify_candidate_issue,
@@ -166,7 +169,7 @@ def selection_origin(root, revision, package, manifest):
     raise ValueError("Current selection has no complete Git history")
 
 
-def policy_fingerprint(root, revision, package):
+def retention_counts(root, revision, package):
     retention = read_git_json(root, revision, RETENTION)
     require(type(retention.get("schema_version")) is int
             and retention["schema_version"] == 1, "Invalid retention policy schema")
@@ -177,6 +180,11 @@ def policy_fingerprint(root, revision, package):
     }
     require(all(type(count) is int and count >= 0 for count in counts.values()),
             "Invalid applicable retention policy")
+    return counts
+
+
+def policy_fingerprint(root, revision, package):
+    counts = retention_counts(root, revision, package)
     key = git(root, "rev-parse", "--verify", f"{revision}:{SIGNING_KEY}")
     return hashlib.sha256(json.dumps(
         {"retention": counts, "public_key": key}, sort_keys=True,
@@ -328,6 +336,8 @@ def fetch_main(root, revision):
 def authorize(root, api, env, direct, staged, sync=fetch_main):
     package = env.get("PACKAGE_NAME")
     revision, run, producer = verify_execution(root, api, env, package)
+    signer = env.get("SIGNING_SUBKEY", "").upper()
+    require(re.fullmatch(r"[0-9A-F]{40}", signer), "Full signing fingerprint required")
     manifest, ids = verify_artifacts(api, env, package, revision, run, producer,
                                      direct, staged)
     inputs = (fingerprint(root, revision, package),
@@ -361,8 +371,8 @@ def authorize(root, api, env, direct, staged, sync=fetch_main):
                 "environment_id": environment, "run": run,
                 "producer_attempt": producer, "execution_attempt": 1,
                 "artifacts": ids, "version": manifest["version"],
-                "manifest_sha256": env["TRANSPORT_DIGEST"],
-                "files": manifest["files"],
+                "manifest_sha256": env["TRANSPORT_DIGEST"], "signing_subkey": signer,
+                "files": manifest["files"], "retention": retention_counts(root, revision, package),
             }
     raise ValueError("Main kept moving during protected release authorization")
 
@@ -383,7 +393,7 @@ def describe(root, api, package):
 
 def main(*, direct=DIRECT, sync=fetch_main, prepare=prepare_live, recheck=recheck_live):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("boundary", choices=("signing", "mutation", "describe"))
+    parser.add_argument("boundary", choices=("signing", "mutation", "selection", "describe"))
     parser.add_argument("package", nargs="?")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
@@ -400,8 +410,18 @@ def main(*, direct=DIRECT, sync=fetch_main, prepare=prepare_live, recheck=rechec
 
         auth = refresh()
         if args.boundary == "signing":
+            require(AUTHORITY_ENV not in os.environ, "Existing prepared displacement authority")
             predecessor = prepare(root, auth, refresh)
+            digest = hashlib.sha256(prepared_bytes(root)).hexdigest()
+            with Path(os.environ["GITHUB_ENV"]).open("a", encoding="ascii") as output:
+                output.write(f"{AUTHORITY_ENV}={digest}\n")
         else:
+            state = anchored_prepared(root, os.environ)
+            require(state["authorization"] == binding(auth),
+                    "Release authorization changed after preflight")
+            if args.boundary == "selection":
+                print(json.dumps(auth, sort_keys=True))
+                return
             predecessor = recheck(root, auth)
         print(json.dumps({**auth, "live_predecessor": predecessor}, sort_keys=True))
     except (KeyError, AttributeError, TypeError, ValueError, OSError,

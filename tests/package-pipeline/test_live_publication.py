@@ -4,7 +4,6 @@ import copy
 import hashlib
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +19,7 @@ import live_publication as live
 from native_package_version import compare_historical_versions, compare_versions
 from release_asset_snapshot import read_snapshot
 from test_workflow_credentials import load_workflow
+from publication_fixture import CONFIG, RESULTS, setup_api
 
 
 def package(name, version, arch="x86_64"):
@@ -141,6 +141,7 @@ class LiveFixtureTests(unittest.TestCase):
             "repository": live.REPOSITORY, "package": "broot", "acceptance": {"mode": "explicit"},
             "files": [{**asset(self.new_bytes, 20), "filename": self.new["filename"]}],
             "run": 10, "execution_attempt": 1, "manifest_sha256": "a" * 64, "main": "old",
+            "signing_subkey": "A" * 40,
         }
 
     def collect(self, *, read=None, verify=None):
@@ -193,7 +194,9 @@ class LiveFixtureTests(unittest.TestCase):
         )
         self.assertEqual(snapshot_digest, live.digest_json(self.snapshot))
         env = {"PACKAGE_NAME": "broot", "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1",
-               "TRANSPORT_DIGEST": "a" * 64, "PACKAGE_FILE": self.new["filename"]}
+               "TRANSPORT_DIGEST": "a" * 64, "PACKAGE_FILE": self.new["filename"],
+               "SIGNING_SUBKEY": "A" * 40,
+               live.AUTHORITY_ENV: hashlib.sha256(live.prepared_bytes(self.root)).hexdigest()}
         live.signing_inputs(self.root, env)
         output = self.root / "repo-output"
         output.mkdir(mode=0o700)
@@ -264,6 +267,17 @@ class LiveFixtureTests(unittest.TestCase):
         self.assertIn("Live predecessor check refused", result.stderr)
         self.assertFalse(sentinel.exists())
 
+    def test_advancing_epoch_with_existing_candidate_filename_cannot_authorize_upload(self):
+        self.stage.rmdir()
+        newer = {**self.old, "version": "2:1.0-1"}
+        auth = {**self.auth, "package": "yazi",
+                "files": [{**self.auth["files"][0], "filename": self.old["filename"]}]}
+        with self.assertRaisesRegex(ValueError, "Candidate asset already exists"):
+            live.prepare(self.root, auth, lambda: auth, read=lambda: self.snapshot,
+                         collect_live=lambda *_a, **_kw: self.collect(),
+                         inspect=lambda *_: family(newer), compare=lambda *_: 1)
+        self.assertFalse((self.stage / "state.json").exists())
+
     def test_later_remote_change_stops_shared_publisher_before_any_release_call(self):
         self.stage.rmdir()
         live.prepare(self.root, self.auth, lambda: self.auth, read=lambda: self.snapshot,
@@ -280,44 +294,18 @@ class LiveFixtureTests(unittest.TestCase):
             for path in sorted(output.iterdir()) if path.name != "SHA256SUMS"
         ))
         (self.root / "archive-state.txt").write_text(f"broot\n{self.new['filename']}\n\n")
-        changed = {**self.snapshot, "release_id": 50}
-        records = self.root / "api.json"
-        records.write_text(json.dumps(changed))
-        driver = self.root / "mutation.py"
-        driver.write_text(
-            "import json, sys\nfrom pathlib import Path\n"
-            f"sys.path.insert(0, {str(PIPELINE)!r})\n"
-            "import live_publication as live\n"
-            "root = Path.cwd()\n"
-            "try:\n"
-            "    live.recheck(root, live.prepared(root)['authorization'],\n"
-            "                 read=lambda: json.loads((root / 'api.json').read_text()),\n"
-            "                 compare=lambda *_: 0)\n"
-            "except ValueError as exc:\n"
-            "    raise SystemExit(str(exc)) from None\n"
-        )
-        python = self.root / "python3"
-        python.write_text(
-            "#!/bin/bash\n"
-            'if [[ $# == 4 && ${3##*/} == authorize-protected-release.py && $4 == mutation ]]; then\n'
-            f"  exec {shlex.quote(sys.executable)} -I -B {shlex.quote(str(driver))}\n"
-            "fi\nexit 99\n"
-        )
-        python.chmod(0o755)
-        gh = self.root / "gh"
-        gh.write_text("#!/bin/sh\ntouch gh-called\nexit 99\n")
-        gh.chmod(0o755)
+        env = {**os.environ, "SIGNING_SUBKEY": "A" * 40,
+               "PATH": str(self.root / "bin") + os.pathsep + os.environ["PATH"]}
+        config = setup_api(self.root, env, self.snapshot, self.payloads, family(self.old, self.new))
+        config["refresh-1"] = [["replace-release", live.TAG]]
+        (self.root / CONFIG).write_text(json.dumps(config))
         result = subprocess.run(
-            ["bash", "-ec", 'export PATH="$PWD:$PATH"; exec bash "$1"', "_",
-             str(PIPELINE / "publish-repository.sh")],
-            cwd=self.root, capture_output=True, text=True,
-            env={**os.environ, "GH_TOKEN": "offline", "GH_REPO": live.REPOSITORY,
-                 "RELEASE_TAG": live.TAG, "PACKAGE_NAME": "broot",
-                 "PACKAGE_FILE": self.new["filename"], "ADDITIONAL_PACKAGE_FILES": ""},
+            ["bash", str(PIPELINE / "publish-repository.sh")],
+            cwd=self.root, capture_output=True, text=True, env=env,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Live predecessor release or asset identity changed", result.stderr)
-        self.assertFalse((self.root / "gh-called").exists())
+        self.assertEqual(json.loads((self.root / RESULTS).read_text())["operations"], [])
 
 
 class SnapshotIdentityTests(unittest.TestCase):

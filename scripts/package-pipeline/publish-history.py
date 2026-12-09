@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from exact_release_assets import ReleaseAssets, file_content
+from live_publication import check_snapshot, download_asset, verify_file
 from native_package_version import HISTORICAL_VERSION
 from release_asset_snapshot import read_snapshot
 
@@ -49,22 +51,6 @@ def verify_downloaded_pair(package, signature, fingerprint):
         raise ValueError("Archived signature has unauthorized signer")
 
 
-def inventory(release):
-    names = json.loads(run(
-        "gh", "release", "view", release,
-        "--json", "assets", "--jq", "[.assets[].name]",
-        "--repo", os.environ["GH_REPO"]
-    ))
-    if not isinstance(names, list) or not all(
-        isinstance(name, str) and name and "/" not in name
-        for name in names
-    ):
-        raise ValueError("Invalid history release inventory")
-    if len(names) != len(set(names)):
-        raise ValueError("Duplicate history release assets")
-    return set(names)
-
-
 def validate_history_inventory(names, package, current_file, allow_incomplete_current=True):
     pattern = re.compile(
         re.escape(package)
@@ -102,7 +88,7 @@ def history_snapshot(release):
     """Read stable release and asset identities without mutation."""
     if not re.fullmatch(r"arch-history-[a-z][a-z0-9-]*", release):
         raise ValueError("Invalid historical release tag")
-    return read_snapshot(run, os.environ["GH_REPO"], release)
+    return read_snapshot(run, os.environ["GH_REPO"], release, require_release_url=True)
 
 
 def verify_snapshot_asset(path, record):
@@ -607,10 +593,9 @@ def load_pruning_journal(release):
     record = snapshot["assets"][JOURNAL_NAME]
 
     with tempfile.TemporaryDirectory() as temp:
-        path = download(
-            release, JOURNAL_NAME, Path(temp)
-        )
-
+        directory = Path(temp)
+        download_asset(JOURNAL_NAME, record, directory, repository=snapshot["repository"])
+        path = directory / JOURNAL_NAME
         verify_snapshot_asset(path, record)
         journal = decode_pruning_journal(path.read_bytes())
 
@@ -630,7 +615,7 @@ def load_pruning_journal(release):
     }
 
 
-def persist_pruning_journal(journal):
+def persist_pruning_journal(journal, *, before_mutation=None):
     """Persist authorization before permitting deletion."""
 
     snapshot = journal["snapshot"]
@@ -655,10 +640,10 @@ def persist_pruning_journal(journal):
         path = Path(temp) / JOURNAL_NAME
         path.write_bytes(payload)
 
-        run(
-            "gh", "release", "upload", release,
-            str(path),
-            "--repo", snapshot["repository"],
+        transition = ReleaseAssets(lambda: history_snapshot(release), snapshot)
+        transition.add(
+            path, {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
+            before_mutation=before_mutation if before_mutation is not None else lambda: None,
         )
 
     persisted = load_pruning_journal(release)
@@ -667,7 +652,8 @@ def persist_pruning_journal(journal):
         raise ValueError("Persisted pruning journal missing")
 
     if (
-        encode_pruning_journal(persisted["journal"]) != payload
+        persisted["journal_asset"] != transition.expected["assets"][JOURNAL_NAME]
+        or encode_pruning_journal(persisted["journal"]) != payload
         or persisted["state"]["state"] != "prepared"
     ):
         raise ValueError("Persisted pruning journal mismatch")
@@ -675,7 +661,7 @@ def persist_pruning_journal(journal):
     return persisted
 
 
-def current_retention_count(package):
+def retention_count(package):
     policy = json.loads(
         (ROOT / "arch/packages/retention.json").read_text()
     )
@@ -687,13 +673,20 @@ def current_retention_count(package):
         package, policy["default_previous_versions"]
     )
 
-    if type(retain) is not int or retain < 1:
-        raise ValueError("Pruning requires positive retention policy")
+    if type(retain) is not int or retain < 0:
+        raise ValueError("Invalid retention count")
 
     return retain
 
 
-def execute_pruning_transaction(release, expected=None):
+def current_retention_count(package):
+    retain = retention_count(package)
+    if retain == 0:
+        raise ValueError("Pruning requires positive retention policy")
+    return retain
+
+
+def execute_pruning_transaction(release, expected=None, *, before_mutation=None):
     """Resume a persisted transaction without expanding its scope."""
 
     persisted = load_pruning_journal(release)
@@ -741,6 +734,8 @@ def execute_pruning_transaction(release, expected=None):
 
     while state["remaining"]:
         validate_policy()
+        if before_mutation is not None:
+            before_mutation()
 
         current = reload_transaction()
 
@@ -766,6 +761,8 @@ def execute_pruning_transaction(release, expected=None):
         state = next_state
 
     validate_policy()
+    if before_mutation is not None:
+        before_mutation()
 
     final = reload_transaction()
 
@@ -790,7 +787,20 @@ def execute_pruning_transaction(release, expected=None):
     }
 
 
-def prune_verified_history(package, fingerprint, protected):
+def protects_archive(journal, preserved, required_names):
+    snapshot = journal["snapshot"]
+    assets = preserved["assets"]
+    ids = {record["id"] for record in assets.values()}
+    return (
+        all(snapshot[key] == preserved[key] for key in ("repository", "release", "release_id"))
+        and not any(target["name"] in required_names or target["id"] in ids
+                    for target in journal["delete"])
+        and set(assets) <= set(journal["keep"])
+        and all(snapshot["assets"].get(name) == record for name, record in assets.items())
+    )
+
+
+def prune_verified_history(package, fingerprint, protected, *, preserved=None, **guard):
     """Recover an existing transaction or authorize one new transaction."""
 
     if not re.fullmatch(r"[a-z][a-z0-9-]*", package):
@@ -801,11 +811,16 @@ def prune_verified_history(package, fingerprint, protected):
 
     release = "arch-history-" + package
 
+    def require_protected(journal):
+        if preserved is not None and not protects_archive(journal, preserved, preserved["assets"]):
+            raise ValueError("Pruning does not protect the exact newly archived pair")
+
     existing = load_pruning_journal(release)
 
     if existing is not None:
+        require_protected(existing["journal"])
         result = execute_pruning_transaction(
-            release, expected=existing
+            release, expected=existing, **guard
         )
 
         if result["state"] != "complete":
@@ -821,6 +836,7 @@ def prune_verified_history(package, fingerprint, protected):
     )
 
     journal = prepare_pruning_transaction(plan)
+    require_protected(journal)
 
     if current_retention_count(package) != journal["retain"]:
         raise ValueError("Transaction retention policy changed")
@@ -841,7 +857,7 @@ def prune_verified_history(package, fingerprint, protected):
             "recovered": False,
         }
 
-    persisted = persist_pruning_journal(journal)
+    persisted = persist_pruning_journal(journal, **guard)
 
     if (
         persisted["journal"] != journal
@@ -850,7 +866,7 @@ def prune_verified_history(package, fingerprint, protected):
         raise ValueError("Transaction persistence not confirmed")
 
     result = execute_pruning_transaction(
-        release, expected=persisted
+        release, expected=persisted, **guard
     )
 
     if result["state"] != "complete":
@@ -862,32 +878,115 @@ def prune_verified_history(package, fingerprint, protected):
     }
 
 
-def recover_before_archive(release):
-    """Resolve pending pruning before adding historical assets."""
+def pruning_snapshot(journal, completed):
+    """Project the exact release after the stated prefix of authorized deletions."""
+    original = journal["snapshot"]
+    deleted = {target["name"] for target in journal["delete"][:completed]}
+    return {**original, "assets": {name: record for name, record in original["assets"].items()
+                                  if name not in deleted}}
 
-    remote = inventory(release)
 
-    if JOURNAL_NAME not in remote:
-        return remote
+def recover_before_archive(current, preserved_assets, required_names, *, before_mutation):
+    """Recover the bound journal only if its entire decision preserves this archive."""
+    if JOURNAL_NAME not in current["assets"]:
+        return current
 
+    release = current["release"]
     existing = load_pruning_journal(release)
 
     if existing is None:
         raise ValueError("Pending pruning journal disappeared")
 
+    journal = existing["journal"]
+    observed = pruning_snapshot(journal, existing["state"]["completed"])
+    observed["assets"][JOURNAL_NAME] = existing["journal_asset"]
+    if observed != current:
+        raise ValueError("Pending pruning journal or progress differs from archival destination")
+    if not protects_archive(journal, {**current, "assets": preserved_assets}, required_names):
+        raise ValueError("Pending pruning journal conflicts with required archive assets")
+
+    successor = pruning_snapshot(journal, len(journal["delete"]))
     result = execute_pruning_transaction(
-        release, expected=existing
+        release, expected=existing, before_mutation=before_mutation,
     )
 
     if result["state"] != "complete":
         raise ValueError("Pending pruning recovery incomplete")
 
-    remote = inventory(release)
+    require_unchanged_snapshot(successor)
+    return successor
 
-    if JOURNAL_NAME in remote:
-        raise ValueError("Pending pruning journal remains")
 
-    return remote
+def matching_pair(current, original, *, incomplete=False):
+    assets = current["assets"]
+    pair = {}
+    for name, expected in original.items():
+        if name not in assets and incomplete:
+            continue
+        record = assets.get(name)
+        if (record is None or record["id"] == expected.get("id")
+                or any(record[key] != expected[key] for key in ("size", "sha256"))):
+            raise ValueError("Missing or conflicting archived asset: " + name)
+        pair[name] = record
+    return pair
+
+
+def read_preserved_pair(package, filename, original, fingerprint, *, verify_bytes=True):
+    """Independently verify the exact historical identities and signed bytes."""
+    tag = "arch-history-" + package
+    read = lambda: history_snapshot(tag)
+    current = read()
+    pair = matching_pair(current, original)
+    if verify_bytes:
+        with tempfile.TemporaryDirectory() as temp:
+            destination = Path(temp)
+            for name, record in pair.items():
+                download_asset(name, record, destination, repository=current["repository"])
+                verify_file(destination / name, record)
+            verify_downloaded_pair(destination / filename, destination / (filename + ".sig"),
+                                   fingerprint)
+    check_snapshot(current, read)
+    return {**current, "assets": pair}
+
+
+def archive_pair(package, filename, original, fingerprint, staging, *, repository,
+                 rolling_release_id=None, before_mutation):
+    """Preserve an already authorized pair, safely completing a partial archive."""
+    tag = "arch-history-" + package
+    read = lambda: history_snapshot(tag)
+    current = read()
+    release_id = current["release_id"]
+    if (current["repository"] != repository or current["release"] != tag
+            or type(release_id) is not int or release_id <= 0 or release_id == rolling_release_id):
+        raise ValueError("Unauthorized historical archive destination")
+    if set(original) != {filename, filename + ".sig"}:
+        raise ValueError("Incomplete original archive authority")
+    for name, record in original.items():
+        verify_file(staging / name, record)
+    verify_downloaded_pair(staging / filename, staging / (filename + ".sig"), fingerprint)
+    existing = matching_pair(current, original, incomplete=True)
+
+    check_snapshot(current, read)
+    current = recover_before_archive(current, existing, original, before_mutation=before_mutation)
+    validate_history_inventory(set(current["assets"]), package, filename)
+    existing = matching_pair(current, original, incomplete=True)
+    with tempfile.TemporaryDirectory() as temp:
+        destination = Path(temp)
+        for name, record in existing.items():
+            download_asset(name, record, destination, repository=current["repository"])
+            verify_file(destination / name, record)
+
+    transition = ReleaseAssets(read, current)
+    for name in (filename, filename + ".sig"):
+        if name not in existing:
+            transition.add(staging / name, original[name], before_mutation=before_mutation)
+    transition.check()
+    evidence = read_preserved_pair(package, filename, original, fingerprint)
+    if evidence != {**transition.expected, "assets": {
+            name: transition.expected["assets"][name] for name in original}}:
+        raise ValueError("Historical asset identity changed during archival")
+    transition.check()
+    return evidence
 
 
 def main():
@@ -965,50 +1064,10 @@ def main():
     if not os.environ.get("GH_TOKEN") or not os.environ.get("GH_REPO"):
         raise ValueError("GH_TOKEN and GH_REPO are required")
 
-    remote = recover_before_archive(release)
-    validate_history_inventory(remote, args.package, filenames[0])
-
-    with tempfile.TemporaryDirectory() as temp:
-        directory = Path(temp)
-
-        # Existing assets must match byte-for-byte; never clobber.
-        for name in filenames:
-            if name in remote:
-                fetched = download(release, name, directory)
-                if digest(fetched) != digest(local[name]):
-                    raise ValueError("Conflicting archived asset: " + name)
-
-        # A partially completed upload is safe to resume.
-        for name in filenames:
-            if name not in remote:
-                run(
-                    "gh", "release", "upload", release,
-                    str(local[name]),
-                    "--repo", os.environ["GH_REPO"]
-                )
-
-        # Require both assets and verify downloaded bytes.
-        final = inventory(release)
-        validate_history_inventory(
-            final, args.package, filenames[0],
-            allow_incomplete_current=False,
-        )
-        if not set(filenames).issubset(final):
-            raise ValueError("Incomplete archived package/signature pair")
-
-        for name in filenames:
-            fetched = directory / name
-            if fetched.exists():
-                fetched.unlink()
-            fetched = download(release, name, directory)
-            if digest(fetched) != digest(local[name]):
-                raise ValueError("Archive verification failed: " + name)
-
-        verify_downloaded_pair(
-            directory / filenames[0],
-            directory / filenames[1],
-            args.fingerprint,
-        )
+    original = {name: file_content(local[name])[0] for name in filenames}
+    archive_pair(args.package, filenames[0], original, args.fingerprint,
+                 args.staging.resolve(), repository=os.environ["GH_REPO"],
+                 before_mutation=lambda: None)
 
     print(json.dumps({
         "archive_required": True,

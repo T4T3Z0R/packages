@@ -17,7 +17,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-import test_publication
+from publication_fixture import CONFIG, RESULTS, asset, setup_api
 from test_signing_workflow_policy import AUTHORIZER, SIGNER, PUBLISHER
 from test_workflow_credentials import PUBLISHERS, PUBLICATION_PERMISSIONS, load_workflow
 from test_release_approval_policy import ENV, BRANCHES
@@ -128,7 +128,7 @@ class ProtectedReleaseTests(unittest.TestCase):
             "GITHUB_RUN_ID": str(RUN), "GITHUB_RUN_ATTEMPT": "1",
             "TRANSPORT_ATTEMPT": "1", "TRANSPORT_VERSION": "1.63.0-1",
             "TRANSPORT_DIGEST": receipt["sha256"], "TRANSPORT_IDS": "101,102",
-            "PACKAGE_NAME": FAMILY, "PACKAGE_FILE": self.package,
+            "PACKAGE_NAME": FAMILY, "PACKAGE_FILE": self.package, "SIGNING_SUBKEY": "A" * 40,
         }
         self.set_run(self.selection)
 
@@ -610,32 +610,6 @@ class ProtectedReleaseTests(unittest.TestCase):
     def boundary_command(self, command, *, revoke_during_archive=False):
         """Run the real CLI and shell with offline HTTP and local Git objects."""
         shutil.copytree(PIPELINE, self.root / "scripts/package-pipeline", dirs_exist_ok=True)
-        if revoke_during_archive:
-            # The production archive gate invokes this fixture in place of the
-            # remote historical archival command. It changes only issue evidence.
-            self.write("scripts/package-pipeline/publish-history.py",
-                       "import json, os, sys\n"
-                       "from pathlib import Path\n"
-                       "def value(flag):\n"
-                       "    return sys.argv[sys.argv.index(flag) + 1]\n"
-                       f"assert value('--package') == {FAMILY!r} and '--publish' in sys.argv\n"
-                       "assets = sorted(path.name for path in Path(value('--staging')).iterdir())\n"
-                       "assert assets == ['broot-1.62.0-1-x86_64.pkg.tar.zst', "
-                       "'broot-1.62.0-1-x86_64.pkg.tar.zst.sig']\n"
-                       "records = Path(os.environ['OFFLINE_RESPONSES'])\n"
-                       "responses = json.loads(records.read_text())\n"
-                       f"issue = responses[{ISSUE_API!r}]\n"
-                       "issue['labels'] = []\n"
-                       "for endpoint in responses:\n"
-                       "    if '/issues?state=all&' in endpoint:\n"
-                       "        responses[endpoint] = [issue]\n"
-                       f"events = responses[{(ISSUE_API + '/events?per_page=100&page=1')!r}]\n"
-                       "events.append(dict(events[0], id=41, event='unlabeled', "
-                       "created_at='2026-11-03T00:00:00Z'))\n"
-                       "records.write_text(json.dumps(responses))\n"
-                       "records.with_name('archived.json').write_text(json.dumps(assets))\n"
-                       f"print(json.dumps(dict(published=True, verified=True, "
-                       f"release={'arch-history-' + FAMILY!r}, assets=assets)))\n")
         bindir = self.work / "bin"
         bindir.mkdir(exist_ok=True)
         driver = self.work / "gate-driver.py"
@@ -648,16 +622,18 @@ class ProtectedReleaseTests(unittest.TestCase):
             "    subprocess.run(['git', '-C', str(root), 'cat-file', '-e', revision], check=True)\n"
             "snapshot = Path(os.environ['OFFLINE_RESPONSES']).with_name('snapshot.json')\n"
             "def recheck(root, auth):\n"
-            "    if not snapshot.exists():\n"
-            "        return 'offline-eligibility'\n"
             "    import json\n"
             "    from live_publication import recheck as real_recheck\n"
             "    def compare(candidate, previous):\n"
             "        assert (candidate, previous) == ('1.63.0-1', '1.62.0-1')\n"
             "        return 1\n"
             "    return real_recheck(root, auth, read=lambda: json.loads(snapshot.read_text()), compare=compare)\n"
-            "entry(direct=Path(os.environ['OFFLINE_TRANSPORT']), sync=sync,\n"
-            "      prepare=lambda *_: 'offline-eligibility', recheck=recheck)\n"
+            "def prepare(root, *_):\n"
+            "    stage = root / 'live-predecessor'\n"
+            "    stage.mkdir(exist_ok=True)\n"
+            "    (stage / 'state.json').write_bytes(b'fixture prepare receipt')\n"
+            "    return 'offline-eligibility'\n"
+            "entry(direct=Path(os.environ['OFFLINE_TRANSPORT']), sync=sync, prepare=prepare, recheck=recheck)\n"
         )
         shim = bindir / "python3"
         python = shlex.quote(sys.executable)
@@ -667,6 +643,9 @@ class ProtectedReleaseTests(unittest.TestCase):
             '${3##*/} == authorize-protected-release.py ]]; then\n'
             f'  exec {python} -I -B {shlex.quote(str(driver))} "$3" "$4"\n'
             "fi\n"
+            'if [[ $# == 3 && ${3##*/} == publish-repository.py ]]; then\n'
+            '  exec "$GITHUB_WORKSPACE/bin/python3" "$@"\n'
+            "fi\n"
             f'exec {python} "$@"\n'
         )
         shim.chmod(0o755)
@@ -675,9 +654,6 @@ class ProtectedReleaseTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             "from pathlib import Path\n"
-            "if sys.argv[1:] == ['release', 'view', 'arch-repo'] and "
-            "Path(os.environ['OFFLINE_RESPONSES']).with_name('archived.json').exists():\n"
-            "    sys.exit(0)\n"
             "if len(sys.argv) != 5 or sys.argv[1:4] != ['api', '--method', 'GET']:\n"
             "    Path(os.environ['OFFLINE_SIDE_EFFECT']).touch()\n"
             "    sys.exit(99)\n"
@@ -695,7 +671,22 @@ class ProtectedReleaseTests(unittest.TestCase):
             f"{BASE_ENV}/deployment-branch-policies?per_page=100", f"{RUN_API}/approvals",
         )
         records = self.work / "api.json"
-        records.write_text(json.dumps({endpoint: self.api(endpoint) for endpoint in endpoints}))
+        responses = {endpoint: self.api(endpoint) for endpoint in endpoints}
+        records.write_text(json.dumps(responses))
+        if (self.root / CONFIG).exists():
+            config = json.loads((self.root / CONFIG).read_text())
+            config["auth_driver"] = [str(driver), str(self.root / "scripts/package-pipeline/authorize-protected-release.py")]
+            if revoke_during_archive:
+                revoked = copy.deepcopy(responses)
+                revoked[ISSUE_API]["labels"] = []
+                for endpoint in revoked:
+                    if "/issues?state=all&" in endpoint:
+                        revoked[endpoint] = [revoked[ISSUE_API]]
+                events = revoked[f"{ISSUE_API}/events?per_page=100&page=1"]
+                events.append(dict(events[0], id=41, event="unlabeled",
+                                   created_at="2026-11-03T00:00:00Z"))
+                config["after-2"] = [["revocation-file", str(records), revoked]]
+            (self.root / CONFIG).write_text(json.dumps(config))
         self.git("checkout", "--detach", "-q", self.env["GITHUB_SHA"])
         result = subprocess.run(
             ["bash", "-ec", 'export PATH="$OFFLINE_BIN:$PATH"\n'
@@ -705,6 +696,7 @@ class ProtectedReleaseTests(unittest.TestCase):
             env={**os.environ, **self.env, "OFFLINE_BIN": str(bindir),
                  "ADDITIONAL_PACKAGE_FILES": "", "GH_TOKEN": "offline-fixture",
                  "OFFLINE_TRANSPORT": str(self.direct),
+                 "GITHUB_ENV": str(self.work / "github-env"),
                  "OFFLINE_RESPONSES": str(records),
                  "OFFLINE_SIDE_EFFECT": str(self.work / "remote-side-effect")},
         )
@@ -729,18 +721,39 @@ class ProtectedReleaseTests(unittest.TestCase):
         self.assertIn("Protected release refused at signing: Built source was superseded", rejected.stderr)
         self.assertNotIn("reached-signing", rejected.stdout)
 
-    def assemble_fixture(self, displaced=""):
+    def assemble_fixture(self):
+        auth = self.authorize()
+        predecessor = self.candidate_metadata(version="1.62.0-1")
+        old = predecessor["filename"]
         output = self.root / "repo-output"
         output.mkdir()
         (output / self.package).write_bytes((self.staged / self.package).read_bytes())
-        for name in (self.package + ".sig", "t4t3z0r-package-signing.asc",
-                     "t4t3z0r.db", "t4t3z0r.db.sig", "t4t3z0r.files", "t4t3z0r.files.sig"):
+        for name in (self.package + ".sig", *sorted(live.METADATA - {"SHA256SUMS", live.KEY})):
             (output / name).write_text("offline fixture")
+        (output / live.KEY).write_bytes((self.root / gate.SIGNING_KEY).read_bytes())
         (output / "SHA256SUMS").write_text("".join(
             f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
             for f in sorted(output.iterdir())
         ))
-        (self.root / "archive-state.txt").write_text(f"{FAMILY}\n{self.package}\n{displaced}\n")
+        (self.root / "archive-state.txt").write_text(f"{FAMILY}\n{self.package}\n{old}\n")
+        for name in (old, old + ".sig"):
+            self.write(f"archive-output/{name}", f"offline archived {name}")
+        original = {
+            **{name: (output / name).read_bytes() for name in live.METADATA},
+            **{path.name: path.read_bytes() for path in (self.root / "archive-output").iterdir()},
+        }
+        snapshot = {"repository": gate.REPOSITORY, "release": live.TAG, "release_id": 123,
+                    "assets": {name: asset(data, i) for i, (name, data) in enumerate(original.items(), 1)}}
+        (self.work / "snapshot.json").write_text(json.dumps(snapshot))
+        new = {FAMILY: self.candidate_metadata()}
+        live.prepare(self.root, auth, lambda: auth, read=lambda: snapshot,
+                     collect_live=lambda *_a, **_kw: (snapshot, {FAMILY: predecessor}),
+                     inspect=lambda *_: new, compare=lambda *_: 1)
+        config = setup_api(self.root, self.env, snapshot, original, new, history=(FAMILY,))
+        config["mock_signatures"] = True
+        config["retention"] = auth["retention"]
+        (self.root / CONFIG).write_text(json.dumps(config))
+        self.env["SIGNING_SUBKEY"] = "A" * 40
 
     def test_attributed_revoked_run_stops_real_publisher_before_any_remote_mutation(self):
         self.assemble_fixture()
@@ -751,43 +764,20 @@ class ProtectedReleaseTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("Protected release refused at mutation:", result.stderr)
         self.assertIn("Closed review has no decision", result.stderr)
+        self.assertEqual(json.loads((self.root / RESULTS).read_text())["operations"], [])
 
     def test_revocation_during_archival_blocks_first_live_upload(self):
-        auth = self.authorize()
-        predecessor = self.candidate_metadata(version="1.62.0-1")
-        old = predecessor["filename"]
-        self.assemble_fixture(displaced=old)
-        for name in (old, old + ".sig"):
-            self.write(f"archive-output/{name}", f"offline archived {name}")
-        snapshot_assets = sorted(
-            (self.root / "archive-output").iterdir()
-        ) + sorted(
-            path for path in (self.root / "repo-output").iterdir() if path.name in live.METADATA
-        )
-        snapshot = {
-            "repository": gate.REPOSITORY, "release": "arch-repo", "release_id": 123,
-            "assets": {
-                file.name: {"id": index, "size": file.stat().st_size,
-                            "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
-                            "state": "uploaded", "updated_at": "2026-11-02T00:00:00Z"}
-                for index, file in enumerate(snapshot_assets, 1)
-            },
-        }
-        snapshot_path = self.work / "snapshot.json"
-        snapshot_path.write_text(json.dumps(snapshot))
-        live.prepare(self.root, auth, lambda: auth, read=lambda: snapshot,
-                     collect_live=lambda *_a, **_kw: (snapshot, {FAMILY: predecessor}),
-                     inspect=lambda *_: {FAMILY: self.candidate_metadata()}, compare=lambda *_: 1)
-        self.env["SIGNING_SUBKEY"] = "A" * 40
-
+        self.assemble_fixture()
+        old = self.candidate_metadata("1.62.0-1")["filename"]
         result = self.boundary_command("bash scripts/package-pipeline/publish-repository.sh",
                                        revoke_during_archive=True)
         self.assertEqual(result.returncode, 1, result.stderr)
-        successful = [json.loads(line) for line in result.stdout.splitlines()]
-        self.assertEqual(len(successful), 1)
-        self.assertEqual(successful[0]["live_predecessor"], live.digest_json(snapshot))
-        self.assertEqual(json.loads((self.work / "archived.json").read_text()), [old, old + ".sig"])
-        self.assertEqual(json.loads(snapshot_path.read_text()), snapshot)
+        report = json.loads((self.root / RESULTS).read_text())
+        self.assertEqual(report["operations"], [
+            ["POST", "arch-history-broot", old, 200],
+            ["POST", "arch-history-broot", old + ".sig", 200],
+        ], result.stderr)
+        self.assertEqual(report["refreshes"].count("mutation"), 2)
         self.assertIn("Protected release refused at mutation: Closed review has no decision", result.stderr)
 
     def test_probe_distinguishes_api_denial_from_sampled_review(self):
@@ -866,16 +856,20 @@ class ProtectedBoundaryTests(unittest.TestCase):
                 self.assertNotIn("reached-signing", result.stdout)
 
     def test_shared_mutation_entry_point_refuses_missing_authority(self):
-        fixture = test_publication.PublicationTests(methodName="test_batch_upload_order")
-        try:
-            fixture.setUp()
-            (fixture.root / "bin/python3").unlink()
-            result = fixture.execute()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            gh = root / "gh"
+            gh.write_text('#!/bin/sh\ntouch contacted-github\nexit 99\n')
+            gh.chmod(0o755)
+            env = {**os.environ, "GH_TOKEN": "offline-fixture", "GH_REPO": live.REPOSITORY,
+                   "RELEASE_TAG": live.TAG, "REPO_NAME": "t4t3z0r", "SIGNING_SUBKEY": "A" * 40,
+                   "PATH": str(root) + os.pathsep + os.environ["PATH"]}
+            env.pop(live.AUTHORITY_ENV, None)
+            result = subprocess.run(["bash", str(PIPELINE / "publish-repository.sh")],
+                                    cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("Protected release refused at mutation", result.stderr)
-            self.assertEqual(fixture.operations(), [])
-        finally:
-            fixture.doCleanups()
+            self.assertFalse((root / "contacted-github").exists())
 
     def test_historical_recovery_keeps_its_separate_journal_entry(self):
         workflow = load_workflow((WORKFLOWS / "maintain-package-history.yml").read_text())
