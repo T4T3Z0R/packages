@@ -22,7 +22,9 @@ from test_signing_workflow_policy import AUTHORIZER, SIGNER, PUBLISHER
 from test_workflow_credentials import PUBLISHERS, PUBLICATION_PERMISSIONS, load_workflow
 from test_release_approval_policy import ENV, BRANCHES
 import live_publication as live
+from package_release_contract import CONTRACTS, PUBLISHER_JOBS
 from package_transport import prepare
+from release_approval_policy import ENVIRONMENT
 
 ROOT = Path(__file__).resolve().parents[2]
 PIPELINE = ROOT / "scripts/package-pipeline"
@@ -97,40 +99,47 @@ class ProtectedReleaseTests(unittest.TestCase):
             "state": "approved", "user": {"login": "T4T3Z0R"},
             "environments": [{"id": ENV_ID, "name": "arch-repo-publish"}],
         }]
-        self.package = "broot-1.63.0-1-x86_64.pkg.tar.zst"
-        self.staged = self.root / "package-output"
-        self.staged.mkdir()
-        payload = self.staged / self.package
-        payload.write_bytes(b"fixture unsigned package")
-        sum_path = self.work / "evidence"
-        sum_path.mkdir()
-        value = hashlib.sha256(payload.read_bytes()).hexdigest()
-        (sum_path / "package-SHA256SUMS").write_text(f"{value}  {self.package}\n")
-        (sum_path / "package-names.txt").write_text(f"{self.package}\n")
-        self.direct = self.work / "direct"
-        receipt = prepare(
-            self.staged, sum_path, self.direct, family=FAMILY,
-            version="1.63.0-1", run=str(RUN), attempt="1",
+        self.staged, self.direct, self.package, transport, self.artifacts = self.build_transport(
+            self.root / "package-output", "1.63.0-1", RUN,
         )
-        names = [receipt["manifest"]["files"][0]["transport"],
-                 f"{gate.transport_prefix(FAMILY, str(RUN), '1')}-manifest.json"]
-        self.artifacts = {
-            str(i): {"id": i, "name": name, "expired": False,
-                     "digest": f"sha256:{digest}"}
-            for i, name, digest in zip((101, 102), names, (value, receipt["sha256"]), strict=True)
-        }
         self.env = {
             "GITHUB_REPOSITORY": gate.REPOSITORY, "GH_REPO": gate.REPOSITORY,
             "GITHUB_REPOSITORY_ID": str(gate.REPOSITORY_ID),
             "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_WORKFLOW_REF": f"{gate.REPOSITORY}/{WORKFLOW}@refs/heads/main",
             "GITHUB_JOB": "publish", "RELEASE_TAG": "arch-repo",
-            "GITHUB_RUN_ID": str(RUN), "GITHUB_RUN_ATTEMPT": "1",
-            "TRANSPORT_ATTEMPT": "1", "TRANSPORT_VERSION": "1.63.0-1",
-            "TRANSPORT_DIGEST": receipt["sha256"], "TRANSPORT_IDS": "101,102",
-            "PACKAGE_NAME": FAMILY, "PACKAGE_FILE": self.package, "SIGNING_SUBKEY": "A" * 40,
+            "GITHUB_RUN_ATTEMPT": "1", "TRANSPORT_ATTEMPT": "1",
+            "PACKAGE_NAME": FAMILY, "SIGNING_SUBKEY": "A" * 40, **transport,
         }
         self.set_run(self.selection)
+
+    def build_transport(self, staged, version, run):
+        staged.mkdir(parents=True)
+        filename = self.candidate_metadata(version)["filename"]
+        payload = staged / filename
+        payload.write_bytes(b"fixture unsigned package")
+        sum_path = self.work / f"evidence-{run}"
+        sum_path.mkdir()
+        value = hashlib.sha256(payload.read_bytes()).hexdigest()
+        (sum_path / "package-SHA256SUMS").write_text(f"{value}  {filename}\n")
+        (sum_path / "package-names.txt").write_text(f"{filename}\n")
+        direct = self.work / f"direct-{run}"
+        receipt = prepare(
+            staged, sum_path, direct, family=FAMILY, version=version, run=str(run), attempt="1",
+        )
+        names = [receipt["manifest"]["files"][0]["transport"],
+                 f"{gate.transport_prefix(FAMILY, str(run), '1')}-manifest.json"]
+        ids = (101, 102) if run == RUN else (103, 104)
+        artifacts = {
+            str(i): {"id": i, "name": name, "expired": False,
+                     "digest": f"sha256:{digest}"}
+            for i, name, digest in zip(ids, names, (value, receipt["sha256"]), strict=True)
+        }
+        transport = {
+            "GITHUB_RUN_ID": str(run), "TRANSPORT_VERSION": version, "PACKAGE_FILE": filename,
+            "TRANSPORT_DIGEST": receipt["sha256"], "TRANSPORT_IDS": ",".join(artifacts),
+        }
+        return staged, direct, filename, transport, artifacts
 
     def git(self, *args):
         return gate.git(self.root, *args)
@@ -160,42 +169,47 @@ class ProtectedReleaseTests(unittest.TestCase):
         }
 
     def set_run(self, revision):
+        run_id = int(self.env["GITHUB_RUN_ID"])
         self.env.update(GITHUB_SHA=revision, GITHUB_WORKFLOW_SHA=revision)
         self.run_record = {
-            "id": RUN, "workflow_id": WORKFLOW_ID, "run_attempt": 1,
+            "id": run_id, "workflow_id": WORKFLOW_ID, "run_attempt": 1,
             "head_sha": revision, "head_branch": "main", "event": "workflow_dispatch",
             "status": "in_progress", "repository": self.repo, "head_repository": self.repo,
         }
-        common = {"run_id": RUN, "head_sha": revision, "run_attempt": 1}
+        common = {"run_id": run_id, "head_sha": revision, "run_attempt": 1}
+        job_id = 11 + 2 * (run_id - RUN)
         self.jobs = [
-            dict(common, id=11, name=gate.VALIDATION_JOBS[FAMILY],
+            dict(common, id=job_id, name=gate.VALIDATION_JOBS[FAMILY],
                  status="completed", conclusion="success"),
-            dict(common, id=12, name="Sign and publish approved Broot package(s)",
+            dict(common, id=job_id + 1, name="Sign and publish approved Broot package(s)",
                  status="in_progress", conclusion=None),
         ]
         for artifact in self.artifacts.values():
             artifact["workflow_run"] = {
-                "id": RUN, "repository_id": gate.REPOSITORY_ID,
+                "id": run_id, "repository_id": gate.REPOSITORY_ID,
                 "head_repository_id": gate.REPOSITORY_ID,
                 "head_sha": revision, "head_branch": "main",
             }
 
     def api(self, endpoint):
+        run = f"{gate.REPO}/actions/runs/{self.env['GITHUB_RUN_ID']}"
+        attempt = f"{run}/attempts/1"
+        issue = f"{gate.REPO}/issues/{self.issue['number']}"
         if endpoint == f"{gate.REPO}/branches/main":
             value = {"name": "main", "commit": {"sha": self.current}}
         elif endpoint == f"{gate.REPO}/actions/workflows/publish-broot.yml":
             value = {"path": WORKFLOW, "id": WORKFLOW_ID}
-        elif endpoint == ATTEMPT:
+        elif endpoint == attempt:
             value = self.run_record
-        elif endpoint == f"{ATTEMPT}/jobs?per_page=100&page=1":
+        elif endpoint == f"{attempt}/jobs?per_page=100&page=1":
             value = {"total_count": len(self.jobs), "jobs": self.jobs}
         elif endpoint.startswith(f"{gate.REPO}/actions/artifacts/"):
             value = self.artifacts[endpoint.rsplit("/", 1)[1]]
         elif endpoint.startswith(f"{gate.REPO}/issues?state=all&"):
             value = self.issues
-        elif endpoint == ISSUE_API:
+        elif endpoint == issue:
             value = self.issue
-        elif endpoint == f"{ISSUE_API}/events?per_page=100&page=1":
+        elif endpoint == f"{issue}/events?per_page=100&page=1":
             value = self.issue_events
         elif endpoint.startswith(f"{gate.REPO}/commits/"):
             revision = endpoint.split("/")[-2]
@@ -207,7 +221,7 @@ class ProtectedReleaseTests(unittest.TestCase):
             value = self.protections
         elif endpoint == f"{BASE_ENV}/deployment-branch-policies?per_page=100":
             value = BRANCHES
-        elif endpoint == f"{RUN_API}/approvals":
+        elif endpoint == f"{run}/approvals":
             value = self.reviews
         else:
             raise AssertionError(f"Unexpected endpoint: {endpoint}")
@@ -398,6 +412,47 @@ class ProtectedReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "source was superseded"):
             self.authorize()
 
+    def test_reversed_producer_completion_preserves_the_newer_selection(self):
+        source = "v1.64.0"
+        newer_run = RUN + 1
+        old_started = self.run_record["created_at"] = "2026-11-03T00:00:00Z"
+        old_completed = self.jobs[0]["completed_at"] = "2026-11-03T00:20:00Z"
+        self.write_selection(source)
+        self.write(self.config["recipe"], "recipe fixture v3")
+        revision = self.commit("select newer reviewed candidate")
+        issue_number = ISSUE + 2
+        newer_issue = {
+            **self.issue, "id": 130, "number": issue_number,
+            "title": f"Package candidate: {FAMILY} @ {source}",
+            "body": f"- Package: `{FAMILY}`\n- Selected: `{SOURCE}`\n- Candidate: `{source}`\n",
+        }
+        newer_events = [{**self.issue_events[0], "id": 50}]
+        self.record_merge(revision, issue_number + 1, f"Review issue: #{issue_number}")
+        self.merges[revision]["merged_at"] = "2026-11-03T00:05:00Z"
+        staged, direct, _, transport, artifacts = self.build_transport(
+            self.work / "newer" / "package-output", "1.64.0-1", newer_run,
+        )
+        with (
+            patch.dict(self.env, transport),
+            patch.object(self, "staged", staged), patch.object(self, "direct", direct),
+            patch.object(self, "artifacts", artifacts),
+            patch.object(self, "run_record"), patch.object(self, "jobs"),
+            patch.object(self, "issues", [self.issue, newer_issue]),
+            patch.object(self, "issue", newer_issue),
+            patch.object(self, "issue_events", newer_events),
+        ):
+            self.set_run(revision)
+            self.run_record["created_at"] = "2026-11-03T00:10:00Z"
+            self.jobs[0]["completed_at"] = "2026-11-03T00:15:00Z"
+            self.assertLess(old_started, self.run_record["created_at"])
+            self.assertLess(self.jobs[0]["completed_at"], old_completed)
+            authorized = self.authorize()
+        self.assertEqual((authorized["run"], authorized["source"], authorized["artifacts"]),
+                         (newer_run, source, ["103", "104"]))
+        self.assertEqual(authorized["acceptance"]["issue"], issue_number)
+        with self.assertRaisesRegex(ValueError, "Built source was superseded"):
+            self.authorize()
+
     def test_reselecting_the_same_source_invalidates_the_older_generation(self):
         self.write_selection("v1.64.0")
         self.commit("new selection")
@@ -508,6 +563,21 @@ class ProtectedReleaseTests(unittest.TestCase):
             self.authorize(api=unavailable)
         self.jobs.pop()
         with self.assertRaisesRegex(ValueError, "active protected job"):
+            self.authorize()
+
+    def test_active_publisher_requires_exact_job_name(self):
+        publisher = self.jobs[1]
+        with patch.dict(publisher, name=publisher["name"] + " (alternate)"):
+            with self.assertRaisesRegex(ValueError, "active protected job: publisher"):
+                self.authorize()
+
+        self.assertEqual(self.authorize()["artifacts"], ["101", "102"])
+
+    def test_duplicate_exact_publisher_jobs_are_rejected(self):
+        publisher = self.jobs[1]
+        self.jobs.append({**publisher, "id": publisher["id"] + 1})
+
+        with self.assertRaisesRegex(ValueError, "active protected job: publisher"):
             self.authorize()
 
     def test_incomplete_or_conflicting_admission_fails_closed(self):
@@ -721,6 +791,27 @@ class ProtectedReleaseTests(unittest.TestCase):
         self.assertIn("Protected release refused at signing: Built source was superseded", rejected.stderr)
         self.assertNotIn("reached-signing", rejected.stdout)
 
+    def test_waiting_run_reaches_signing_only_after_irrelevant_changes(self):
+        self.authorize()
+        command = AUTHORIZER + "\nprintf '\\nreached-signing\\n'"
+        self.write("README.md", "unrelated change during protected wait")
+        self.git("add", "--", "README.md")
+        self.git("commit", "-qm", "unrelated documentation")
+        self.current = self.git("rev-parse", "HEAD")
+        allowed = self.boundary_command(command)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertIn("reached-signing", allowed.stdout)
+
+        self.git("checkout", "--detach", "-q", self.current)
+        self.write(self.config["recipe"], "changed after protected approval")
+        self.git("add", "--", self.config["recipe"])
+        self.git("commit", "-qm", "applicable recipe changed")
+        self.current = self.git("rev-parse", "HEAD")
+        rejected = self.boundary_command(command)
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn("Applicable package or policy fingerprint changed", rejected.stderr)
+        self.assertNotIn("reached-signing", rejected.stdout)
+
     def assemble_fixture(self):
         auth = self.authorize()
         predecessor = self.candidate_metadata(version="1.62.0-1")
@@ -760,6 +851,10 @@ class ProtectedReleaseTests(unittest.TestCase):
         positive = self.boundary_command(AUTHORIZER.removesuffix("signing") + "mutation")
         self.assertEqual(positive.returncode, 0, positive.stderr)
         self.revoke()
+        signing = self.boundary_command(AUTHORIZER + "\nprintf '\\nreached-signing\\n'")
+        self.assertEqual(signing.returncode, 1, signing.stderr)
+        self.assertIn("Protected release refused at signing: Closed review has no decision", signing.stderr)
+        self.assertNotIn("reached-signing", signing.stdout)
         result = self.boundary_command("bash scripts/package-pipeline/publish-repository.sh")
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("Protected release refused at mutation:", result.stderr)
@@ -809,6 +904,14 @@ class ProtectedReleaseTests(unittest.TestCase):
 
 
 class ProtectedBoundaryTests(unittest.TestCase):
+    def test_registry_matches_exact_publisher_job_names(self):
+        self.assertEqual({spec.workflow for spec in CONTRACTS.values()}, PUBLISHERS)
+        for family, spec in CONTRACTS.items():
+            with self.subTest(family=family):
+                doc = load_workflow((WORKFLOWS / spec.workflow).read_text())
+                self.assertEqual(doc["env"]["PACKAGE_NAME"], family)
+                self.assertEqual(doc["jobs"]["publish"]["name"], PUBLISHER_JOBS[family])
+
     def test_api_probe_is_read_only_and_excludes_native_job(self):
         workflow = load_workflow((WORKFLOWS / "test-package-pipeline.yml").read_text())
         probe = workflow["jobs"]["release-api-probe"]
@@ -872,14 +975,30 @@ class ProtectedBoundaryTests(unittest.TestCase):
             self.assertFalse((root / "contacted-github").exists())
 
     def test_historical_recovery_keeps_its_separate_journal_entry(self):
+        maintenance = runpy.run_path(str(PIPELINE / "maintain-history.py"))
+        self.assertEqual(maintenance["WORKFLOW"], "maintain-package-history.yml")
         workflow = load_workflow((WORKFLOWS / "maintain-package-history.yml").read_text())
         recover = workflow["jobs"]["recover"]
-        self.assertEqual(recover["environment"], {"name": "arch-repo-publish"})
-        self.assertEqual(recover["permissions"], {"contents": "write"})
-        self.assertEqual(recover["concurrency"]["group"], "arch-repo-publish")
-        self.assertIs(recover["concurrency"]["cancel-in-progress"], False)
-        self.assertEqual(recover["steps"][-1]["run"],
-                         "python scripts/package-pipeline/maintain-history.py --recover")
+        inspect = workflow["jobs"]["inspect"]
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(recover["name"], maintenance["RECOVERY_JOB"])
+        self.assertEqual(recover["environment"], {"name": ENVIRONMENT})
+        self.assertEqual(recover["permissions"], {"actions": "read", "contents": "write"})
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(inspect.get("permissions", workflow["permissions"]), {"contents": "read"})
+        self.assertNotIn("environment", inspect)
+        for job in (recover, inspect):
+            self.assertEqual(job["concurrency"], {
+                "group": ENVIRONMENT, "cancel-in-progress": False, "queue": "max",
+            })
+            self.assertEqual(job["steps"][1]["with"], {"persist-credentials": False})
+            self.assertNotIn("secrets.", json.dumps(job))
+        step = recover["steps"][-1]
+        self.assertEqual(step["run"], "python -I -B scripts/package-pipeline/maintain-history.py --recover")
+        self.assertEqual(step["env"], {
+            "GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}",
+            "HISTORICAL_MAINTENANCE_MODE": "${{ inputs.mode }}",
+        })
 
 
 if __name__ == "__main__":

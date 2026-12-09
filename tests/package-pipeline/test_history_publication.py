@@ -79,8 +79,6 @@ class HistoryPublicationTests(unittest.TestCase):
             "--fingerprint", "A" * 40,
             "--staging", str(self.staging),
         ]
-        if publish:
-            argv.append("--publish")
 
         output = io.StringIO()
 
@@ -104,6 +102,13 @@ class HistoryPublicationTests(unittest.TestCase):
                 patch.dict(os.environ, {"GH_TOKEN": "offline-fixture", "GH_REPO": live.REPOSITORY}),
                 contextlib.redirect_stdout(output),
             ):
+                if publish:
+                    original = {name: asset((self.staging / name).read_bytes(), 900 + i)
+                                for i, name in enumerate((FILE, SIGNATURE))}
+                    return publisher.archive_pair(
+                        PACKAGE, FILE, original, "A" * 40, self.staging,
+                        repository=live.REPOSITORY, before_mutation=lambda: None,
+                    )
                 publisher.main()
         finally:
             self.operations.extend("upload" for method, *_ in self.api.operations if method == "POST")
@@ -113,7 +118,7 @@ class HistoryPublicationTests(unittest.TestCase):
 
     def test_successful_upload_and_verification(self):
         result = self.execute()
-        self.assertTrue(result["verified"])
+        self.assertEqual(set(result["assets"]), {FILE, SIGNATURE})
         self.assertEqual(set(self.remote), {FILE, SIGNATURE})
         self.assertEqual(self.operations.count("upload"), 2)
 
@@ -123,13 +128,13 @@ class HistoryPublicationTests(unittest.TestCase):
             SIGNATURE: (self.staging / SIGNATURE).read_bytes(),
         }
         result = self.execute()
-        self.assertTrue(result["verified"])
+        self.assertEqual(set(result["assets"]), {FILE, SIGNATURE})
         self.assertNotIn("upload", self.operations)
 
     def test_partial_upload_resumes(self):
         self.remote[FILE] = (self.staging / FILE).read_bytes()
         result = self.execute()
-        self.assertTrue(result["verified"])
+        self.assertEqual(set(result["assets"]), {FILE, SIGNATURE})
         self.assertEqual(self.operations.count("upload"), 1)
         self.assertEqual(set(self.remote), {FILE, SIGNATURE})
 
@@ -205,7 +210,7 @@ class HistoryPublicationTests(unittest.TestCase):
 
         result = self.execute()
 
-        self.assertTrue(result["verified"])
+        self.assertEqual(set(result["assets"]), {FILE, SIGNATURE})
         self.assertEqual(self.operations.count("upload"), 2)
         self.assertIn(old, self.remote)
         self.assertIn(old + ".sig", self.remote)
@@ -225,6 +230,23 @@ class HistoryPublicationTests(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         self.assertFalse(result["published"])
         self.assertEqual(self.operations, [])
+
+    def test_history_mutation_helpers_require_an_explicit_guard(self):
+        calls = (
+            (publisher.archive_pair, (PACKAGE, FILE, {}, "A" * 40, self.staging),
+             {"repository": live.REPOSITORY}),
+            (publisher.prune_verified_history, (PACKAGE, "A" * 40, FILE), {}),
+            (publisher.persist_pruning_journal, ({},), {}),
+            (publisher.execute_pruning_transaction, ("arch-history-" + PACKAGE,), {}),
+        )
+        with patch.object(publisher, "history_snapshot") as snapshot:
+            for entry, args, kwargs in calls:
+                with self.subTest(entry=entry.__name__):
+                    with self.assertRaisesRegex(TypeError, "before_mutation"):
+                        entry(*args, **kwargs)
+                    with self.assertRaisesRegex(ValueError, "requires an authorization guard"):
+                        entry(*args, **kwargs, before_mutation=None)
+            snapshot.assert_not_called()
 
 
 class HistoryMetadataTests(unittest.TestCase):
@@ -556,12 +578,6 @@ class HistoryMetadataTests(unittest.TestCase):
     def test_pruning_cli_requires_protected(self):
         self.assert_cli_rejected(["--plan-pruning"])
 
-    def test_publication_and_pruning_cli_are_exclusive(self):
-        self.assert_cli_rejected([
-            "--publish", "--plan-pruning",
-            "--protected", FILE,
-        ])
-
     def test_protected_without_pruning_rejected(self):
         self.assert_cli_rejected(["--protected", FILE])
 
@@ -575,131 +591,25 @@ class HistoryMetadataTests(unittest.TestCase):
 
         with (
             patch.object(sys, "argv", argv),
+            patch.dict(os.environ, {"GH_TOKEN": "fixture-writer", "GH_REPO": live.REPOSITORY}),
             patch.object(publisher, "run") as command,
-            contextlib.redirect_stderr(io.StringIO()),
+            patch.object(publisher, "archive_pair") as archive,
+            patch.object(publisher, "prune_verified_history") as prune,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
             with self.assertRaises(SystemExit) as result:
                 publisher.main()
 
         self.assertEqual(result.exception.code, 2)
         command.assert_not_called()
+        archive.assert_not_called()
+        prune.assert_not_called()
+        return stderr.getvalue()
 
-    def test_apply_pruning_requires_protected(self):
-        self.assert_cli_rejected(["--apply-pruning"])
-
-    def test_apply_and_plan_pruning_are_exclusive(self):
-        self.assert_cli_rejected([
-            "--apply-pruning", "--plan-pruning",
-            "--protected", FILE,
-        ])
-
-    def test_apply_and_publish_are_exclusive(self):
-        self.assert_cli_rejected([
-            "--apply-pruning", "--publish",
-            "--protected", FILE,
-        ])
-
-    def test_apply_pruning_requires_remote_environment(self):
-        argv = [
-            "publish-history.py",
-            "--package", PACKAGE,
-            "--fingerprint", self.fingerprint,
-            "--apply-pruning",
-            "--protected", FILE,
-        ]
-
-        for environment in (
-            {},
-            {"GH_TOKEN": "fixture-token"},
-            {"GH_REPO": "example/disposable"},
-        ):
-            with self.subTest(environment=environment):
-                with (
-                    patch.object(sys, "argv", argv),
-                    patch.dict(os.environ, environment, clear=True),
-                    patch.object(
-                        publisher, "prune_verified_history"
-                    ) as execute,
-                    patch.object(publisher, "run") as command,
-                ):
-                    with self.assertRaisesRegex(
-                        ValueError, "GH_TOKEN and GH_REPO"
-                    ):
-                        publisher.main()
-
-                execute.assert_not_called()
-                command.assert_not_called()
-
-    def test_apply_pruning_cli_invokes_orchestrator(self):
-        argv = [
-            "publish-history.py",
-            "--package", PACKAGE,
-            "--fingerprint", self.fingerprint,
-            "--apply-pruning",
-            "--protected", FILE,
-        ]
-
-        expected = {
-            "state": "complete",
-            "deleted": 2,
-            "recovered": False,
-        }
-
-        output = io.StringIO()
-
-        with (
-            patch.object(sys, "argv", argv),
-            patch.dict(os.environ, {
-                "GH_TOKEN": "fixture-token",
-                "GH_REPO": "example/disposable",
-            }),
-            patch.object(
-                publisher, "prune_verified_history",
-                return_value=expected,
-            ) as execute,
-            patch.object(publisher, "run") as command,
-            contextlib.redirect_stdout(output),
-        ):
-            publisher.main()
-
-        execute.assert_called_once_with(
-            PACKAGE, self.fingerprint, FILE
-        )
-        command.assert_not_called()
-        self.assertEqual(
-            json.loads(output.getvalue()), expected
-        )
-
-    def test_apply_pruning_failure_propagates(self):
-        argv = [
-            "publish-history.py",
-            "--package", PACKAGE,
-            "--fingerprint", self.fingerprint,
-            "--apply-pruning",
-            "--protected", FILE,
-        ]
-
-        output = io.StringIO()
-
-        with (
-            patch.object(sys, "argv", argv),
-            patch.dict(os.environ, {
-                "GH_TOKEN": "fixture-token",
-                "GH_REPO": "example/disposable",
-            }),
-            patch.object(
-                publisher, "prune_verified_history",
-                side_effect=ValueError("pruning failed"),
-            ),
-            contextlib.redirect_stdout(output),
-        ):
-            with self.assertRaisesRegex(
-                ValueError, "pruning failed"
-            ):
-                publisher.main()
-
-        self.assertEqual(output.getvalue(), "")
-
+    def test_standalone_mutation_modes_rejected_even_with_writer_token(self):
+        for mode, flags in (("--publish", []), ("--apply-pruning", ["--protected", FILE])):
+            with self.subTest(mode=mode):
+                self.assertIn(f"unrecognized arguments: {mode}", self.assert_cli_rejected([mode, *flags]))
 
     def test_pruning_cli_returns_verified_plan(self):
         argv = [
@@ -1687,7 +1597,7 @@ class PruningTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, "snapshot changed"
             ):
-                publisher.persist_pruning_journal(journal)
+                publisher.persist_pruning_journal(journal, before_mutation=lambda: None)
 
         command.assert_not_called()
 
@@ -1709,7 +1619,7 @@ class PruningTransactionTests(unittest.TestCase):
             ),
         ):
             with self.assertRaisesRegex(ValueError, "Unconfirmed journal upload"):
-                publisher.persist_pruning_journal(journal)
+                publisher.persist_pruning_journal(journal, before_mutation=lambda: None)
 
         load.assert_not_called()
 
@@ -1734,7 +1644,7 @@ class PruningTransactionTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, "journal missing"
             ):
-                publisher.persist_pruning_journal(journal)
+                publisher.persist_pruning_journal(journal, before_mutation=lambda: None)
 
 
     def execute_remote(
@@ -1835,7 +1745,7 @@ class PruningTransactionTests(unittest.TestCase):
             ),
         ):
             return publisher.execute_pruning_transaction(
-                remote["release"]
+                remote["release"], before_mutation=lambda: None,
             )
 
     def test_executor_deletes_only_authorized_assets(self):
@@ -1971,7 +1881,7 @@ class PruningTransactionTests(unittest.TestCase):
             patch.object(publisher, "run") as command,
         ):
             result = publisher.execute_pruning_transaction(
-                self.snapshot["release"]
+                self.snapshot["release"], before_mutation=lambda: None,
             )
 
         self.assertEqual(result["state"], "no_transaction")
@@ -2008,7 +1918,10 @@ class PruningTransactionTests(unittest.TestCase):
 
             return self.plan
 
-        def persist(candidate):
+        guard = lambda: None
+
+        def persist(candidate, *, before_mutation):
+            self.assertIs(before_mutation, guard)
             calls.append("persist")
             self.assertEqual(candidate, journal)
 
@@ -2020,7 +1933,8 @@ class PruningTransactionTests(unittest.TestCase):
                 "state": {"state": "prepared"},
             }
 
-        def execute(release, expected=None):
+        def execute(release, expected=None, *, before_mutation):
+            self.assertIs(before_mutation, guard)
             self.assertEqual(release, self.snapshot["release"])
 
             self.assertEqual(
@@ -2076,7 +1990,7 @@ class PruningTransactionTests(unittest.TestCase):
             )
 
             return publisher.prune_verified_history(
-                PACKAGE, "A" * 40, FILE
+                PACKAGE, "A" * 40, FILE, before_mutation=guard,
             )
 
     def test_publish_pruning_refuses_journal_without_exact_preserved_pair(self):
@@ -2093,7 +2007,9 @@ class PruningTransactionTests(unittest.TestCase):
                 patch.object(publisher, "execute_pruning_transaction") as execute,
             ):
                 with self.assertRaisesRegex(ValueError, "protect the exact newly archived pair"):
-                    publisher.prune_verified_history(PACKAGE, "A" * 40, FILE, preserved=preserved)
+                    publisher.prune_verified_history(
+                        PACKAGE, "A" * 40, FILE, preserved=preserved, before_mutation=lambda: None,
+                    )
                 execute.assert_not_called()
 
     def test_orchestration_persists_before_execution(self):
@@ -2212,7 +2128,7 @@ class PruningTransactionTests(unittest.TestCase):
             ):
                 publisher.execute_pruning_transaction(
                     self.snapshot["release"],
-                    expected=authorized,
+                    expected=authorized, before_mutation=lambda: None,
                 )
 
         command.assert_not_called()
@@ -2244,7 +2160,7 @@ class PruningTransactionTests(unittest.TestCase):
             ):
                 publisher.execute_pruning_transaction(
                     self.snapshot["release"],
-                    expected=authorized,
+                    expected=authorized, before_mutation=lambda: None,
                 )
 
         command.assert_not_called()
@@ -2268,7 +2184,7 @@ class PruningTransactionTests(unittest.TestCase):
             ):
                 publisher.execute_pruning_transaction(
                     self.snapshot["release"],
-                    expected=authorized,
+                    expected=authorized, before_mutation=lambda: None,
                 )
 
         command.assert_not_called()

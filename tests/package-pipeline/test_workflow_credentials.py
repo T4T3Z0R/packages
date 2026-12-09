@@ -288,6 +288,7 @@ WRITERS.update({
         "issues": "write",
     },
     ("maintain-package-history.yml", "recover"): {
+        "actions": "read",
         "contents": "write",
     },
     ("package-validation-controller.yml", "dispatch-release-approval"): {
@@ -365,8 +366,8 @@ def expected_guard(identity):
             ("create-package-candidate-review.yml", "create-review"):
                 None,
             ("maintain-package-history.yml", "recover"):
-                "inputs.mode == 'recover' && "
-                "github.ref == 'refs/heads/main'",
+                "github.event_name == 'workflow_dispatch' && "
+                "inputs.mode == 'recover'",
             ("package-validation-controller.yml", "dispatch-release-approval"):
                 "github.event_name == 'push' && "
                 "github.ref == 'refs/heads/main' && "

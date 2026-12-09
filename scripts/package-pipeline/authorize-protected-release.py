@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from github_candidate_issues import issue_history
-from github_validation_history import github_api, run_attempt_evidence
+from github_validation_history import github_api
 from live_publication import (
     AUTHORITY_ENV, anchored_prepared, binding, prepare as prepare_live, prepared_bytes,
     recheck as recheck_live,
@@ -25,17 +25,20 @@ from merged_selection_validation import (
     verify_selection_link,
 )
 from package_fingerprint import fingerprint, git
-from package_release_contract import VALIDATION_JOBS, output_contract, workflow_file
+from package_release_contract import (
+    PUBLISHER_JOBS, VALIDATION_JOBS, output_contract, workflow_file,
+)
 from package_transport import (
     directory, load_verified_manifest, positive_identity, transfer,
     transport_prefix, unique_object, verify_artifact_ids,
 )
+from protected_workflow import (
+    REPO, REPOSITORY_ID, object_matches, read_main, require_job,
+    verify_execution as verify_workflow_execution,
+)
 from release_approval_policy import REPOSITORY, verify_admission
 from select_package_validation import changed_paths
 
-REPO = f"repos/{REPOSITORY}"
-# Stable repository identity recorded in W01 Actions artifact evidence.
-REPOSITORY_ID = 1345506543
 MANIFEST = "arch/packages/manifest.json"
 RETENTION = "arch/packages/retention.json"
 SIGNING_KEY = "arch/keys/t4t3z0r-package-signing.asc"
@@ -46,60 +49,24 @@ SOURCE_FIELDS = (
 )
 
 
-def object_matches(record, expected):
-    return isinstance(record, dict) and all(
-        field in record and type(record[field]) is type(value)
-        and record[field] == value for field, value in expected.items()
-    )
-
-
 def verify_execution(root, api, env, package):
-    workflow = f".github/workflows/{workflow_file(package)}"
-    require(object_matches(dict(env), {
-        "GITHUB_REPOSITORY": REPOSITORY, "GH_REPO": REPOSITORY,
-        "GITHUB_REPOSITORY_ID": str(REPOSITORY_ID),
-        "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_WORKFLOW_REF": f"{REPOSITORY}/{workflow}@refs/heads/main",
-        "GITHUB_JOB": "publish", "RELEASE_TAG": "arch-repo",
-    }), "Unexpected protected publisher context")
-    revision = env.get("GITHUB_SHA", "")
-    require(SHA.fullmatch(revision) and env.get("GITHUB_WORKFLOW_SHA") == revision
-            and git(root, "rev-parse", "HEAD") == revision,
-            "Publisher checkout or workflow revision mismatch")
-    run_id = int(positive_identity(env.get("GITHUB_RUN_ID")))
-    attempt = int(positive_identity(env.get("GITHUB_RUN_ATTEMPT")))
+    require(object_matches(dict(env), {"RELEASE_TAG": "arch-repo"}),
+            "Unexpected protected publisher context")
     producer = int(positive_identity(env.get("TRANSPORT_ATTEMPT")))
-    # Review history is scoped to the run, with no attempt attribution.
-    require(attempt == producer == 1,
+    require(producer == 1,
             "Protected publication requires a first attempt and its own producer")
-    registered = api(f"{REPO}/actions/workflows/{workflow_file(package)}")
-    require(isinstance(registered, dict) and registered.get("path") == workflow
-            and type(registered.get("id")) is int and registered["id"] > 0,
-            "Publisher workflow registration mismatch")
-    run, jobs = run_attempt_evidence(api, REPOSITORY, run_id, attempt)
-    require(object_matches(run, {
-        "id": run_id, "run_attempt": attempt, "workflow_id": registered["id"],
-        "head_sha": revision, "head_branch": "main", "event": "workflow_dispatch",
-        "status": "in_progress",
-    }), "Publisher run, workflow or attempt mismatch")
-    for field in ("repository", "head_repository"):
-        require(object_matches(run.get(field), {
-            "id": REPOSITORY_ID, "full_name": REPOSITORY,
-        }), "Publisher run repository mismatch")
+    revision, run_id, _, jobs = verify_workflow_execution(
+        root, api, env, workflow_file(package), "publish",
+    )
 
     for name, matches, status, conclusion in (
         ("producer", [j for j in jobs if j.get("name") == VALIDATION_JOBS[package]],
          "completed", "success"),
-        ("publisher", [j for j in jobs if isinstance(j.get("name"), str)
-                       and j["name"].startswith("Sign and publish approved ")],
+        ("publisher", [j for j in jobs if j.get("name") == PUBLISHER_JOBS[package]],
          "in_progress", None),
     ):
-        require(len(matches) == 1 and object_matches(matches[0], {
-            "run_id": run_id, "head_sha": revision,
-            "status": status, "conclusion": conclusion,
-        }) and ("run_attempt" not in matches[0]
-                or object_matches(matches[0], {"run_attempt": attempt})),
-            f"Missing successful producer or active protected job: {name}")
+        require_job(matches, run_id, revision, status, conclusion,
+                    f"Missing successful producer or active protected job: {name}")
     return revision, run_id, producer
 
 
@@ -305,14 +272,6 @@ def accept_selection(root, api, current, package, source, origin, before, inputs
             "Explicit acceptance merge belongs to another repository")
     return {"mode": "explicit", "issue": expected["candidate_issue"],
             "approval_event": expected["approval_event"], "merge": revision}
-
-
-def read_main(api):
-    branch = api(f"{REPO}/branches/main")
-    sha = branch["commit"]["sha"]
-    require(branch.get("name") == "main" and isinstance(sha, str)
-            and SHA.fullmatch(sha), "Missing current main revision")
-    return sha
 
 
 def fetch_main(root, revision):

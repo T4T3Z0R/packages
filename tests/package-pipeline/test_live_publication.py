@@ -278,6 +278,17 @@ class LiveFixtureTests(unittest.TestCase):
                          inspect=lambda *_: family(newer), compare=lambda *_: 1)
         self.assertFalse((self.stage / "state.json").exists())
 
+    def test_rolling_resume_and_rollback_modes_cannot_create_ordinary_signing_authority(self):
+        for operation in ("resume", "rollback", "historical-recovery"):
+            with self.subTest(operation=operation):
+                self.stage.rmdir()
+                auth = {**self.auth, "operation": operation}
+                with self.assertRaisesRegex(ValueError, "Unsupported publication operation"):
+                    live.prepare(self.root, auth, lambda: auth, read=lambda: self.snapshot,
+                                 collect_live=lambda *_a, **_kw: (self.snapshot, family(self.old)),
+                                 inspect=lambda *_: family(self.new))
+                self.assertFalse((self.stage / "state.json").exists())
+
     def test_later_remote_change_stops_shared_publisher_before_any_release_call(self):
         self.stage.rmdir()
         live.prepare(self.root, self.auth, lambda: self.auth, read=lambda: self.snapshot,

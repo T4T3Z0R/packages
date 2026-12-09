@@ -43,11 +43,13 @@ jobs:
         run: python scripts/package-pipeline/maintain-history.py
 
   recover:
-    if: ${{ github.repository == 'T4T3Z0R/packages' && github.ref == 'refs/heads/main' && (inputs.mode == 'recover' && github.ref == 'refs/heads/main') }}
+    name: Recover historical pruning journals
+    if: ${{ github.repository == 'T4T3Z0R/packages' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.mode == 'recover') }}
     runs-on: ubuntu-latest
     environment:
       name: arch-repo-publish
     permissions:
+      actions: read
       contents: write
     concurrency:
       group: arch-repo-publish
@@ -68,4 +70,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: python scripts/package-pipeline/maintain-history.py --recover
+          HISTORICAL_MAINTENANCE_MODE: ${{ inputs.mode }}
+        run: python -I -B scripts/package-pipeline/maintain-history.py --recover

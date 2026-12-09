@@ -78,6 +78,41 @@ the last observation and the API operation on either release despite workflow
 serialization. The executor stops on ambiguous responses or observations and
 leaves observed remote assets in place for reconciliation.
 
+## Protected historical maintenance
+
+The inspect job reads historical inventories and pending journals with
+`contents: read`. The recover job uses `contents: write` for exact historical
+asset deletions and `actions: read` for registered workflow, run attempt, job
+and deployment review evidence. Both jobs declare the shared
+`arch-repo-publish` concurrency group, `cancel-in-progress: false` and
+`queue: max`. The runtime gate verifies the protected environment and owner
+review. Actual GitHub serialization and protection enforcement require
+service qualification.
+
+Recovery admits only the exact registered maintenance workflow, its named
+active recovery job on attempt one, and a `recover` dispatch on production
+`main`. The checkout and workflow must match the active run revision. The
+approved revision must equal current `main` on both sides of the deployment
+review check. Historical recovery has no candidate fingerprint contract, so an
+unrelated commit also invalidates its approval for execution. Ordinary
+publication continues to compare applicable fingerprints.
+
+Recovery uses the retention policy from that exact revision. Each deletion,
+including journal removal, refreshes the same run, job, environment and owner
+approval and rechecks retention before validating the exact journal and its
+expected progress. The existing journal supplies the complete historical
+release and asset identities. History without a journal remains read-only,
+including history above its retention limit. Package-specific inspection
+failures remain diagnosable. An admission failure or an unconfirmed recovery
+operation stops further mutations across the maintenance run. A later
+authorized run must reconcile the observed state with the exact journal.
+
+The standalone `publish-history.py` command supports read-only archival
+verification and pruning plans. The shared publisher supplies explicit
+authorization guards for archive upload, compatible journal recovery and
+post-publication pruning. Protected historical maintenance supplies its own
+guard for existing historical pruning journals.
+
 ## W03 integration
 
 W03 must bind a durable transaction identity and operation mode to the protected

@@ -10,49 +10,63 @@ from dataclasses import dataclass
 class PackageContract:
     workflow: str
     validation_job: str
+    publisher_job: str
     recipe_style: str
 
 
 CONTRACTS = {
     "engrampa": PackageContract(
         "publish-engrampa.yml",
-        "Build and validate unsigned Engrampa", "fixed"),
+        "Build and validate unsigned Engrampa",
+        "Sign and publish approved Engrampa package(s)", "fixed"),
     "mousepad": PackageContract(
         "publish-mousepad.yml",
-        "Build and validate unsigned Mousepad", "fixed"),
+        "Build and validate unsigned Mousepad",
+        "Sign and publish approved Mousepad package(s)", "fixed"),
     "thunar": PackageContract(
         "publish-thunar.yml",
-        "Build and validate unsigned Thunar", "fixed"),
+        "Build and validate unsigned Thunar",
+        "Sign and publish approved Thunar package(s)", "fixed"),
     "broot": PackageContract(
         "publish-broot.yml",
-        "Build and validate unsigned Broot", "fixed"),
+        "Build and validate unsigned Broot",
+        "Sign and publish approved Broot package(s)", "fixed"),
     "yazi": PackageContract(
         "publish-yazi.yml",
-        "Build and validate unsigned Yazi", "fixed"),
+        "Build and validate unsigned Yazi",
+        "Sign and publish approved Yazi package(s)", "fixed"),
     "gameshell": PackageContract(
         "publish-gameshell.yml",
-        "Validate unsigned candidate", "generated"),
+        "Validate unsigned candidate",
+        "Sign and publish approved candidate", "generated"),
     "ghostty": PackageContract(
         "publish-ghostty.yml",
-        "Build and validate unsigned Ghostty split packages", "fixed"),
+        "Build and validate unsigned Ghostty split packages",
+        "Sign and publish approved Ghostty split packages", "fixed"),
     "keepassxc": PackageContract(
         "publish-keepassxc.yml",
-        "Build and validate unsigned KeePassXC", "fixed"),
+        "Build and validate unsigned KeePassXC",
+        "Sign and publish approved KeePassXC package(s)", "fixed"),
     "moonlight-qt": PackageContract(
         "publish-moonlight-qt.yml",
-        "Build and validate unsigned Moonlight Qt", "fixed"),
+        "Build and validate unsigned Moonlight Qt",
+        "Sign and publish approved Moonlight Qt package(s)", "fixed"),
     "noctalia-custom": PackageContract(
         "publish-noctalia-custom.yml",
-        "Validate unsigned candidate", "generated"),
+        "Validate unsigned candidate",
+        "Sign and publish approved candidate", "generated"),
     "noctalia-greeter-t4t3z0r": PackageContract(
         "publish-noctalia-greeter.yml",
-        "Validate unsigned candidate", "generated"),
+        "Validate unsigned candidate",
+        "Sign and publish approved candidate", "generated"),
     "syncthing": PackageContract(
         "publish-syncthing.yml",
-        "Build and validate unsigned Syncthing", "fixed"),
+        "Build and validate unsigned Syncthing",
+        "Sign and publish approved Syncthing package(s)", "fixed"),
     "wezterm": PackageContract(
         "publish-wezterm.yml",
-        "Build and validate unsigned WezTerm pair", "fixed"),
+        "Build and validate unsigned WezTerm pair",
+        "Sign and publish approved WezTerm pair", "fixed"),
 }
 
 SUPPORTED = tuple(CONTRACTS)
@@ -64,6 +78,11 @@ TEMPLATE_PACKAGES = frozenset(
 
 VALIDATION_JOBS = {
     name: spec.validation_job
+    for name, spec in CONTRACTS.items()
+}
+
+PUBLISHER_JOBS = {
+    name: spec.publisher_job
     for name, spec in CONTRACTS.items()
 }
 

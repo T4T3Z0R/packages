@@ -232,6 +232,42 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(receipt["historical"]["release_id"], 200)
         self.assertEqual(set(receipt["historical"]["assets"]), set(pair["assets"]))
 
+    def test_newer_publication_blocks_an_older_approved_candidate_before_signing(self):
+        older = package("broot", "1.5-1")
+        candidate = {older["name"]: older}
+        authority = {**self.auth, "run": self.auth["run"] - 1,
+                     "files": [{"filename": older["filename"]}]}
+        self.assertEqual(live.eligible("broot", self.state["live"], candidate, explicit=True),
+                         {"broot": self.state["live"]["broot"]})
+        self.assert_success()
+        completed = self.results()
+        rolling = completed["release"][live.TAG]
+        snapshot = {**self.snapshot, "release_id": rolling["id"],
+                    "assets": {name: record for name, (record, _) in rolling["assets"].items()}}
+        successor = live.package_index([
+            *self.state["candidates"].values(), self.state["live"]["yazi"],
+        ])
+
+        def download(name, record, destination):
+            self.assertEqual(record, snapshot["assets"][name])
+            (destination / name).write_bytes((self.output / name).read_bytes())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            key = checkout / "arch/keys" / live.KEY
+            key.parent.mkdir(parents=True)
+            key.write_bytes(self.key)
+
+            def collect(root, stage, *, read):
+                return live.collect(root, stage, read=read, download=download,
+                                    verify=lambda _: list(successor.values()))
+
+            with self.assertRaisesRegex(ValueError, "requires advancement: broot 1.5-1 <= 2.0-1"):
+                live.prepare(checkout, authority, lambda: authority, read=lambda: snapshot,
+                             collect_live=collect, inspect=lambda *_: candidate)
+            self.assertFalse((checkout / live.STAGING / "state.json").exists())
+        self.assertEqual(self.operations(), completed["operations"])
+
     def test_batch_upload_order(self):
         self.configure(family="wezterm", old_names=("wezterm", "wezterm-debug"),
                        new_names=("wezterm", "wezterm-debug"))
@@ -366,10 +402,14 @@ class PublicationTests(unittest.TestCase):
                 self.configure()
                 offset = 14
                 spec = [mutation, "arch-history-broot"]
+                old = self.old["broot"]
                 if mutation != "replace-release":
-                    spec.append(self.old["broot"])
+                    spec.append(old + ".sig" if mutation == "drop" else old)
                 self.config[f"after-{offset}"] = [spec]
                 self.assert_stopped(operations=self.exact_operations()[:offset])
+                rolling = self.results()["release"][live.TAG]["assets"]
+                for name in (old, old + ".sig"):
+                    self.assertEqual(rolling[name][0], self.snapshot["assets"][name])
 
     def test_predecessor_release_id_and_unexpected_live_assets(self):
         for change in (["replace-release", live.TAG],

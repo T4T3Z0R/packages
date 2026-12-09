@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from exact_release_assets import ReleaseAssets, file_content
+from exact_release_assets import ReleaseAssets
 from live_publication import check_snapshot, download_asset, verify_file
 from native_package_version import HISTORICAL_VERSION
 from release_asset_snapshot import read_snapshot
@@ -615,8 +615,11 @@ def load_pruning_journal(release):
     }
 
 
-def persist_pruning_journal(journal, *, before_mutation=None):
+def persist_pruning_journal(journal, *, before_mutation):
     """Persist authorization before permitting deletion."""
+
+    if not callable(before_mutation):
+        raise ValueError("Historical mutation requires an authorization guard")
 
     snapshot = journal["snapshot"]
     release = snapshot["release"]
@@ -643,7 +646,7 @@ def persist_pruning_journal(journal, *, before_mutation=None):
         transition = ReleaseAssets(lambda: history_snapshot(release), snapshot)
         transition.add(
             path, {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
-            before_mutation=before_mutation if before_mutation is not None else lambda: None,
+            before_mutation=before_mutation,
         )
 
     persisted = load_pruning_journal(release)
@@ -686,8 +689,11 @@ def current_retention_count(package):
     return retain
 
 
-def execute_pruning_transaction(release, expected=None, *, before_mutation=None):
+def execute_pruning_transaction(release, expected=None, *, before_mutation):
     """Resume a persisted transaction without expanding its scope."""
+
+    if not callable(before_mutation):
+        raise ValueError("Historical mutation requires an authorization guard")
 
     persisted = load_pruning_journal(release)
 
@@ -734,8 +740,7 @@ def execute_pruning_transaction(release, expected=None, *, before_mutation=None)
 
     while state["remaining"]:
         validate_policy()
-        if before_mutation is not None:
-            before_mutation()
+        before_mutation()
 
         current = reload_transaction()
 
@@ -761,8 +766,7 @@ def execute_pruning_transaction(release, expected=None, *, before_mutation=None)
         state = next_state
 
     validate_policy()
-    if before_mutation is not None:
-        before_mutation()
+    before_mutation()
 
     final = reload_transaction()
 
@@ -800,8 +804,11 @@ def protects_archive(journal, preserved, required_names):
     )
 
 
-def prune_verified_history(package, fingerprint, protected, *, preserved=None, **guard):
+def prune_verified_history(package, fingerprint, protected, *, before_mutation, preserved=None):
     """Recover an existing transaction or authorize one new transaction."""
+
+    if not callable(before_mutation):
+        raise ValueError("Historical mutation requires an authorization guard")
 
     if not re.fullmatch(r"[a-z][a-z0-9-]*", package):
         raise ValueError("Invalid package identity")
@@ -820,7 +827,7 @@ def prune_verified_history(package, fingerprint, protected, *, preserved=None, *
     if existing is not None:
         require_protected(existing["journal"])
         result = execute_pruning_transaction(
-            release, expected=existing, **guard
+            release, expected=existing, before_mutation=before_mutation,
         )
 
         if result["state"] != "complete":
@@ -857,7 +864,7 @@ def prune_verified_history(package, fingerprint, protected, *, preserved=None, *
             "recovered": False,
         }
 
-    persisted = persist_pruning_journal(journal, **guard)
+    persisted = persist_pruning_journal(journal, before_mutation=before_mutation)
 
     if (
         persisted["journal"] != journal
@@ -866,7 +873,7 @@ def prune_verified_history(package, fingerprint, protected, *, preserved=None, *
         raise ValueError("Transaction persistence not confirmed")
 
     result = execute_pruning_transaction(
-        release, expected=persisted, **guard
+        release, expected=persisted, before_mutation=before_mutation,
     )
 
     if result["state"] != "complete":
@@ -952,6 +959,9 @@ def read_preserved_pair(package, filename, original, fingerprint, *, verify_byte
 def archive_pair(package, filename, original, fingerprint, staging, *, repository,
                  rolling_release_id=None, before_mutation):
     """Preserve an already authorized pair, safely completing a partial archive."""
+    if not callable(before_mutation):
+        raise ValueError("Historical mutation requires an authorization guard")
+
     tag = "arch-history-" + package
     read = lambda: history_snapshot(tag)
     current = read()
@@ -995,10 +1005,7 @@ def main():
     parser.add_argument("--fingerprint", required=True)
     parser.add_argument("--staging", type=Path,
                         default=Path("archive-output"))
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--publish", action="store_true")
-    modes.add_argument("--plan-pruning", action="store_true")
-    modes.add_argument("--apply-pruning", action="store_true")
+    parser.add_argument("--plan-pruning", action="store_true")
     parser.add_argument("--protected")
     args = parser.parse_args()
 
@@ -1013,24 +1020,8 @@ def main():
         ), indent=2))
         return
 
-    if args.apply_pruning:
-        if not args.protected:
-            parser.error("--apply-pruning requires --protected")
-
-        if not os.environ.get("GH_TOKEN") or not os.environ.get("GH_REPO"):
-            raise ValueError("GH_TOKEN and GH_REPO are required")
-
-        print(json.dumps(prune_verified_history(
-            args.package,
-            args.fingerprint,
-            args.protected,
-        ), indent=2))
-        return
-
     if args.protected:
-        parser.error(
-            "--protected requires --plan-pruning or --apply-pruning"
-        )
+        parser.error("--protected requires --plan-pruning")
 
     verified = json.loads(run(
         sys.executable, str(PREFLIGHT),
@@ -1046,35 +1037,12 @@ def main():
         }, indent=2))
         return
 
-    release = verified["history_release"]
-    filenames = [verified["file"], verified["signature"]]
-    local = {name: args.staging.resolve() / name
-             for name in filenames}
-
-    if not args.publish:
-        print(json.dumps({
-            "archive_required": True,
-            "release": release,
-            "assets": filenames,
-            "published": False,
-            "dry_run": True
-        }, indent=2))
-        return
-
-    if not os.environ.get("GH_TOKEN") or not os.environ.get("GH_REPO"):
-        raise ValueError("GH_TOKEN and GH_REPO are required")
-
-    original = {name: file_content(local[name])[0] for name in filenames}
-    archive_pair(args.package, filenames[0], original, args.fingerprint,
-                 args.staging.resolve(), repository=os.environ["GH_REPO"],
-                 before_mutation=lambda: None)
-
     print(json.dumps({
         "archive_required": True,
-        "release": release,
-        "assets": filenames,
-        "published": True,
-        "verified": True
+        "release": verified["history_release"],
+        "assets": [verified["file"], verified["signature"]],
+        "published": False,
+        "dry_run": True,
     }, indent=2))
 
 
