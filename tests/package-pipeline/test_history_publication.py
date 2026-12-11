@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from publication_fixture import API, live, remote_asset
+from publication_fixture import API, asset, live, remote_asset
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/package-pipeline/publish-history.py"
