@@ -55,19 +55,17 @@ def verify_execution(root, api, env, package):
     producer = int(positive_identity(env.get("TRANSPORT_ATTEMPT")))
     require(producer == 1,
             "Protected publication requires a first attempt and its own producer")
-    revision, run_id, _, jobs = verify_workflow_execution(
+    revision, run_id, workflow_id, jobs = verify_workflow_execution(
         root, api, env, workflow_file(package), "publish",
     )
 
-    for name, matches, status, conclusion in (
-        ("producer", [j for j in jobs if j.get("name") == VALIDATION_JOBS[package]],
-         "completed", "success"),
-        ("publisher", [j for j in jobs if j.get("name") == PUBLISHER_JOBS[package]],
-         "in_progress", None),
-    ):
-        require_job(matches, run_id, revision, status, conclusion,
-                    f"Missing successful producer or active protected job: {name}")
-    return revision, run_id, producer
+    require_job([job for job in jobs if job.get("name") == VALIDATION_JOBS[package]],
+                run_id, revision, "completed", "success",
+                "Missing successful producer or active protected job: producer")
+    publisher_job = require_job([job for job in jobs if job.get("name") == PUBLISHER_JOBS[package]],
+                                run_id, revision, "in_progress", None,
+                                "Missing successful producer or active protected job: publisher")
+    return revision, run_id, producer, workflow_id, publisher_job
 
 
 def verify_artifacts(api, env, package, revision, run, producer, direct, staged):
@@ -294,7 +292,7 @@ def fetch_main(root, revision):
 
 def authorize(root, api, env, direct, staged, sync=fetch_main):
     package = env.get("PACKAGE_NAME")
-    revision, run, producer = verify_execution(root, api, env, package)
+    revision, run, producer, workflow_id, job_id = verify_execution(root, api, env, package)
     signer = env.get("SIGNING_SUBKEY", "").upper()
     require(re.fullmatch(r"[0-9A-F]{40}", signer), "Full signing fingerprint required")
     manifest, ids = verify_artifacts(api, env, package, revision, run, producer,
@@ -324,6 +322,7 @@ def authorize(root, api, env, direct, staged, sync=fetch_main):
             return {
                 "operation": "ordinary", "repository": REPOSITORY,
                 "workflow": workflow_file(package),
+                "workflow_id": workflow_id, "job_id": job_id,
                 "package": package, "source": source, "main": current,
                 "revision": revision, "fingerprint": inputs[0],
                 "policy_fingerprint": inputs[1], "acceptance": acceptance,

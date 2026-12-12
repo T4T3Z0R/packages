@@ -11,8 +11,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from publication_fixture import API, live, remote_asset
+from publication_fixture import API, RECOVERY_ID, RECOVERY_TAG, live, remote_asset
 from protected_workflow import REPO, REPOSITORY_ID
+from publication_recovery import RecoveryStore
 from test_release_approval_policy import BRANCHES, ENV
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -110,6 +111,7 @@ class MaintenanceTests(unittest.TestCase):
             if pending and recover:
                 execute.assert_called_once_with(
                     RELEASE, expected=self.journal, before_mutation=allow_fixture_recovery,
+                    recovery_guard=None,
                 )
             else:
                 execute.assert_not_called()
@@ -351,10 +353,18 @@ class HistoricalAdmissionTests(unittest.TestCase):
             APPROVALS: [{"state": "approved", "user": {"login": "T4T3Z0R"},
                          "environments": [{"id": 81, "name": "arch-repo-publish"}]}],
         }
-        self.remote = API(self.root, {"release": {}})
+        self.reset_remote()
+        self.recovery = RecoveryStore(live.REPOSITORY, REPOSITORY_ID, RECOVERY_ID,
+                                      run=lambda *args: self.remote.get(args))
         self.releases_read = []
         self.requests = []
         self.before_api = lambda _: None
+
+    def reset_remote(self):
+        self.remote = API(self.root, {
+            "repository": {"id": REPOSITORY_ID, "full_name": live.REPOSITORY},
+            "release": {RECOVERY_TAG: {"id": RECOVERY_ID, "assets": {}}},
+        })
 
     def git(self, *args):
         return maintenance.git(self.root, "-c", "user.name=Fixture",
@@ -433,6 +443,7 @@ class HistoricalAdmissionTests(unittest.TestCase):
                          side_effect=lambda package: maintenance.configured_packages()[package]),
             patch.object(publisher, "run", side_effect=self.command),
             patch.object(publisher, "download_asset", side_effect=self.download),
+            patch.object(maintenance, "RecoveryStore", return_value=self.recovery),
             patch.object(publisher, "archive_pair") as archive,
             patch.object(publisher, "prune_verified_history") as prune,
             patch.object(publisher, "persist_pruning_journal") as persist,
@@ -446,6 +457,38 @@ class HistoricalAdmissionTests(unittest.TestCase):
                 archive.assert_not_called()
                 prune.assert_not_called()
                 persist.assert_not_called()
+
+    def test_recovery_conflict_protects_all_previously_journaled_deletions(self):
+        self.add_history(PACKAGE, 300, completed=1)
+        self.add_history("wezterm", 301)
+        self.remote.releases[RECOVERY_TAG]["assets"]["unexpected.json"] = remote_asset(b"conflict", 999)
+        before = copy.deepcopy(self.remote.releases)
+        result = self.run_maintenance()
+        self.assertFalse(result["success"])
+        self.assertEqual([item["package"] for item in result["results"]], [PACKAGE])
+        self.assertEqual(self.remote.operations, [])
+        self.assertEqual(self.remote.releases, before)
+
+    def test_recovery_conflict_observed_between_historical_deletions_stops_next_delete(self):
+        expected = self.add_history(PACKAGE, 300)
+        self.remote.config["after-1"] = [["insert", RECOVERY_TAG, "unexpected.json"]]
+        result = self.run_maintenance()
+        self.assertFalse(result["success"])
+        self.assertEqual(self.remote.operations, expected[:1])
+        remaining = self.remote.releases[expected[0][1]]["assets"]
+        self.assertNotIn(expected[0][2], remaining)
+        self.assertIn(expected[1][2], remaining)
+        self.assertIn(publisher.JOURNAL_NAME, remaining)
+
+    def test_protected_maintenance_binds_one_idle_inventory_across_journals(self):
+        expected = self.add_history(PACKAGE, 300) + self.add_history("wezterm", 301)
+        with patch.object(self.recovery, "require_idle", wraps=self.recovery.require_idle) as admit:
+            report = self.run_maintenance()
+        self.assertTrue(report["success"])
+        admit.assert_called_once_with()
+        self.assertEqual(self.remote.operations, expected)
+        self.assertEqual(self.requests.count(APPROVALS), 1 + len(expected))
+        self.assertEqual(sum(count for (tag, _), count in self.remote.got.items() if tag == RECOVERY_TAG), 9)
 
     def test_recovery_rejects_wrong_runner_context(self):
         for field, value in {
@@ -564,7 +607,7 @@ class HistoricalAdmissionTests(unittest.TestCase):
         ):
             for recover in (False, True):
                 with self.subTest(change=change, retain=retain, recover=recover):
-                    self.remote = API(self.root, {"release": {}})
+                    self.reset_remote()
                     self.releases_read.clear()
                     self.requests.clear()
                     self.add_history(PACKAGE, 300, versions=retain + 1, retain=retain)
@@ -590,7 +633,7 @@ class HistoricalAdmissionTests(unittest.TestCase):
     def test_recovery_stops_all_packages_on_admission_loss_at_each_delete(self):
         for completed in (0, 1, 2):
             with self.subTest(completed=completed), patch.dict(self.responses):
-                self.remote = API(self.root, {"release": {}})
+                self.reset_remote()
                 self.releases_read.clear()
                 expected = self.add_history(PACKAGE, 300)
                 self.add_history("wezterm", 301)
@@ -634,7 +677,7 @@ class HistoricalAdmissionTests(unittest.TestCase):
             (ENVIRONMENT, {"id": 82}),
         ):
             with self.subTest(endpoint=endpoint), patch.dict(self.responses):
-                self.remote = API(self.root, {"release": {}})
+                self.reset_remote()
                 self.requests.clear()
                 self.add_history(PACKAGE, 300)
                 self.add_history("wezterm", 301)

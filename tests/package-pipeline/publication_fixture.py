@@ -19,9 +19,14 @@ PIPELINE = Path(__file__).resolve().parents[2] / "scripts/package-pipeline"
 sys.path.insert(0, str(PIPELINE))
 
 import live_publication as live
+from package_release_contract import workflow_file
+from package_transport import encode_manifest, transport_prefix
 
 CONFIG = "fixture-publication.json"
 RESULTS = "fixture-operations.json"
+RECOVERY_TAG = "arch-publication-recovery"
+RECOVERY_ID = 90
+REPOSITORY_ID = 12345
 
 
 def asset(data, identity):
@@ -39,11 +44,29 @@ def document_api(record, name):
     return {**record, "name": name, "digest": "sha256:" + record["sha256"]}
 
 
+def authorization_evidence(auth, version):
+    """Supply the same bounded evidence shape as the W02 authorizer."""
+    family, run, attempt = auth["package"], str(auth["run"]), str(auth["execution_attempt"])
+    prefix = transport_prefix(family, run, attempt)
+    files = [{**record, "transport": f"{prefix}-{slot}.pkg.tar.zst"}
+             for slot, record in enumerate(auth["files"], 1)]
+    manifest = {"schema": 1, "family": family, "version": version, "run": run,
+                "attempt": attempt, "files": files}
+    return {**auth, "workflow": workflow_file(family), "workflow_id": 601, "job_id": 602,
+            "source": "a" * 40, "revision": "b" * 40, "fingerprint": "c" * 64,
+            "policy_fingerprint": "d" * 64, "environment_id": 603, "version": version,
+            "producer_attempt": int(attempt), "artifacts": [str(i + 100) for i in range(len(files) + 1)],
+            "files": files, "manifest_sha256": hashlib.sha256(encode_manifest(manifest)).hexdigest(),
+            "acceptance": {**auth["acceptance"], "issue": None, "approval_event": None,
+                           "merge": "e" * 40}}
+
+
 def setup_api(root, env, snapshot, original_bytes, candidates, *, history=(), native=False,
               auth_driver=None):
     config = {
         "snapshot": snapshot, "packages": list(candidates.values()), "read": {},
         "native": native, "auth_driver": auth_driver, "release": {
+            RECOVERY_TAG: {"id": RECOVERY_ID, "assets": {}},
             live.TAG: {"id": snapshot["release_id"], "assets": {
                 name: [record, base64.b64encode(original_bytes[name]).decode()]
                 for name, record in snapshot["assets"].items()
@@ -152,9 +175,17 @@ class API:
     def get(self, args):
         assert tuple(args[0:2]) == ("gh", "api"), args
         endpoint = args[-1]
+        if endpoint == f"repos/{live.REPOSITORY}":
+            return json.dumps(self.config.get("repository", {
+                "id": REPOSITORY_ID, "full_name": live.REPOSITORY,
+            }))
         assert endpoint.startswith(f"repos/{live.REPOSITORY}/"), endpoint
-        if "/releases/tags/" in endpoint:
+        direct = re.fullmatch(r".+/releases/([0-9]+)", endpoint)
+        if direct or "/releases/tags/" in endpoint:
             tag = endpoint.rsplit("/", 1)[1]
+            if direct:
+                tag = next((tag for tag, release in self.releases.items()
+                            if release["id"] == int(direct[1])), None)
             if tag not in self.releases:
                 raise OSError(f"Missing fixture release {tag}")
             observation = (tag, self.requests)
@@ -174,6 +205,8 @@ class API:
                 defect = self.config.get("inventory_defect")
                 if defect == "error":
                     raise OSError("inventory unavailable")
+                if defect == "invalid":
+                    return "[]"
                 if defect == "duplicate":
                     records.append(records[0])
                 if defect == "duplicate-id":
@@ -182,7 +215,7 @@ class API:
                     records.append({**records[0], "id": 99999})
                 if defect == "incomplete":
                     records.pop()
-            return json.dumps([records])
+            return json.dumps([records[i:i + 100] for i in range(0, len(records), 100)] or [[]])
         raise AssertionError(args)
 
     def download(self, args, output):
@@ -191,6 +224,8 @@ class API:
         identity = int(args[-1].rsplit("/", 1)[1])
         tag, name, (_, data) = self.find_asset(identity)
         self.downloads.append([tag, name, identity])
+        if name in self.config.get("inaccessible", ()):
+            raise OSError("asset unavailable")
         output.write(base64.b64decode(data))
 
     def connection(self, host, *, timeout):
@@ -254,11 +289,15 @@ class API:
 
 
 def drive(script):
+    from publication_recovery import RecoveryStore
+
     root = Path.cwd()
     config = json.loads((root / CONFIG).read_text())
     api = API(root, config)
     publisher = runpy.run_path(script)
     history = runpy.run_path(str(Path(script).with_name("publish-history.py")))
+    recovery = RecoveryStore(live.REPOSITORY, REPOSITORY_ID, RECOVERY_ID,
+                             run=lambda *args: api.get(args))
     checked_output, run = subprocess.check_output, subprocess.run
 
     def command(args, **kwargs):
@@ -318,15 +357,8 @@ def drive(script):
         api.apply("after-verifier")
         return config["packages"]
 
-    def prune(package, fingerprint, filename, *, before_mutation, preserved):
-        before_mutation()
-        assert preserved["assets"].keys() == {filename, filename + ".sig"}
-        assert [record for name, (record, _) in api.releases[live.TAG]["assets"].items()
-                if name in (filename, filename + ".sig")] == []
-        api.prunes.append(package)
-        if config.get("prune") == "error":
-            raise ValueError("fixture pruning failure")
-        return {"state": config.get("prune", "within_limit")}
+    def prune(*_args, **_kwargs):
+        raise AssertionError("Publication preparation must stop before independent pruning")
 
     history["prune_verified_history"] = prune
     history["retention_count"] = lambda name: config["retention"][name]
@@ -358,7 +390,7 @@ def drive(script):
               patch("subprocess.run", run_command),
               patch.dict(entry.__globals__, {
                   "publish": lambda root, env: publish(
-                      root, env, refresh=refresh, verify=verify, history=history,
+                      root, env, refresh=refresh, verify=verify, history=history, recovery=recovery,
                   )})):
             entry()
     finally:

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -10,7 +11,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from publication_fixture import CONFIG, RESULTS, asset, setup_api
+from publication_fixture import (
+    CONFIG, PIPELINE, RECOVERY_ID, RECOVERY_TAG, RESULTS, asset, authorization_evidence, setup_api,
+)
 import live_publication as live
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -353,7 +356,7 @@ class RepositoryIntegrationTests(unittest.TestCase):
             (self.root / "gh-mutation").exists()
         )
 
-    def prepare_native_publication(self, *, displaced):
+    def prepare_native_publication(self, *, displaced, verify_predecessor=False):
         for directory in (self.fixture, self.root / "package-output"):
             for path in directory.iterdir():
                 path.unlink()
@@ -374,9 +377,25 @@ class RepositoryIntegrationTests(unittest.TestCase):
         self.env["PACKAGE_FILE"] = candidate["filename"]
         self.prepare_isolated_signing_fixture()
 
+        if verify_predecessor:
+            self.fixture.chmod(0o700)
+            program = 'source "$1"; shift; generate_restricted_repository_databases t4t3z0r "$@"'
+            self.run_command([
+                "bash", "-ec", program, "_", str(PIPELINE / "restricted-candidate-inspection.sh"),
+                str(PIPELINE / "receive-repository-databases.py"),
+                *(item["filename"] for item in predecessor),
+            ], cwd=self.fixture, check=True)
+            for name in ("t4t3z0r.db", "t4t3z0r.files"):
+                path = self.fixture / name
+                self.run_command(["gpg", "--batch", "--yes", "--local-user", self.key + "!",
+                                  "--output", str(path) + ".sig", "--detach-sign", str(path)], check=True)
         original = {name: ("previous " + name).encode() for name in live.METADATA}
         original[live.KEY] = (self.root / "arch/keys" / live.KEY).read_bytes()
         original.update({path.name: path.read_bytes() for path in self.fixture.iterdir()})
+        original["SHA256SUMS"] = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(original.items())
+            if name != "SHA256SUMS"
+        ).encode()
         current = {"repository": live.REPOSITORY, "release": live.TAG, "release_id": 40,
                    "assets": {name: asset(data, i) for i, (name, data) in enumerate(original.items(), 1)}}
         candidate_path = self.root / "package-output" / candidate["filename"]
@@ -388,19 +407,32 @@ class RepositoryIntegrationTests(unittest.TestCase):
             "files": [{"filename": candidate_path.name, "size": candidate_path.stat().st_size,
                        "sha256": hashlib.sha256(candidate_path.read_bytes()).hexdigest()}],
         }
+        auth = authorization_evidence(auth, candidate["version"])
         self.env.update({"GITHUB_RUN_ID": "30", "GITHUB_RUN_ATTEMPT": "1",
                          "TRANSPORT_DIGEST": auth["manifest_sha256"]})
         previous = live.package_index(predecessor)
 
-        def collect_fixture(_root, stage, **_kwargs):
+        def collect_fixture(root, stage, *, read):
+            if verify_predecessor:
+                public_env = {key: value for key, value in self.env.items()
+                              if key not in ("ARCH_REPO_SIGNING_KEY", "ARCH_REPO_SIGNING_PASSPHRASE")}
+
+                def verify(assets):
+                    return json.loads(subprocess.check_output(
+                        ["bash", str(PIPELINE / "verify-live-repository.sh"), str(assets)],
+                        env=public_env, timeout=1800,
+                    ))
+
+                def download(name, _record, assets):
+                    (assets / name).write_bytes(original[name])
+
+                return live.collect(root, stage, read=read, download=download, verify=verify)
             assets = stage / "assets"
             assets.mkdir()
             for name, data in original.items():
                 (assets / name).write_bytes(data)
             return current, previous
 
-        # The signed-predecessor downloader has independent native tests.
-        # This test runs the real signing and successor checks on package bytes.
         live.prepare(self.root, auth, lambda: auth, read=lambda: current,
                      collect_live=collect_fixture, inspect=lambda *_: new)
         config = setup_api(self.root, self.env, current, original, {**previous, **new},
@@ -415,14 +447,27 @@ class RepositoryIntegrationTests(unittest.TestCase):
         published = self.run_command(["bash", str(script)])
         return published, json.loads((self.root / RESULTS).read_text())
 
-    def test_isolated_signing_and_publication(self):
-        self.prepare_native_publication(displaced=False)
+    def test_isolated_signing_and_durable_predecessor_preparation(self):
+        original_package = self.prepare_native_publication(displaced=True, verify_predecessor=True)
+        before = json.loads((self.root / CONFIG).read_text())["release"][live.TAG]
         published, report = self.publish_fixture()
-        self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
+        self.assertEqual(published.returncode, 1, published.stdout + published.stderr)
+        self.assertIn("rolling publication held for W03-C/D", published.stderr)
+        self.assertNotIn("successor_snapshot_sha256", published.stdout)
         self.assert_isolated_cleanup(published)
-        expected = {path.name for path in (self.root / "repo-output").iterdir()}
-        self.assertEqual(set(report["release"][live.TAG]["assets"]), expected)
-        self.assertEqual(report["operations"][-1], ["POST", live.TAG, "t4t3z0r.db", 40])
+        self.assertEqual(report["release"][live.TAG], before)
+        history = "arch-history-yazi"
+        self.assertEqual(report["operations"][:2], [["POST", history, name, 200]
+                         for name in (original_package, original_package + ".sig")])
+        recovery = report["release"][RECOVERY_TAG]["assets"]
+        self.assertEqual([operation[:2] for operation in report["operations"][2:]],
+                         [["POST", RECOVERY_TAG]] * 7)
+        self.assertTrue(all(operation[-1] == RECOVERY_ID for operation in report["operations"][2:]))
+        for name in live.METADATA_ORDER:
+            match, = [key for key in recovery if key.endswith("-" + name)]
+            record, data = recovery[match]
+            self.assertIn([RECOVERY_TAG, match, record["id"]], report["download_ids"])
+            self.assertEqual(base64.b64decode(data), base64.b64decode(before["assets"][name][1]))
         self.assertEqual(report["prunes"], [])
 
     def test_isolated_publication_failure_cleans_keyring(self):

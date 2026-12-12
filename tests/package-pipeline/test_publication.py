@@ -1,5 +1,6 @@
 """Use the shared public-key shell entry point against isolated release APIs."""
 
+import base64
 import copy
 import hashlib
 import json
@@ -11,10 +12,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from publication_fixture import CONFIG, PIPELINE, RESULTS, asset, remote_asset, setup_api
+from publication_fixture import (
+    CONFIG, PIPELINE, RECOVERY_ID, RECOVERY_TAG, REPOSITORY_ID, RESULTS, asset,
+    authorization_evidence, remote_asset, setup_api,
+)
 
 import live_publication as live
 from exact_release_assets import ReleaseAssets
+from publication_recovery import name_for, transaction_id
 
 PUBLISHER = PIPELINE / "publish-verified-repository.sh"
 
@@ -96,9 +101,17 @@ class PublicationTests(unittest.TestCase):
                 "files": [{"filename": name, **{k: v for k, v in asset(
                     signed_candidates[name], 1).items() if k in ("size", "sha256")}}
                           for name in self.new.values()]}
-        self.auth = auth
+        auth = self.auth = authorization_evidence(auth, "2.0-1")
+
+        def collect(_root, stage, **_kwargs):
+            assets = stage / "assets"
+            assets.mkdir()
+            for name, data in original.items():
+                (assets / name).write_bytes(data)
+            return self.snapshot, old
+
         live.prepare(self.root, auth, lambda: auth, read=lambda: self.snapshot,
-                     collect_live=lambda *_a, **_kw: (self.snapshot, old),
+                     collect_live=collect,
                      inspect=lambda *_: new, compare=lambda *_: int(bool(old_names)))
         self.state = live.prepared(self.root)
         key = self.root / "arch/keys" / live.KEY
@@ -205,32 +218,61 @@ class PublicationTests(unittest.TestCase):
                    for target in journal["delete"][completed:]]
         return journal, [*deletes, ["DELETE", tag, journal_name, 350]]
 
-    def assert_success(self, *, expected=None):
-        result = self.execute()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.operations(), expected if expected is not None else self.exact_operations())
-        self.assertEqual(self.results()["prunes"], list(self.old))
-        live_assets = self.results()["release"][live.TAG]["assets"]
-        self.assertEqual(set(live_assets), {path.name for path in self.output.iterdir()})
-        new_ids = set()
-        for name, (record, _) in live_assets.items():
-            if name == live.KEY or name.startswith("yazi-"):
-                self.assertEqual(record, self.snapshot["assets"][name])
-            else:
-                self.assertNotEqual(record, self.snapshot["assets"].get(name))
-                new_ids.add(record["id"])
-                self.assertIn([live.TAG, name, record["id"]], self.results()["download_ids"])
-        self.assertEqual(len(new_ids), len(live_assets) - 3)
-        self.assertEqual(self.results()["refreshes"].count("mutation"), 2)
-        return json.loads(result.stdout.splitlines()[-1])
+    def preparation_operations(self):
+        publisher = runpy.run_path(str(PIPELINE / "publish-repository.py"))
+        transition, _ = publisher["assemble_intent"](self.root, self.state, lambda _: self.config["packages"])
+        transaction = transaction_id({
+            "repository_id": REPOSITORY_ID,
+            "recovery": {"repository": live.REPOSITORY, "release": RECOVERY_TAG, "release_id": RECOVERY_ID},
+            "authorization": self.state["authorization"], "predecessor": self.state["snapshot"],
+            "packages": self.state["live"], "candidates": self.state["candidates"], "transition": transition,
+        })
+        names = ("preparing.json", *live.METADATA_ORDER, "prepared.json")
+        return [["POST", RECOVERY_TAG, name_for(transaction, name), RECOVERY_ID] for name in names]
+
+    def assert_prepared(self, *, archival=None):
+        preparation = self.preparation_operations()
+        archival = self.exact_operations()[:2 * len(self.old)] if archival is None else archival
+        rolling = copy.deepcopy(self.config["release"][live.TAG])
+        self.assert_stopped("rolling publication held for W03-C/D", [*archival, *preparation])
+        result = self.results()
+        self.assertEqual(result["release"][live.TAG], rolling)
+        recovery = result["release"][RECOVERY_TAG]["assets"]
+        for _, tag, name, _ in preparation:
+            record, data = recovery[name]
+            self.assertIn([tag, name, record["id"]], result["download_ids"])
+            if not name.endswith(".json"):
+                original = name.split("-", 2)[2]
+                self.assertEqual(base64.b64decode(data), self.original[original])
+        self.assertEqual(result["refreshes"].count("mutation"), 2)
+        preparing, prepared = (json.loads(base64.b64decode(recovery[preparation[i][2]][1])) for i in (0, -1))
+        intent = preparing["intent"]["transition"]
+        self.assertEqual(preparing["intent"]["predecessor"], self.snapshot)
+        expected = self.exact_operations()[2 * len(self.old):]
+        self.assertEqual([
+            ["DELETE", live.TAG, op["name"], op["original"]["id"]] if "original" in op
+            else ["POST", live.TAG, op["name"], self.snapshot["release_id"]]
+            for op in intent["operations"]
+        ], expected)
+        return prepared["archives"]
 
     def test_exact_single_replacement_and_metadata_order(self):
-        result = self.assert_success()
+        result = self.assert_prepared()
         pair = self.state["displacement"]["outputs"][0]["original"]
-        receipt = result["archive_evidence"]["broot"]
+        receipt = result["broot"]
         self.assertEqual(receipt["original_sha256"], live.digest_json(pair))
         self.assertEqual(receipt["historical"]["release_id"], 200)
         self.assertEqual(set(receipt["historical"]["assets"]), set(pair["assets"]))
+        downloads = [name for tag, name, _ in self.results()["download_ids"]
+                     if tag == "arch-history-broot"]
+        filename = pair["package"]["filename"]
+        # Individual upload confirmation, archival verification, final durable verification.
+        self.assertEqual(downloads, [filename, filename + ".sig"] * 3)
+
+    def test_archive_id_change_after_archival_blocks_first_recovery_upload(self):
+        self.config["refresh-4"] = [["replace", "arch-history-broot", self.old["broot"]]]
+        self.assert_stopped("Archived pair evidence does not match", self.exact_operations()[:2])
+        self.assertEqual(self.results()["release"][RECOVERY_TAG]["assets"], {})
 
     def test_newer_publication_blocks_an_older_approved_candidate_before_signing(self):
         older = package("broot", "1.5-1")
@@ -239,11 +281,14 @@ class PublicationTests(unittest.TestCase):
                      "files": [{"filename": older["filename"]}]}
         self.assertEqual(live.eligible("broot", self.state["live"], candidate, explicit=True),
                          {"broot": self.state["live"]["broot"]})
-        self.assert_success()
+        self.assert_prepared()
         completed = self.results()
-        rolling = completed["release"][live.TAG]
-        snapshot = {**self.snapshot, "release_id": rolling["id"],
-                    "assets": {name: record for name, (record, _) in rolling["assets"].items()}}
+        # Exercise the W02 signing guard against a fixture representing a
+        # newer installed generation. W03-B only executes preparation above.
+        snapshot = {**self.snapshot, "assets": {
+            path.name: asset(path.read_bytes(), 1000 + slot)
+            for slot, path in enumerate(self.output.iterdir())
+        }}
         successor = live.package_index([
             *self.state["candidates"].values(), self.state["live"]["yazi"],
         ])
@@ -271,7 +316,7 @@ class PublicationTests(unittest.TestCase):
     def test_batch_upload_order(self):
         self.configure(family="wezterm", old_names=("wezterm", "wezterm-debug"),
                        new_names=("wezterm", "wezterm-debug"))
-        self.assert_success()
+        self.assert_prepared()
 
     def test_optional_companion_replaced_and_new_optional_is_distinct(self):
         for old_names in (("broot", "broot-debug"), ("broot",)):
@@ -279,12 +324,12 @@ class PublicationTests(unittest.TestCase):
                 self.configure(old_names=old_names, new_names=("broot", "broot-debug"))
                 self.assertEqual(self.state["displacement"]["outputs"][1]["kind"],
                                  "replacement" if len(old_names) == 2 else "new")
-                self.assert_success()
+                self.assert_prepared()
 
     def test_first_publication_does_not_need_durable_archive(self):
         self.configure(old_names=(), retain=0)
         self.assertEqual(self.state["displacement"]["publication"], "first")
-        self.assertEqual(self.assert_success()["archive_evidence"], {})
+        self.assertEqual(self.assert_prepared(), {})
 
     def test_zero_retention_refuses_displacement(self):
         self.configure(retain=0)
@@ -298,12 +343,29 @@ class PublicationTests(unittest.TestCase):
     def test_partial_history_resume_preserves_existing_identity(self):
         old = self.old["broot"]
         self.config["release"]["arch-history-broot"]["assets"][old] = remote_asset(self.original[old], 802)
-        receipt = self.assert_success(expected=self.exact_operations()[1:])
-        self.assertEqual(receipt["archive_evidence"]["broot"]["historical"]["assets"][old]["id"], 802)
+        receipt = self.assert_prepared(archival=self.exact_operations()[1:2])
+        self.assertEqual(receipt["broot"]["historical"]["assets"][old]["id"], 802)
 
     def test_unavailable_history_blocks_live(self):
         self.config["release"].pop("arch-history-broot")
         self.assert_stopped("Missing fixture release arch-history-broot")
+
+    def test_recovery_destination_failure_cannot_mutate_rolling_or_history(self):
+        before = copy.deepcopy(self.config["release"][live.TAG])
+        del self.config["release"][RECOVERY_TAG]
+        self.assert_stopped()
+        self.assertEqual(self.results()["release"][live.TAG], before)
+
+    def test_incomplete_recovery_blocks_archive_and_previously_journaled_deletions(self):
+        self.config["ambiguous"] = 3
+        self.assert_stopped("Unconfirmed release mutation",
+                            [*self.exact_operations()[:2], self.preparation_operations()[0]])
+        self.config["release"] = self.results()["release"]
+        del self.config["ambiguous"]
+        self.pending_pruning(conflicting=True, completed=2)
+        before = copy.deepcopy(self.config["release"])
+        self.assert_stopped("Unresolved rolling publication recovery")
+        self.assertEqual(self.results()["release"], before)
 
     def test_archive_staging_substitution_with_valid_signed_pair(self):
         old = self.old["broot"]
@@ -400,13 +462,13 @@ class PublicationTests(unittest.TestCase):
         for mutation in ("replace", "drop", "digest", "corrupt", "replace-release"):
             with self.subTest(mutation=mutation):
                 self.configure()
-                offset = 14
+                offset = 9
                 spec = [mutation, "arch-history-broot"]
                 old = self.old["broot"]
                 if mutation != "replace-release":
                     spec.append(old + ".sig" if mutation == "drop" else old)
                 self.config[f"after-{offset}"] = [spec]
-                self.assert_stopped(operations=self.exact_operations()[:offset])
+                self.assert_stopped(operations=[*self.exact_operations()[:2], *self.preparation_operations()])
                 rolling = self.results()["release"][live.TAG]["assets"]
                 for name in (old, old + ".sig"):
                     self.assertEqual(rolling[name][0], self.snapshot["assets"][name])
@@ -424,14 +486,16 @@ class PublicationTests(unittest.TestCase):
         for defect in ("duplicate-id", "duplicate-name", "incomplete", "error"):
             with self.subTest(defect=defect):
                 self.config.update(inventory_tag=live.TAG, inventory_defect=defect, at=3)
-                self.assert_stopped(operations=self.exact_operations()[:3])
+                self.assert_stopped(operations=[*self.exact_operations()[:2], self.preparation_operations()[0]])
 
     def test_collision_between_observation_and_upload_is_not_adopted(self):
-        self.config["before-3"] = [["insert", live.TAG, self.new["broot"]]]
-        self.assert_stopped("HTTP 422", self.exact_operations()[:3])
-        candidate = self.results()["release"][live.TAG]["assets"][self.new["broot"]]
-        self.assertEqual(candidate[0]["id"], 801)
+        preparing = self.preparation_operations()[0]
+        self.config["before-3"] = [["insert", RECOVERY_TAG, preparing[2]]]
+        self.assert_stopped("HTTP 422", [*self.exact_operations()[:2], preparing])
+        observed = self.results()["release"][RECOVERY_TAG]["assets"][preparing[2]]
+        self.assertEqual(observed[0]["id"], 801)
 
+    @unittest.skip("Requires W03-C/D rolling execution and verified completion")
     def test_replaced_metadata_at_delete_boundary_cannot_be_deleted_by_name(self):
         name = "SHA256SUMS"
         original_id = self.snapshot["assets"][name]["id"]
@@ -442,17 +506,16 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(observed, original_id + 10000)
 
     def test_changes_after_prior_confirmation_are_checked_at_next_boundary(self):
-        original = self.old["broot"]
+        operations = [*self.exact_operations()[:2], *self.preparation_operations()]
         cases = (
             (6, ["insert", live.TAG, "unexpected-1-1-any.pkg.tar.zst"], 3),
             (7, ["replace", live.TAG, "SHA256SUMS"], 4),
-            (17, ["replace", "arch-history-broot", original], 14),
         )
-        for refresh, change, operations in cases:
+        for refresh, change, completed in cases:
             with self.subTest(change=change):
                 field = f"refresh-{refresh}"
                 self.config[field] = [change]
-                self.assert_stopped(operations=self.exact_operations()[:operations])
+                self.assert_stopped(operations=operations[:completed])
                 del self.config[field]
 
     def test_original_asset_id_cannot_be_reused_as_historical_evidence(self):
@@ -488,8 +551,8 @@ class PublicationTests(unittest.TestCase):
                 _, recovery = self.pending_pruning(archived=True, completed=completed)
                 name = self.old["broot"]
                 before = self.config["release"]["arch-history-broot"]["assets"][name][0]
-                receipt = self.assert_success(expected=[*recovery, *self.exact_operations()[2:]])
-                self.assertEqual(receipt["archive_evidence"]["broot"]["historical"]["assets"][name], before)
+                receipt = self.assert_prepared(archival=recovery)
+                self.assertEqual(receipt["broot"]["historical"]["assets"][name], before)
 
     def test_recovery_then_partial_archive_can_resume_missing_signature(self):
         _, recovery = self.pending_pruning()
@@ -500,8 +563,8 @@ class PublicationTests(unittest.TestCase):
         del self.config["ambiguous"]
         archive = self.config["release"]["arch-history-broot"]["assets"]
         original_record = archive[self.old["broot"]][0]
-        receipt = self.assert_success(expected=archival[1:])
-        observed = receipt["archive_evidence"]["broot"]["historical"]["assets"]
+        receipt = self.assert_prepared(archival=archival[1:2])
+        observed = receipt["broot"]["historical"]["assets"]
         self.assertEqual(observed[self.old["broot"]], original_record)
 
     def test_journal_replacement_or_progress_change_after_authorization_blocks_first_delete(self):
@@ -575,7 +638,7 @@ class PublicationTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.config["after-4"] = [["replace", live.TAG, name]]
                 self.assert_stopped("Live predecessor release or asset identity changed",
-                                    self.exact_operations()[:4])
+                                    [*self.exact_operations()[:2], *self.preparation_operations()[:2]])
 
     def test_displacement_deletion_cannot_select_unrelated_or_replaced_id(self):
         name = package("yazi", "1.0-1")["filename"]
@@ -591,33 +654,38 @@ class PublicationTests(unittest.TestCase):
             delete.assert_not_called()
 
     def test_unconfirmed_mutation_response_never_retries_or_cleans_up(self):
-        for operation in (1, 3, 5, 14, 15):
+        expected = [*self.exact_operations()[:2], *self.preparation_operations()]
+        for operation in (1, 3, 5, 9):
             with self.subTest(operation=operation):
                 self.config["ambiguous"] = operation
-                self.assert_stopped("Unconfirmed release mutation", self.exact_operations()[:operation])
+                self.assert_stopped("Unconfirmed release mutation", expected[:operation])
 
     def test_unrelated_response_id_does_not_authorize_upload_result(self):
         self.config["response-3"] = {"id": 700}
         self.assert_stopped("Live predecessor release or asset identity changed",
-                            self.exact_operations()[:3])
+                            [*self.exact_operations()[:2], self.preparation_operations()[0]])
 
-    def test_failure_at_each_rolling_upload_or_delete_stops_next_operation(self):
-        for operation in (3, 6, 12, 14, 16):
+    def test_failure_at_each_recovery_upload_stops_next_operation(self):
+        expected = [*self.exact_operations()[:2], *self.preparation_operations()]
+        for operation in range(3, 10):
             with self.subTest(operation=operation):
                 self.config["deny"] = operation
-                self.assert_stopped("Unconfirmed release mutation", self.exact_operations()[:operation])
+                self.assert_stopped("Unconfirmed release mutation", expected[:operation])
 
     def test_revocation_during_archival_and_later_boundaries(self):
-        for operation in (1, 2, 3, 7, 14, 15):
+        expected = [*self.exact_operations()[:2], *self.preparation_operations()]
+        for operation in (1, 2, 3, 7, 9):
             with self.subTest(operation=operation):
                 self.config = {key: value for key, value in self.config.items() if not key.startswith("after-")}
                 self.config[f"after-{operation}"] = [["revoke"]]
-                self.assert_stopped("Publication authority was revoked", self.exact_operations()[:operation])
+                self.assert_stopped("Publication authority was revoked", expected[:operation])
 
+    @unittest.skip("Requires W03-C/D rolling execution and verified completion")
     def test_final_successor_mismatch_blocks_pruning(self):
         self.config["after-16"] = [["replace", live.TAG, "t4t3z0r.db"]]
         self.assert_stopped("Live predecessor release or asset identity changed", self.exact_operations())
 
+    @unittest.skip("Requires W03-C/D rolling execution and verified completion")
     def test_pruning_failure_reports_verified_live_successor(self):
         for failure in ("error", "bogus"):
             with self.subTest(failure=failure):

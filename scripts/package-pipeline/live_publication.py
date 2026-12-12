@@ -23,6 +23,9 @@ PACKAGE_SUFFIX = ".pkg.tar.zst"
 KEY = "t4t3z0r-package-signing.asc"
 METADATA = {KEY, "SHA256SUMS", "t4t3z0r.db", "t4t3z0r.db.sig",
             "t4t3z0r.files", "t4t3z0r.files.sig"}
+# Publish the main database payload last.
+METADATA_ORDER = ("SHA256SUMS", "t4t3z0r.files.sig", "t4t3z0r.files",
+                  "t4t3z0r.db.sig", "t4t3z0r.db")
 STAGING = "live-predecessor"
 MAX_RECEIPT = 4 * 1024**2
 AUTHORITY_ENV = "W02_PREPARED_SHA256"
@@ -219,11 +222,11 @@ def enforce(state, compare):
                     explicit=auth["acceptance"]["mode"] == "explicit", compare=compare)
 
 
-def displacement_authority(state, predecessor):
+def displacement_authority(state, predecessor, *, repository=REPOSITORY):
     auth = state["authorization"]
     current = state["snapshot"]
     assets = current["assets"]
-    require(current["repository"] == auth["repository"] == REPOSITORY
+    require(current["repository"] == auth["repository"] == repository
             and current["release"] == TAG and type(current["release_id"]) is int
             and current["release_id"] > 0, "Unexpected rolling release identity")
     require(len({record["id"] for record in assets.values()}) == len(assets),
@@ -259,7 +262,7 @@ def displacement_authority(state, predecessor):
         })
     return {
         "schema": 1, "operation": auth["operation"],
-        "repository": REPOSITORY, "release": TAG, "release_id": current["release_id"],
+        "repository": repository, "release": TAG, "release_id": current["release_id"],
         "predecessor_sha256": digest_json(current),
         "protected_authorization_sha256": digest_json(auth),
         "publication": "replacement" if predecessor else "first",
@@ -270,6 +273,46 @@ def displacement_authority(state, predecessor):
 
 def canonical_json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def content(record):
+    return {key: record[key] for key in ("size", "sha256")}
+
+
+def displaced(authority):
+    return {item["candidate"]["name"]: item["original"] for item in authority["outputs"]
+            if item["original"] is not None}
+
+
+def transition_intent(state, records):
+    authority = state["displacement"]
+    original = state["snapshot"]["assets"]
+    uploads = []
+    for item in authority["outputs"]:
+        filename = item["candidate"]["filename"]
+        require(records[filename] == content(item["transport"]), "Candidate transport bytes changed")
+        uploads.extend((filename, filename + ".sig"))
+
+    preserved = {name: original[name] for name in records.keys() - set(uploads) - set(METADATA_ORDER)}
+    require(all(records[name] == content(record) for name, record in preserved.items()),
+            "Preserved package, signature or pinned key changed")
+    return {
+        "schema": 1, "authority_sha256": digest_json(authority),
+        **{key: authority[key] for key in ("repository", "release", "release_id")},
+        "successor": records, "preserved": preserved,
+        "operations": [
+            *({"action": "upload", "name": name} for name in uploads),
+            *(operation for name in METADATA_ORDER for operation in (
+                {"action": "replace-metadata", "name": name,
+                 "original": authority["metadata_replacements"][name]},
+                {"action": "upload", "name": name},
+            )),
+            *({"action": "displace", "name": name, "package": package,
+               "original": pair["assets"][name]}
+              for package, pair in displaced(authority).items()
+              for name in (pair["package"]["filename"], pair["package"]["filename"] + ".sig")),
+        ],
+    }
 
 
 def prepare(root, auth, refresh, *, read=snapshot, collect_live=collect,

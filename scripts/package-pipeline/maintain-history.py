@@ -16,6 +16,7 @@ from github_validation_history import github_api
 from package_fingerprint import git
 from package_transport import unique_object
 from protected_workflow import REPO, read_main, require_job, verify_execution
+from publication_recovery import RecoveryStore
 from release_approval_policy import REPOSITORY, require, verify_admission
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,7 +79,7 @@ def configured_packages(policy_text=None):
     return packages
 
 
-def maintain_package(package, retain, *, before_recovery=None):
+def maintain_package(package, retain, *, before_recovery=None, recovery_guard=None):
     release = "arch-history-" + package
     snapshot = publisher.history_snapshot(release)
     names = set(snapshot["assets"])
@@ -131,7 +132,7 @@ def maintain_package(package, retain, *, before_recovery=None):
                 "Pending pruning transaction differs from the historical destination")
 
         result = publisher.execute_pruning_transaction(
-            release, expected=existing, before_mutation=before_recovery,
+            release, expected=existing, before_mutation=before_recovery, recovery_guard=recovery_guard,
         )
         require(result["state"] == "complete", "Historical recovery not completed")
         return {
@@ -149,6 +150,7 @@ def maintain_package(package, retain, *, before_recovery=None):
 
 def maintain(recover=False):
     guard = None
+    recovery_guard = None
     if recover:
         admission = admit_recovery(ROOT, github_api, os.environ)
         policy = git(ROOT, "show", f"{admission[0]}:{POLICY_PATH}")
@@ -161,6 +163,7 @@ def maintain(recover=False):
             require(POLICY.read_text().strip() == policy, "Recovery retention policy changed")
 
         guard = refresh_admission
+        recovery_guard = RecoveryStore().idle_guard()
     else:
         packages = configured_packages()
 
@@ -169,7 +172,7 @@ def maintain(recover=False):
     for package, retain in sorted(packages.items()):
         try:
             result = maintain_package(
-                package, retain, before_recovery=guard
+                package, retain, before_recovery=guard, recovery_guard=recovery_guard,
             )
         except MAINTENANCE_ERRORS as error:
             result = {

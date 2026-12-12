@@ -11,7 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from publication_fixture import API, asset, live, remote_asset
+from publication_fixture import API, RECOVERY_ID, RECOVERY_TAG, REPOSITORY_ID, asset, live, remote_asset
+from publication_recovery import RecoveryStore
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/package-pipeline/publish-history.py"
@@ -24,11 +25,19 @@ FILE = PACKAGE + "-1.7.0-1-x86_64.pkg.tar.zst"
 SIGNATURE = FILE + ".sig"
 
 
+def idle_recovery(test, root):
+    api = API(root, {"release": {RECOVERY_TAG: {"id": RECOVERY_ID, "assets": {}}}})
+    store = RecoveryStore(live.REPOSITORY, REPOSITORY_ID, RECOVERY_ID, run=lambda *args: api.get(args))
+    test.enterContext(patch.object(publisher, "require_recovery_idle", store.require_idle))
+    return api
+
+
 class HistoryPublicationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        idle_recovery(self, self.root)
         self.staging = self.root / "archive-output"
         self.staging.mkdir()
 
@@ -976,6 +985,7 @@ class PruningTransactionTests(unittest.TestCase):
     def setUp(self):
         import copy
 
+        self.recovery_api = idle_recovery(self, ROOT)
         self.copy = copy.deepcopy
         self.protected = FILE
         self.old = PACKAGE + "-1.6.0-1-x86_64.pkg.tar.zst"
@@ -1657,6 +1667,7 @@ class PruningTransactionTests(unittest.TestCase):
         policy=None,
         replace_journal=False,
         remove_retained=False,
+        recovery_guard=None,
     ):
         remote, payload = self.journal_remote(journal)
 
@@ -1745,7 +1756,7 @@ class PruningTransactionTests(unittest.TestCase):
             ),
         ):
             return publisher.execute_pruning_transaction(
-                remote["release"], before_mutation=lambda: None,
+                remote["release"], before_mutation=lambda: None, recovery_guard=recovery_guard,
             )
 
     def test_executor_deletes_only_authorized_assets(self):
@@ -1767,6 +1778,42 @@ class PruningTransactionTests(unittest.TestCase):
             set(self.execution_remote["assets"]),
             set(journal["keep"]),
         )
+
+    def test_unresolved_rolling_state_preserves_partially_executed_pruning_journal(self):
+        journal = self.journal()
+        recovery = self.recovery_api.releases[RECOVERY_TAG]["assets"]
+        recovery["ambiguous.json"] = remote_asset(b"unresolved", 900)
+        with self.assertRaisesRegex(ValueError, "Unknown recovery asset"):
+            self.execute_remote(journal, completed=1)
+        self.assertEqual(self.execution_operations, [])
+        expected = self.copy(journal["snapshot"]["assets"])
+        expected.pop(journal["delete"][0]["name"])
+        observed = self.copy(self.execution_remote["assets"])
+        self.assertIn(publisher.JOURNAL_NAME, observed)
+        observed.pop(publisher.JOURNAL_NAME)
+        self.assertEqual(observed, expected)
+
+    def test_bound_idle_inventory_reduces_reads_and_stops_changed_recovery(self):
+        api = self.recovery_api
+        store = RecoveryStore(live.REPOSITORY, REPOSITORY_ID, RECOVERY_ID, run=lambda *args: api.get(args))
+        journal = self.journal()
+        targets = [target["name"] for target in journal["delete"]]
+        with patch.object(api, "get", wraps=api.get) as reads:
+            result = self.execute_remote(journal, recovery_guard=store.idle_guard())
+        self.assertEqual(result["state"], "complete")
+        self.assertEqual(self.execution_operations, [*targets, publisher.JOURNAL_NAME])
+        self.assertEqual(sum(api.got.values()), 7)
+        self.assertEqual(reads.call_count, 21)
+
+        api.got.clear()
+        # Two observations admit the original inventory, the third guards
+        # the first deletion, and a changed fourth must block the second.
+        api.config[f"snapshot:{RECOVERY_TAG}:0:4"] = [["insert", RECOVERY_TAG, "unexpected.json"]]
+        with self.assertRaisesRegex(ValueError, "Recovery inventory changed"):
+            self.execute_remote(journal, recovery_guard=store.idle_guard())
+        self.assertEqual(self.execution_operations, targets[:1])
+        self.assertIn(targets[1], self.execution_remote["assets"])
+        self.assertIn(publisher.JOURNAL_NAME, self.execution_remote["assets"])
 
     def test_executor_resumes_every_interruption_boundary(self):
         journal = self.journal()
@@ -1920,8 +1967,9 @@ class PruningTransactionTests(unittest.TestCase):
 
         guard = lambda: None
 
-        def persist(candidate, *, before_mutation):
+        def persist(candidate, *, before_mutation, recovery_guard):
             self.assertIs(before_mutation, guard)
+            self.assertIs(recovery_guard, publisher.require_recovery_idle)
             calls.append("persist")
             self.assertEqual(candidate, journal)
 
@@ -1933,8 +1981,9 @@ class PruningTransactionTests(unittest.TestCase):
                 "state": {"state": "prepared"},
             }
 
-        def execute(release, expected=None, *, before_mutation):
+        def execute(release, expected=None, *, before_mutation, recovery_guard):
             self.assertIs(before_mutation, guard)
+            self.assertIs(recovery_guard, publisher.require_recovery_idle)
             self.assertEqual(release, self.snapshot["release"])
 
             self.assertEqual(
@@ -2222,7 +2271,7 @@ class PruningTransactionTests(unittest.TestCase):
                 "state": self.state(journal),
             }
 
-        def execute(tag, expected=None, *, before_mutation):
+        def execute(tag, expected=None, *, before_mutation, recovery_guard):
             self.assertEqual(tag, release)
             self.assertEqual(expected["journal"], journal)
             self.assertEqual(expected["journal_asset"], initial["assets"][publisher.JOURNAL_NAME])

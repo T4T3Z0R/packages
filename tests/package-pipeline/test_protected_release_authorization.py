@@ -632,7 +632,11 @@ class ProtectedReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing explicit"):
             self.authorize()
         revision = self.explicit()
-        self.assertEqual(self.authorize()["acceptance"], {
+        authorized = self.authorize()
+        self.assertEqual(authorized["workflow_id"], self.run_record["workflow_id"])
+        publisher, = [job for job in self.jobs if job["name"] == gate.PUBLISHER_JOBS[FAMILY]]
+        self.assertEqual(authorized["job_id"], publisher["id"])
+        self.assertEqual(authorized["acceptance"], {
             "mode": "explicit", "issue": None, "approval_event": None, "merge": revision,
         })
 
@@ -837,8 +841,15 @@ class ProtectedReleaseTests(unittest.TestCase):
                     "assets": {name: asset(data, i) for i, (name, data) in enumerate(original.items(), 1)}}
         (self.work / "snapshot.json").write_text(json.dumps(snapshot))
         new = {FAMILY: self.candidate_metadata()}
+        def collect(_root, stage, **_kwargs):
+            assets = stage / "assets"
+            assets.mkdir()
+            for name, data in original.items():
+                (assets / name).write_bytes(data)
+            return snapshot, {FAMILY: predecessor}
+
         live.prepare(self.root, auth, lambda: auth, read=lambda: snapshot,
-                     collect_live=lambda *_a, **_kw: (snapshot, {FAMILY: predecessor}),
+                     collect_live=collect,
                      inspect=lambda *_: new, compare=lambda *_: 1)
         config = setup_api(self.root, self.env, snapshot, original, new, history=(FAMILY,))
         config["mock_signatures"] = True

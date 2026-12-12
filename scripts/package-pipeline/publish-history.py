@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from exact_release_assets import ReleaseAssets
 from live_publication import check_snapshot, download_asset, verify_file
 from native_package_version import HISTORICAL_VERSION
+from publication_recovery import require_recovery_idle
 from release_asset_snapshot import read_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -615,7 +616,7 @@ def load_pruning_journal(release):
     }
 
 
-def persist_pruning_journal(journal, *, before_mutation):
+def persist_pruning_journal(journal, *, before_mutation, recovery_guard=None):
     """Persist authorization before permitting deletion."""
 
     if not callable(before_mutation):
@@ -639,6 +640,10 @@ def persist_pruning_journal(journal, *, before_mutation):
 
     payload = encode_pruning_journal(journal)
 
+    def guard():
+        before_mutation()
+        (recovery_guard or require_recovery_idle)()
+
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / JOURNAL_NAME
         path.write_bytes(payload)
@@ -646,7 +651,7 @@ def persist_pruning_journal(journal, *, before_mutation):
         transition = ReleaseAssets(lambda: history_snapshot(release), snapshot)
         transition.add(
             path, {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()},
-            before_mutation=before_mutation,
+            before_mutation=guard,
         )
 
     persisted = load_pruning_journal(release)
@@ -689,7 +694,7 @@ def current_retention_count(package):
     return retain
 
 
-def execute_pruning_transaction(release, expected=None, *, before_mutation):
+def execute_pruning_transaction(release, expected=None, *, before_mutation, recovery_guard=None):
     """Resume a persisted transaction without expanding its scope."""
 
     if not callable(before_mutation):
@@ -706,6 +711,8 @@ def execute_pruning_transaction(release, expected=None, *, before_mutation):
             "deleted": 0,
         }
 
+    guard = recovery_guard or require_recovery_idle
+    guard()
     journal = persisted["journal"]
     journal_record = persisted["journal_asset"]
     payload = encode_pruning_journal(journal)
@@ -749,6 +756,7 @@ def execute_pruning_transaction(release, expected=None, *, before_mutation):
 
         target = state["remaining"][0]
 
+        guard()
         run(
             "gh", "api", "--method", "DELETE",
             f"repos/{repo}/releases/assets/{target['id']}",
@@ -773,6 +781,7 @@ def execute_pruning_transaction(release, expected=None, *, before_mutation):
     if final["state"]["state"] != "complete":
         raise ValueError("Pruning transaction is incomplete")
 
+    guard()
     run(
         "gh", "api", "--method", "DELETE",
         f"repos/{repo}/releases/assets/{journal_record['id']}",
@@ -804,7 +813,8 @@ def protects_archive(journal, preserved, required_names):
     )
 
 
-def prune_verified_history(package, fingerprint, protected, *, before_mutation, preserved=None):
+def prune_verified_history(package, fingerprint, protected, *, before_mutation, preserved=None,
+                           recovery_guard=None):
     """Recover an existing transaction or authorize one new transaction."""
 
     if not callable(before_mutation):
@@ -817,6 +827,8 @@ def prune_verified_history(package, fingerprint, protected, *, before_mutation, 
         raise ValueError("Invalid signing fingerprint")
 
     release = "arch-history-" + package
+    guard = recovery_guard or require_recovery_idle
+    guard()
 
     def require_protected(journal):
         if preserved is not None and not protects_archive(journal, preserved, preserved["assets"]):
@@ -827,7 +839,7 @@ def prune_verified_history(package, fingerprint, protected, *, before_mutation, 
     if existing is not None:
         require_protected(existing["journal"])
         result = execute_pruning_transaction(
-            release, expected=existing, before_mutation=before_mutation,
+            release, expected=existing, before_mutation=before_mutation, recovery_guard=guard,
         )
 
         if result["state"] != "complete":
@@ -864,7 +876,7 @@ def prune_verified_history(package, fingerprint, protected, *, before_mutation, 
             "recovered": False,
         }
 
-    persisted = persist_pruning_journal(journal, before_mutation=before_mutation)
+    persisted = persist_pruning_journal(journal, before_mutation=before_mutation, recovery_guard=guard)
 
     if (
         persisted["journal"] != journal
@@ -873,7 +885,7 @@ def prune_verified_history(package, fingerprint, protected, *, before_mutation, 
         raise ValueError("Transaction persistence not confirmed")
 
     result = execute_pruning_transaction(
-        release, expected=persisted, before_mutation=before_mutation,
+        release, expected=persisted, before_mutation=before_mutation, recovery_guard=guard,
     )
 
     if result["state"] != "complete":
@@ -893,7 +905,8 @@ def pruning_snapshot(journal, completed):
                                   if name not in deleted}}
 
 
-def recover_before_archive(current, preserved_assets, required_names, *, before_mutation):
+def recover_before_archive(current, preserved_assets, required_names, *, before_mutation,
+                           recovery_guard=None):
     """Recover the bound journal only if its entire decision preserves this archive."""
     if JOURNAL_NAME not in current["assets"]:
         return current
@@ -914,7 +927,7 @@ def recover_before_archive(current, preserved_assets, required_names, *, before_
 
     successor = pruning_snapshot(journal, len(journal["delete"]))
     result = execute_pruning_transaction(
-        release, expected=existing, before_mutation=before_mutation,
+        release, expected=existing, before_mutation=before_mutation, recovery_guard=recovery_guard,
     )
 
     if result["state"] != "complete":
@@ -943,6 +956,8 @@ def read_preserved_pair(package, filename, original, fingerprint, *, verify_byte
     tag = "arch-history-" + package
     read = lambda: history_snapshot(tag)
     current = read()
+    if JOURNAL_NAME in current["assets"]:
+        raise ValueError("Historical archive has an unresolved pruning journal")
     pair = matching_pair(current, original)
     if verify_bytes:
         with tempfile.TemporaryDirectory() as temp:
@@ -957,10 +972,17 @@ def read_preserved_pair(package, filename, original, fingerprint, *, verify_byte
 
 
 def archive_pair(package, filename, original, fingerprint, staging, *, repository,
-                 rolling_release_id=None, before_mutation):
+                 rolling_release_id=None, before_mutation, recovery_guard=None):
     """Preserve an already authorized pair, safely completing a partial archive."""
     if not callable(before_mutation):
         raise ValueError("Historical mutation requires an authorization guard")
+
+    guard = recovery_guard or require_recovery_idle
+    guard()
+
+    def archive_boundary():
+        before_mutation()
+        guard()
 
     tag = "arch-history-" + package
     read = lambda: history_snapshot(tag)
@@ -977,7 +999,8 @@ def archive_pair(package, filename, original, fingerprint, staging, *, repositor
     existing = matching_pair(current, original, incomplete=True)
 
     check_snapshot(current, read)
-    current = recover_before_archive(current, existing, original, before_mutation=before_mutation)
+    current = recover_before_archive(current, existing, original, before_mutation=before_mutation,
+                                     recovery_guard=guard)
     validate_history_inventory(set(current["assets"]), package, filename)
     existing = matching_pair(current, original, incomplete=True)
     with tempfile.TemporaryDirectory() as temp:
@@ -989,7 +1012,7 @@ def archive_pair(package, filename, original, fingerprint, staging, *, repositor
     transition = ReleaseAssets(read, current)
     for name in (filename, filename + ".sig"):
         if name not in existing:
-            transition.add(staging / name, original[name], before_mutation=before_mutation)
+            transition.add(staging / name, original[name], before_mutation=archive_boundary)
     transition.check()
     evidence = read_preserved_pair(package, filename, original, fingerprint)
     if evidence != {**transition.expected, "assets": {

@@ -25,15 +25,18 @@ def asset_identity(asset):
     }
 
 
-def read_snapshot(run, repo, tag, *, rolling=False, require_release_url=False):
+def read_snapshot(run, repo, tag, *, rolling=False, require_release_url=False,
+                  expected_id=None, max_assets=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         raise ValueError("Invalid repository identity")
-    document = json.loads(run("gh", "api", f"repos/{repo}/releases/tags/{tag}"),
+    selector = f"tags/{tag}" if expected_id is None else str(expected_id)
+    document = json.loads(run("gh", "api", f"repos/{repo}/releases/{selector}"),
                           object_pairs_hook=unique_object)
     if not isinstance(document, dict):
         raise ValueError("Invalid release response")
     release_id = document.get("id")
     if (type(release_id) is not int or release_id <= 0
+            or (expected_id is not None and release_id != expected_id)
             or document.get("tag_name") != tag or document.get("draft") is not False
             or (rolling and document.get("prerelease") is not False)):
         raise ValueError("Invalid release identity")
@@ -50,9 +53,14 @@ def read_snapshot(run, repo, tag, *, rolling=False, require_release_url=False):
     if not isinstance(pages, list) or not pages:
         raise ValueError("Invalid release asset inventory")
     assets, ids = {}, set()
-    for page in pages:
+    for index, page in enumerate(pages):
         if not isinstance(page, list):
             raise ValueError("Invalid release asset page")
+        if max_assets is not None:
+            if len(page) > 100 or (index < len(pages) - 1 and len(page) != 100):
+                raise ValueError("Invalid recovery inventory pagination")
+            if len(assets) + len(page) > max_assets:
+                raise ValueError("Release inventory exceeds asset limit")
         for asset in page:
             name, record = asset_identity(asset)
             if name in assets or record["id"] in ids:
