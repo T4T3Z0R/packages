@@ -1,0 +1,91 @@
+name: Run a protected package operation
+description: Run one operator callable and report its independent result
+inputs:
+  operation:
+    description: Operator job ID
+    required: true
+  workflow-inputs:
+    description: Typed workflow inputs serialized as JSON
+    required: true
+  pushover-token:
+    description: Pushover application token
+    required: true
+  pushover-user:
+    description: Pushover user key
+    required: true
+outputs:
+  result:
+    description: Structured operation result
+    value: ${{ steps.report.outputs.result }}
+  plan:
+    description: Sanitized operation plan, when available
+    value: ${{ steps.report.outputs.plan }}
+  exit-status:
+    description: Exit status of the operation process or its supervisor
+    value: ${{ steps.execute.outputs.exit_status }}
+  notification-outcome:
+    description: Outcome of the completion notification step
+    value: ${{ steps.notification.outcome }}
+  approval-inventory:
+    description: Private path of the verified migration approval inventory, when available
+    value: ${{ steps.report.outputs.approval_inventory }}
+runs:
+  using: composite
+  steps:
+    - name: Prepare private operation directory
+      id: scratch
+      shell: bash
+      run: |
+        umask 077
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        directory="$(mktemp -d /tmp/packages-operation.XXXXXXXX)"
+        printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+    - name: Execute protected operation
+      id: execute
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        OPERATION: ${{ inputs.operation }}
+        WORKFLOW_INPUTS: ${{ inputs.workflow-inputs }}
+        TMPDIR: ${{ steps.scratch.outputs.directory }}
+      run: |
+        umask 077
+        code=0
+        command=(python3 -B scripts/package-pipeline/package_operation_workflow.py run "$OPERATION" "$TMPDIR")
+        if [[ "$OPERATION" == migrate ]]; then
+          timeout --signal=INT --kill-after=30s 110m "${command[@]}" || code=$?
+        else
+          "${command[@]}" || code=$?
+        fi
+        printf 'Operation process exit status: %s\n' "$code" || :
+        printf 'exit_status=%s\n' "$code" >> "$GITHUB_OUTPUT" || :
+        exit "$code"
+
+    - name: Send Pushover operation result
+      id: notification
+      if: always()
+      continue-on-error: true
+      shell: bash
+      env:
+        PUSHOVER_APP_TOKEN: ${{ inputs.pushover-token }}
+        PUSHOVER_USER_KEY: ${{ inputs.pushover-user }}
+        OPERATION: ${{ inputs.operation }}
+        OPERATION_DIRECTORY: ${{ steps.scratch.outputs.directory }}
+        OPERATION_STATUS: ${{ steps.execute.outcome }}
+      run: |
+        timeout --kill-after=5s 30s python3 -B scripts/package-pipeline/package_operation_workflow.py notify "$OPERATION" "$OPERATION_DIRECTORY"
+
+    - name: Record operation evidence and summary
+      id: report
+      if: always()
+      continue-on-error: true
+      shell: bash
+      env:
+        OPERATION: ${{ inputs.operation }}
+        OPERATION_DIRECTORY: ${{ steps.scratch.outputs.directory }}
+        OPERATION_STATUS: ${{ steps.execute.outcome }}
+        OPERATION_EXIT: ${{ steps.execute.outputs.exit_status }}
+        NOTIFICATION_STATUS: ${{ steps.notification.outcome }}
+      run: |
+        python3 -B scripts/package-pipeline/package_operation_workflow.py report "$OPERATION" "$OPERATION_DIRECTORY"

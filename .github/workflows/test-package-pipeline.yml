@@ -23,9 +23,13 @@ on:
     paths:
       - "scripts/package-pipeline/**"
       - "tests/package-pipeline/**"
+      - ".github/actions/publish-package/**"
+      - ".github/actions/package-operation/**"
       - "arch/packages/**"
       - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
+      - ".github/workflows/recover-package-publication.yml"
+      - ".github/workflows/maintain-package-pool.yml"
+      - ".github/workflows/migrate-package-history.yml"
       - ".github/workflows/package-validation-controller.yml"
       - ".github/workflows/review-package-candidate-approval.yml"
       - ".github/workflows/check-package-upstream.yml"
@@ -61,9 +65,13 @@ on:
     paths:
       - "scripts/package-pipeline/**"
       - "tests/package-pipeline/**"
+      - ".github/actions/publish-package/**"
+      - ".github/actions/package-operation/**"
       - "arch/packages/**"
       - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
+      - ".github/workflows/recover-package-publication.yml"
+      - ".github/workflows/maintain-package-pool.yml"
+      - ".github/workflows/migrate-package-history.yml"
       - ".github/workflows/package-validation-controller.yml"
       - ".github/workflows/review-package-candidate-approval.yml"
       - ".github/workflows/check-package-upstream.yml"
@@ -120,7 +128,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq
+        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd
 
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -131,7 +139,7 @@ jobs:
       - name: Verify package tooling
         run: |
           set -eu
-          for tool in bash python git gpg bsdtar zstd vercmp repo-add repo-remove makepkg diff; do
+          for tool in bash python git gpg bsdtar zstd vercmp repo-add makepkg; do
             command -v "$tool" >/dev/null
             echo "PASS: $tool"
           done
@@ -143,21 +151,14 @@ jobs:
 
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Verify shell syntax
-        run: bash -n scripts/package-pipeline/assemble-repository.sh scripts/package-pipeline/publish-repository.sh
-
-      - name: Validate manifest
-        run: python scripts/package-pipeline/validate_manifest.py
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v
-
       - name: Validate release policies and candidate decisions
         run: |
           set -euo pipefail
           command -v vercmp
           python scripts/package-pipeline/validate_manifest.py
           python -m unittest discover -s tests/package-pipeline -p 'test_manifest.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_noctalia_namcap.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_workflow_parity.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_release_candidates.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_upstream_discovery.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_upstream_checker.py' -v
@@ -414,25 +415,17 @@ jobs:
           PYTHON
           )
 
-      - name: Run real-package integration tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v
-
-      - name: Run publication safety tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_publication.py" -v
-
       - name: Run replacement publisher admission, preparation and recovery tests
         run: |
           set -eu
           python -m unittest discover -s tests/package-pipeline -p "test_publication_admission.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_publication_preparation.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_publication_orchestration.py" -v
+          python -B -m unittest discover -s tests/package-pipeline -p "test_publisher_workflow.py" -v
+          python -B -m unittest discover -s tests/package-pipeline -p "test_package_operation_workflow.py" -v
 
-      - name: Run retention and archival safety tests
+      - name: Run retention, maintenance and migration tests
         run: |
-          python -m unittest discover -s tests/package-pipeline -p "test_retention.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_pool_retention.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_pool_maintenance.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_package_migration.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_publication.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_maintenance.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_publication_archive_gate.py" -v

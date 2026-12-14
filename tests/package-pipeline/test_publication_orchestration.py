@@ -339,6 +339,28 @@ class OrchestrationTests(preparation.ScratchTests):
         sign.assert_not_called()
         self.assertFalse(self.service.attempted_uploads or self.service.attempted_commits)
 
+    def test_missing_committed_verification_key_stops_before_signing_or_mutation(self):
+        archive = preparation.zipped(self.root / "new.zip", {
+            preparation.PKG: preparation.package_bytes("broot", "2-1", "x86_64")[0],
+        })
+        approved = preparation.approved(archive)
+        self.service.api.admit_capacity()
+
+        def admit(_api, *, snapshot, **kwargs):
+            shutil.copyfile(archive, snapshot)
+            return approved
+
+        sign = Mock()
+        with (patch("publication_preparation.admit_publication", side_effect=admit),
+              patch("publication_preparation.git", side_effect=subprocess.CalledProcessError(128, "git show")) as git):
+            result = publish(self.service.api, self.service.public, root=self.root, package="broot",
+                             selected_source=approved.selected_source, artifact_id=approved.artifact_id,
+                             inputs={}, archive=archive, sign=sign)
+        git.assert_called_once_with(self.root, "show", f"{approved.revision}:arch/keys/t4t3z0r-package-signing.asc")
+        self.assertEqual((result.outcome, result.reason), ("preparation_failed", "predecessor_verification_failed"))
+        sign.assert_not_called()
+        self.assertFalse(self.service.attempted_uploads or self.service.attempted_commits or self.service.attempted_deletes)
+
     def test_preexisting_collision_refuses_upload(self):
         self.service.add_asset(preparation.PKG, 1, "sha256:" + "e" * 64)
         result = self.publish()

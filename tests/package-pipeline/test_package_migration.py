@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -230,7 +231,8 @@ class Scenario(fixtures.ScratchTests):
         content, = [payload for (_, candidate), payload in self.service.original_bytes.items() if candidate == name]
         self.service.destination(name, content)
 
-    def execute(self, *, copy=True, digest=None, inputs_override=None, event_override=None, env_override=None):
+    def execute(self, *, copy=True, digest=None, inputs_override=None, event_override=None, env_override=None,
+                inventory_output=None):
         inputs = {"migrate": True, "copy": copy, "writers_quiesced": copy,
                   "expected_revision": self.service.revision,
                   "inventory_sha256": (self.service.digest() if digest is None else digest) if copy else ""}
@@ -249,7 +251,8 @@ class Scenario(fixtures.ScratchTests):
               patch("package_migration.MigrationPublic", side_effect=lambda: MigrationPublic(opener=self.service.public_opener)),
               patch("package_migration.git", return_value="4096"),
               patch("package_migration_admission.git", side_effect=git), self.authentication()):
-            code = run_migration(root=self.root, inputs=inputs, output=output, plan_output=plan)
+            code = run_migration(root=self.root, inputs=inputs, output=output, plan_output=plan,
+                                 inventory_output=inventory_output)
         self.assertNotIn(admission.TOKEN, output.getvalue())
         self.assertNotIn("temporary-fixture-url", output.getvalue())
         result = json.loads(output.getvalue())
@@ -287,6 +290,64 @@ class PortableMigration(Scenario):
         stack.enter_context(patch("pool_history.verify_metadata", side_effect=metadata))
         stack.enter_context(patch("pool_history.package_info", side_effect=package))
         return stack
+
+    def test_inspection_exports_exact_canonical_approved_inventory(self):
+        self.baseline(longest=True)
+        records = self.service.originals[HISTORY_PREFIX + "wezterm"][1]
+        next(iter(records.values()))["label"] = "Original label — \"signed\"\n"
+        self.service.assets["extra-8"]["label"] = "An incomplete upload"
+        self.service.assets["extra-9"]["browser_download_url"] = None
+        evidence = io.BytesIO()
+        result = self.execute(copy=False, inventory_output=evidence)
+        self.assertEqual(result["outcome"], "inspection")
+
+        def review_assets(records):
+            return {
+                name: {field: item[field] for field in ("id", "size", "digest", "state", "label")}
+                | {"public_url": item["browser_download_url"]}
+                for name, item in records.items()
+            }
+
+        expected = {
+            "sources": {tag: [identity, review_assets(assets)]
+                        for tag, (identity, assets) in self.service.originals.items()},
+            "destination": [DESTINATION_ID, review_assets(self.service.assets)],
+        }
+        data = evidence.getvalue()
+        self.assertEqual(json.loads(data), expected)
+        self.assertEqual(data, json.dumps(expected, sort_keys=True, separators=(",", ":")).encode("ascii"))
+        digest = hashlib.sha256(data).hexdigest()
+        self.assertEqual(digest, result["observed_inventory_sha256"])
+        self.assertEqual(digest, result["plan"]["inventory_sha256"])
+        self.assertNotIn(b"temporary-fixture-url", data)
+        self.assertNotIn(admission.TOKEN.encode(), data)
+        self.assertFalse(self.service.attempted_uploads)
+
+        copy_evidence = io.BytesIO()
+        result = self.execute(digest=digest, inventory_output=copy_evidence)
+        self.assertEqual(result["outcome"], "verified_completion")
+        self.assertEqual(copy_evidence.getvalue(), b"")
+
+    def test_unapproved_inventory_url_is_never_exported(self):
+        self.baseline()
+        self.service.destination("unused-asset", b"unchanged")
+        self.service.assets["unused-asset"]["browser_download_url"] = (
+            "https://release-assets.githubusercontent.com/unused-asset?ticket=temporary-fixture-url"
+        )
+        evidence = io.BytesIO()
+        result = self.execute(copy=False, inventory_output=evidence)
+        self.assertEqual(result["outcome"], "inspection")
+        self.assertEqual(evidence.getvalue(), b"")
+
+    def test_inventory_output_failure_preserves_verified_inspection(self):
+        class Unavailable(io.BytesIO):
+            def write(self, data):
+                raise OSError("fixture unavailable")
+
+        self.baseline()
+        report = self.execute(copy=False, inventory_output=Unavailable())
+        self.assertEqual(report["outcome"], "inspection")
+        self.assertEqual(report["observed_inventory_sha256"], self.service.digest())
 
     def test_copy_and_restart_preserve_exact_originals_existing_assets_and_support(self):
         self.baseline()
@@ -440,6 +501,16 @@ class PortableMigration(Scenario):
         self.service.active_writer = None
         self.service.workflow_link = True
         self.assertEqual(self.execute()["reason"], "migration_job_or_legacy_writers_unverified")
+        self.assertFalse(self.service.attempted_uploads)
+
+    def test_copy_requires_retired_maintenance_registration_in_the_staged_revision(self):
+        self.baseline()
+        maintenance = ".github/workflows/maintain-package-history.yml"
+        self.service.writers = [writer for writer in self.service.writers if writer["path"] != maintenance]
+        self.assertEqual(len(self.service.writers), 13)
+        result = self.execute()
+        self.assertEqual(result["outcome"], "precondition_failed")
+        self.assertEqual(result["reason"], "migration_job_or_legacy_writers_unverified")
         self.assertFalse(self.service.attempted_uploads)
 
     def test_rejects_changed_inventory_and_unexpected_release_pagination(self):

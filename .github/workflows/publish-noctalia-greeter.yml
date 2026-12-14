@@ -25,10 +25,7 @@ permissions:
 env:
   UPSTREAM_REPOSITORY: noctalia-dev/noctalia-greeter
   SECURITY_FIX: e025d3fce796668b48ad33ad3fc49686452f29ce
-  REPO_NAME: t4t3z0r
   PACKAGE_NAME: noctalia-greeter-t4t3z0r
-  RELEASE_TAG: arch-repo
-  SIGNING_SUBKEY: A2A5AEC28C6D94EF2FB3EC75AC3E97B561D89610
 
 jobs:
   validate:
@@ -41,6 +38,10 @@ jobs:
     defaults:
       run:
         shell: bash
+
+    outputs:
+      selected_source: ${{ steps.source-selection.outputs.selected_source }}
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
 
     steps:
       - name: Install validation dependencies
@@ -183,12 +184,16 @@ jobs:
             > evidence/upstream-tag-verification.json
 
       - name: Verify selected manifest source
+        id: source-selection
         env:
           SOURCE_TAG: ${{ inputs.source_tag }}
         run: |
           set -euo pipefail
+          verified_tag="$(jq -er '.tag' evidence/upstream-tag-verification.json)"
+          test "$verified_tag" = "$SOURCE_TAG"
           python3 scripts/package-pipeline/verify_validation_source.py \
-            --package noctalia-greeter-t4t3z0r --source "$SOURCE_TAG"
+            --package noctalia-greeter-t4t3z0r --source "$verified_tag"
+          printf 'selected_source=%s\n' "$verified_tag" >> "$GITHUB_OUTPUT"
 
       - name: Create package source
         run: |
@@ -242,7 +247,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p candidate evidence/package-root
+          mkdir -p candidate diagnostics/package-root
 
           pkg="$(
             find build/noctalia-greeter \
@@ -299,7 +304,7 @@ jobs:
           fi
 
           bsdtar -xf "$pkg" \
-            -C evidence/package-root
+            -C diagnostics/package-root
 
           for binary in \
             usr/bin/noctalia-greeter \
@@ -308,7 +313,7 @@ jobs:
           do
             {
               echo "=== $binary ==="
-              ldd "evidence/package-root/$binary"
+              ldd "diagnostics/package-root/$binary"
               echo
             } >> evidence/ldd.txt
           done
@@ -371,6 +376,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned candidate and evidence
+        id: candidate
         uses: actions/upload-artifact@v4
         with:
           name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-candidate
@@ -378,6 +384,18 @@ jobs:
             candidate/
             evidence/
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload unsigned build diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-diagnostics
+          path: |
+            diagnostics/
+            evidence/
+          if-no-files-found: ignore
           retention-days: 7
 
   approval-ready:
@@ -389,16 +407,22 @@ jobs:
     steps:
       - name: Send Pushover approval notification
         env:
+          CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
           SOURCE_TAG: ${{ inputs.source_tag }}
         run: |
           set -euo pipefail
 
+          if [[ ! "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo '::error::Required unsigned candidate artifact ID is missing or invalid'
+            exit 1
+          fi
+
           test -n "$PUSHOVER_APP_TOKEN"
           test -n "$PUSHOVER_USER_KEY"
 
-          curl \
+          curl --max-time 15 \
             --fail \
             --silent \
             --show-error \
@@ -420,151 +444,86 @@ jobs:
     needs:
       - validate
       - approval-ready
-    if: inputs.publish == true
-
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish == true &&
+      needs.validate.outputs.artifact_id != ''
     runs-on: ubuntu-latest
-
+    timeout-minutes: 120
     environment:
       name: arch-repo-publish
-
     permissions:
+      actions: read
       contents: write
-
     concurrency:
       group: arch-repo-publish
       cancel-in-progress: false
       queue: max
-
     container:
       image: archlinux:latest
-
     defaults:
       run:
         shell: bash
-
     steps:
       - name: Install publishing dependencies
-        run: |
-          set -euo pipefail
-
-          pacman -Syu --noconfirm --needed \
-            git \
-            github-cli \
-            gnupg \
-            python \
-            libarchive diffutils
+        id: setup
+        run: pacman -Syu --noconfirm --needed git gnupg python libarchive zstd
 
       - name: Checkout package infrastructure
+        id: checkout
         uses: actions/checkout@v6
-
-      - name: Trust checked-out repository
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Download exact validated candidate
-        uses: actions/download-artifact@v8
         with:
-          name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-candidate
-          path: validated
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Verify validated candidate
+      - name: Run protected publisher
+        id: publisher
+        uses: ./.github/actions/publish-package
+        with:
+          package: ${{ env.PACKAGE_NAME }}
+          workflow-inputs: ${{ toJSON(inputs) }}
+          selected-source: ${{ needs.validate.outputs.selected_source }}
+          artifact-id: ${{ needs.validate.outputs.artifact_id }}
+          signing-key: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
+          signing-passphrase: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
+          pushover-token: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          pushover-user: ${{ secrets.PUSHOVER_USER_KEY }}
+
+      - name: Report protected publisher setup failure
+        if: >-
+          failure() && !cancelled() && steps.publisher.outcome == 'skipped' &&
+          (steps.setup.outcome == 'failure' || steps.checkout.outcome == 'failure')
+        continue-on-error: true
+        working-directory: /tmp
+        env:
+          FAILED_SETUP_STEP: ${{ steps.checkout.outcome == 'failure' && 'infrastructure checkout' || 'dependency installation' }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
         run: |
-          set -euo pipefail
+          report() {
+            printf '%s\n' "$1"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY" || :
+          }
 
-          checksum_file="validated/evidence/package-SHA256SUMS"
-          test -s "$checksum_file"
-
-          read -r expected_sha package_file < "$checksum_file"
-
-          case "$package_file" in
-            noctalia-greeter-t4t3z0r-*.pkg.tar.zst)
-              ;;
-            *)
-              echo "Unexpected package filename: $package_file" >&2
-              exit 1
-              ;;
-          esac
-
-          pkg="validated/candidate/${package_file}"
-          test -f "$pkg"
-
-          actual_sha="$(
-            sha256sum "$pkg" \
-              | awk '{print $1}'
-          )"
-
-          if [[ "$actual_sha" != "$expected_sha" ]]; then
-            echo "Validated package SHA-256 mismatch" >&2
-            echo "Expected: $expected_sha" >&2
-            echo "Actual:   $actual_sha" >&2
+          message="Publication is unresolved. The result is unavailable because $FAILED_SETUP_STEP failed."
+          report '## Package publication result'
+          report ''
+          report "$message"
+          if ! command -v curl >/dev/null || [[ -z "$PUSHOVER_APP_TOKEN" || -z "$PUSHOVER_USER_KEY" ]]; then
+            report '- Pushover notification unavailable (curl or credentials missing)'
+            exit 0
+          fi
+          if status="$(curl -q --silent --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            --form-string "token=$PUSHOVER_APP_TOKEN" \
+            --form-string "user=$PUSHOVER_USER_KEY" \
+            --form-string 'title=Package publication result' \
+            --form-string "message=$message" \
+            --form-string "url=https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --form-string 'url_title=View publication run' \
+            https://api.pushover.net/1/messages.json)" && [[ "$status" == 200 ]]; then
+            report '- Pushover notification accepted'
+          else
+            report '- Pushover notification failed'
             exit 1
           fi
-
-          mkdir -p package-output
-          cp "$pkg" package-output/
-
-          {
-            echo "PACKAGE_FILE=$package_file"
-            echo "PACKAGE_SHA256=$actual_sha"
-          } >> "$GITHUB_ENV"
-
-      - name: Import repository signing subkey
-        env:
-          ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
-        run: |
-          set -euo pipefail
-
-          test -n "$ARCH_REPO_SIGNING_KEY"
-
-          printf '%s\n' "$ARCH_REPO_SIGNING_KEY" \
-            | gpg --batch --import
-
-          gpg --batch --list-secret-keys "$SIGNING_SUBKEY"
-
-      - name: Sign approved package
-        env:
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-
-          pkg="package-output/${PACKAGE_FILE}"
-
-          printf '%s' "$ARCH_REPO_SIGNING_PASSPHRASE" \
-            | gpg \
-                --batch \
-                --yes \
-                --pinentry-mode loopback \
-                --passphrase-fd 0 \
-                --local-user "${SIGNING_SUBKEY}!" \
-                --output "${pkg}.sig" \
-                --detach-sign \
-                "$pkg"
-
-          gpg --verify "${pkg}.sig" "$pkg"
-
-      - name: Assemble signed repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: bash scripts/package-pipeline/assemble-repository.sh
-
-      - name: Publish rolling Arch repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/package-pipeline/publish-repository.sh
-
-      - name: Publication summary
-        run: |
-          {
-            echo '## Published noctalia-greeter'
-            echo
-            echo "- Upstream tag: \`${{ inputs.source_tag }}\`"
-            echo "- Package: \`${PACKAGE_FILE}\`"
-            echo "- Package SHA-256: \`${PACKAGE_SHA256}\`"
-            echo "- Repository: \`${REPO_NAME}\`"
-            echo '- Human signing approval: **PASSED**'
-            echo '- Package and repository databases signed'
-          } >> "$GITHUB_STEP_SUMMARY"

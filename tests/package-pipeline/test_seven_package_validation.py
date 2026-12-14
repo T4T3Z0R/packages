@@ -124,7 +124,8 @@ class SevenPackageValidation(unittest.TestCase):
 
                 artifact = (f"{package}-${{{{ github.run_id }}}}-"
                             f"${{{{ github.run_attempt }}}}-candidate")
-                self.assertEqual(src.count("name: " + artifact), 2)
+                self.assertEqual(src.count("name: " + artifact), 1)
+                self.assertIn("artifact-id: ${{ needs.validate.outputs.artifact_id }}", src)
                 self.assertIn("name: arch-repo-publish", src)
 
     def test_ledger_requires_source_verification_before_acceptance(self):
@@ -151,6 +152,17 @@ class SevenPackageValidation(unittest.TestCase):
                           "fingerprint": lambda sha, name: "a" * 64}
                 self.assertEqual(classify(run, jobs, artifacts, **kwargs),
                                  "validated")
+                if package.startswith("noctalia-"):
+                    jobs[0]["steps"].append({"name": "Upload unsigned build diagnostics", "conclusion": "failure"})
+                    self.assertEqual(classify(run, jobs, artifacts, **kwargs), "validated")
+                    jobs[2]["conclusion"] = "failure"
+                    run["conclusion"] = "failure"
+                    self.assertEqual(classify(run, jobs, artifacts, **kwargs), "manual_review")
+                    jobs[2]["conclusion"] = "skipped"
+                    jobs[0]["conclusion"] = "failure"
+                    jobs[0]["steps"][1]["conclusion"] = "failure"
+                    self.assertEqual(classify(run, jobs, artifacts, **kwargs), "retry")
+                    jobs[0]["conclusion"] = jobs[0]["steps"][1]["conclusion"] = run["conclusion"] = "success"
                 jobs[0]["steps"][0]["conclusion"] = "skipped"
                 self.assertEqual(classify(run, jobs, artifacts, **kwargs),
                                  "retry")

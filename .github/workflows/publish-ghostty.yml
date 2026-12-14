@@ -18,9 +18,6 @@ permissions:
 
 env:
   PACKAGE_NAME: ghostty
-  REPO_NAME: t4t3z0r
-  RELEASE_TAG: arch-repo
-  SIGNING_SUBKEY: A2A5AEC28C6D94EF2FB3EC75AC3E97B561D89610
 
 jobs:
   validate:
@@ -32,6 +29,10 @@ jobs:
     defaults:
       run:
         shell: bash
+
+    outputs:
+      selected_source: ${{ steps.source-selection.outputs.selected_source }}
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
 
     steps:
       - name: Install Arch build dependencies
@@ -55,10 +56,13 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Load verified Ghostty source selection
+        id: source-selection
         run: |
           set -euo pipefail
-          python3 scripts/package-pipeline/verify_source_contract.py --package ghostty |
-            python3 -c 'import json,sys; d=json.load(sys.stdin); print("PKGVER="+d["source_value"]); print("PKGREL="+str(d["pkgrel"]))' >> "$GITHUB_ENV"
+          selection="$(python3 scripts/package-pipeline/verify_source_contract.py --package ghostty)"
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print("PKGVER="+d["source_value"]); print("PKGREL="+str(d["pkgrel"]))' <<< "$selection" >> "$GITHUB_ENV"
+          python3 -c 'import json,sys; print("selected_source="+json.load(sys.stdin)["source_ref"])' \
+            <<< "$selection" >> "$GITHUB_OUTPUT"
 
       - name: Verify pinned recipe and compiler
         run: |
@@ -140,6 +144,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned candidate and evidence
+        id: candidate
         uses: actions/upload-artifact@v4
         with:
           name: ghostty-${{ github.run_id }}-${{ github.run_attempt }}-candidate
@@ -157,13 +162,19 @@ jobs:
     steps:
       - name: Send Pushover approval notification
         env:
+          CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
         run: |
           set -euo pipefail
+
+          if [[ ! "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo '::error::Required unsigned candidate artifact ID is missing or invalid'
+            exit 1
+          fi
           test -n "$PUSHOVER_APP_TOKEN"
           test -n "$PUSHOVER_USER_KEY"
-          curl --fail --silent --show-error \
+          curl --max-time 15 --fail --silent --show-error \
             --form-string "token=$PUSHOVER_APP_TOKEN" \
             --form-string "user=$PUSHOVER_USER_KEY" \
             --form-string 'title=Package approval required' \
@@ -175,11 +186,17 @@ jobs:
   publish:
     name: Sign and publish approved Ghostty split packages
     needs: [validate, approval-ready]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish == true &&
+      needs.validate.outputs.artifact_id != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     environment:
       name: arch-repo-publish
     permissions:
+      actions: read
       contents: write
     concurrency:
       group: arch-repo-publish
@@ -190,124 +207,65 @@ jobs:
     defaults:
       run:
         shell: bash
-
     steps:
       - name: Install publishing dependencies
-        run: |
-          set -euo pipefail
-          pacman -Syu --noconfirm --needed \
-            git github-cli gnupg python libarchive diffutils zstd
+        id: setup
+        run: pacman -Syu --noconfirm --needed git gnupg python libarchive zstd
 
       - name: Checkout package infrastructure
+        id: checkout
         uses: actions/checkout@v6
-
-      - name: Load verified Ghostty source selection
-        run: |
-          set -euo pipefail
-          python3 scripts/package-pipeline/verify_source_contract.py --package ghostty |
-            python3 -c 'import json,sys; d=json.load(sys.stdin); print("PKGVER="+d["source_value"]); print("PKGREL="+str(d["pkgrel"]))' >> "$GITHUB_ENV"
-
-      - name: Trust checked-out repository
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Download exact validated candidate
-        uses: actions/download-artifact@v8
         with:
-          name: ghostty-${{ github.run_id }}-${{ github.run_attempt }}-candidate
-          path: validated
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Verify validated candidate
-        run: |
-          set -euo pipefail
-          test -s validated/evidence/package-names.txt
-          test -s validated/evidence/package-SHA256SUMS
-          mapfile -t files < validated/evidence/package-names.txt
-          (( ${#files[@]} == 4 || ${#files[@]} == 5 ))
-          expected=(ghostty ghostty-shell-integration ghostty-terminfo ghostty-nautilus)
-          if (( ${#files[@]} == 5 )); then expected+=(ghostty-debug); fi
-          for i in "${!files[@]}"; do
-            [[ "${files[i]}" == "${expected[i]}-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
-          done
-          (cd validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
-          mapfile -t actual < <(find validated/candidate -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
-          mapfile -t expected_files < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
-          [[ "${actual[*]}" == "${expected_files[*]}" ]]
-          for i in "${!files[@]}"; do
-            bsdtar -xOf "validated/candidate/${files[i]}" .PKGINFO |
-              grep -Fxq "pkgname = ${expected[i]}"
-          done
-          mkdir -p package-output
-          for file in "${files[@]}"; do
-            cp -- "validated/candidate/$file" package-output/
-          done
-          additional="$(printf '%s ' "${files[@]:1}")"
-          {
-            echo "PACKAGE_FILE=${files[0]}"
-            echo "ADDITIONAL_PACKAGE_FILES=${additional% }"
-          } >> "$GITHUB_ENV"
+      - name: Run protected publisher
+        id: publisher
+        uses: ./.github/actions/publish-package
+        with:
+          package: ${{ env.PACKAGE_NAME }}
+          workflow-inputs: ${{ toJSON(inputs) }}
+          selected-source: ${{ needs.validate.outputs.selected_source }}
+          artifact-id: ${{ needs.validate.outputs.artifact_id }}
+          signing-key: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
+          signing-passphrase: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
+          pushover-token: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          pushover-user: ${{ secrets.PUSHOVER_USER_KEY }}
 
-      - name: Refuse existing version collisions
+      - name: Report protected publisher setup failure
+        if: >-
+          failure() && !cancelled() && steps.publisher.outcome == 'skipped' &&
+          (steps.setup.outcome == 'failure' || steps.checkout.outcome == 'failure')
+        continue-on-error: true
+        working-directory: /tmp
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          FAILED_SETUP_STEP: ${{ steps.checkout.outcome == 'failure' && 'infrastructure checkout' || 'dependency installation' }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
         run: |
-          set -euo pipefail
-          remote_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
-          read -r -a extras <<< "$ADDITIONAL_PACKAGE_FILES"
-          for package in "$PACKAGE_FILE" "${extras[@]}"; do
-            if grep -Fxq "$package" <<< "$remote_assets"; then
-              echo "Package version already exists in rolling release: $package" >&2
-              exit 1
-            fi
-          done
+          report() {
+            printf '%s\n' "$1"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY" || :
+          }
 
-      - name: Import repository signing subkey
-        env:
-          ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
-        run: |
-          set -euo pipefail
-          test -n "$ARCH_REPO_SIGNING_KEY"
-          printf '%s\n' "$ARCH_REPO_SIGNING_KEY" | gpg --batch --import
-          gpg --batch --list-secret-keys "$SIGNING_SUBKEY"
-
-      - name: Sign approved packages
-        env:
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          read -r -a extras <<< "$ADDITIONAL_PACKAGE_FILES"
-          for name in "$PACKAGE_FILE" "${extras[@]}"; do
-            package="package-output/$name"
-            printf '%s' "$ARCH_REPO_SIGNING_PASSPHRASE" |
-              gpg --batch --yes --pinentry-mode loopback \
-                --passphrase-fd 0 \
-                --local-user "${SIGNING_SUBKEY}!" \
-                --output "${package}.sig" \
-                --detach-sign "$package"
-            gpg --verify "${package}.sig" "$package"
-          done
-
-      - name: Assemble signed repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: bash scripts/package-pipeline/assemble-repository.sh
-
-      - name: Publish rolling Arch repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/package-pipeline/publish-repository.sh
-
-      - name: Publication summary
-        run: |
-          {
-            echo '## Published Ghostty split packages'
-            echo
-            echo "- Main package: \`$PACKAGE_FILE\`"
-            echo "- Additional packages: \`$ADDITIONAL_PACKAGE_FILES\`"
-            echo "- Repository: \`$REPO_NAME\`"
-            echo '- Human signing approval: **PASSED**'
-            echo '- Packages and repository databases signed'
-          } >> "$GITHUB_STEP_SUMMARY"
+          message="Publication is unresolved. The result is unavailable because $FAILED_SETUP_STEP failed."
+          report '## Package publication result'
+          report ''
+          report "$message"
+          if ! command -v curl >/dev/null || [[ -z "$PUSHOVER_APP_TOKEN" || -z "$PUSHOVER_USER_KEY" ]]; then
+            report '- Pushover notification unavailable (curl or credentials missing)'
+            exit 0
+          fi
+          if status="$(curl -q --silent --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            --form-string "token=$PUSHOVER_APP_TOKEN" \
+            --form-string "user=$PUSHOVER_USER_KEY" \
+            --form-string 'title=Package publication result' \
+            --form-string "message=$message" \
+            --form-string "url=https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --form-string 'url_title=View publication run' \
+            https://api.pushover.net/1/messages.json)" && [[ "$status" == 200 ]]; then
+            report '- Pushover notification accepted'
+          else
+            report '- Pushover notification failed'
+            exit 1
+          fi

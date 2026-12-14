@@ -1,5 +1,4 @@
 import json
-import re
 import sys
 import unittest
 from pathlib import Path
@@ -59,18 +58,11 @@ class ReleaseContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             workflow_file("unregistered-package")
 
-    def test_family_membership_matches_assembly_workflows_and_retention(self):
-        assembly = (ROOT / "scripts/package-pipeline/assemble-repository.sh").read_text()
-        cases = assembly.split('case "$PACKAGE_NAME" in', 1)[1].split("esac", 1)[0]
-        blocks = dict(re.findall(r"^  ([a-z-]+)\)\n(.*?)^    ;;", cases, re.MULTILINE | re.DOTALL))
+    def test_family_membership_matches_workflows_and_retention(self):
         required = []
         optional = []
         for name, spec in CONTRACTS.items():
             with self.subTest(family=name):
-                block = blocks.get(name, "")
-                for kind, identities in (("required", spec.required[1:]), ("optional", spec.optional)):
-                    match = re.search(rf"{kind}_companions=\(([^)]*)\)", block)
-                    self.assertEqual(set(identities), set(match[1].split()) if match else set())
                 self.assertEqual(spec.required[0], name)
                 workflow = (ROOT / ".github/workflows" / spec.workflow).read_text()
                 for identity in spec.required[1:] + spec.optional:

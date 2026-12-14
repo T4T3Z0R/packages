@@ -138,11 +138,26 @@ class CandidateTests(ScratchTests):
             self.assertEqual(result["broot"].path.name, PKG)
         self.assertEqual(recipe_version("epoch=0\n", "2", 1), "2-1")
 
-    def test_wezterm_requires_debug(self):
-        path = filename("wezterm", "2-1", "x86_64")
-        archive = zipped(self.root / "candidate.zip", {path: package_bytes("wezterm", "2-1", "x86_64")[0]})
-        with self.assertRaisesRegex(PreparationError, "Missing required"):
-            extract_candidates(approved(archive, family="wezterm"), archive, self.root / "candidate")
+    def test_required_split_members_cannot_be_omitted(self):
+        cases = (
+            ("ghostty", ("ghostty", "ghostty-shell-integration", "ghostty-nautilus"), "ghostty-terminfo"),
+            ("syncthing", ("syncthing", "syncthing-discosrv"), "syncthing-relaysrv"),
+            ("wezterm", ("wezterm",), "wezterm-debug"),
+        )
+        for family, members, omitted in cases:
+            with self.subTest(family=family):
+                packages = {
+                    filename(name, "2-1", "x86_64"): package_bytes(name, "2-1", "x86_64")[0]
+                    for name in (*members, omitted)
+                }
+                archive = zipped(self.root / f"{family}.zip", packages)
+                self.assertEqual(set(extract_candidates(approved(archive, family=family), archive,
+                                                        self.root / family)), {*members, omitted})
+                del packages[filename(omitted, "2-1", "x86_64")]
+                incomplete = zipped(self.root / f"{family}-incomplete.zip", packages)
+                with self.assertRaisesRegex(PreparationError, "Missing required candidate family member"):
+                    extract_candidates(approved(incomplete, family=family), incomplete,
+                                       self.root / f"{family}-incomplete")
 
     def test_unrelated_packages_and_duplicate_candidate_identity_are_rejected(self):
         payload = package_bytes("broot", "2-1", "x86_64")[0]
@@ -525,7 +540,7 @@ class SigningTests(SigningFixture):
 
     @unittest.skipUnless(shutil.which("repo-add") and shutil.which("vercmp") and shutil.which("bsdtar"),
                          "requires native Arch repo-add, vercmp and bsdtar")
-    def test_native_zstd_incremental_repo_add_retains_unrelated_entries(self):
+    def test_native_zstd_incremental_repo_add_updates_split_family_and_retains_unrelated_entries(self):
         seed = self.root / "predecessor"
         seed.mkdir()
         package_dir = self.root / "pool"
@@ -538,11 +553,12 @@ class SigningTests(SigningFixture):
             return path, sha(data), len(data)
 
         old_main, _, _ = package("broot", "9-1")
+        old_debug, _, _ = package("broot-debug", "9-1")
         old_unrelated, _, _ = package("yazi", "1-1")
-        for payload in (old_main, old_unrelated):
+        for payload in (old_main, old_debug, old_unrelated):
             self.sign(payload, signature_path(payload))
         subprocess.run(["repo-add", "--include-sigs", seed / "t4t3z0r.db.tar.zst",
-                        old_main, old_unrelated], check=True, capture_output=True)
+                        old_main, old_debug, old_unrelated], check=True, capture_output=True)
         for name in DATABASES:
             target = seed / name
             target.unlink()
@@ -552,7 +568,8 @@ class SigningTests(SigningFixture):
         entries = verify_metadata(seed, self.verify)
 
         upgraded, digest, size = package("broot", "1:2-1")
-        archive = zipped(self.root / "candidate.zip", {upgraded.name: upgraded.read_bytes()})
+        debug, _, _ = package("broot-debug", "1:2-1")
+        archive = zipped(self.root / "candidate.zip", {path.name: path.read_bytes() for path in (upgraded, debug)})
         candidates = extract_candidates(approved(archive, version="1:2-1"), archive, self.root / "candidate")
         self.assertEqual((candidates["broot"].sha256, candidates["broot"].size), (digest, size))
         verify_pool(Inventory(RELEASE_ID, assets_for(*entries.values())), entries, "broot", candidates)
@@ -560,6 +577,7 @@ class SigningTests(SigningFixture):
         build_successor(seed, entries, candidates, output, self.sign, self.verify)
         actual = verify_metadata(output, self.verify)
         self.assertEqual(actual["broot"].version, "1:2-1")
+        self.assertEqual(actual["broot-debug"].version, "1:2-1")
         self.assertEqual(actual["yazi"], entries["yazi"])
         self.assertEqual(set(path.name for path in output.iterdir()), set(METADATA_FILES))
         self.assertEqual({name: (seed / name).read_bytes() for name in METADATA_FILES}, before)

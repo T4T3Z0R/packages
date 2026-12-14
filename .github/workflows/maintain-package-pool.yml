@@ -1,0 +1,120 @@
+name: Maintain signed package pool
+
+on:
+  workflow_dispatch:
+    inputs:
+      maintain:
+        description: Explicitly authorize maintenance
+        type: boolean
+        required: true
+        default: false
+      delete:
+        description: Delete the eligible batch when true, inspect when false
+        type: boolean
+        required: true
+        default: false
+      expected_revision:
+        description: Exact approved main revision
+        type: string
+        required: true
+      expected_current_head:
+        description: Exact current repo-metadata revision
+        type: string
+        required: true
+      family:
+        description: Registered package family to assess
+        type: string
+        required: true
+      historical_revisions:
+        description: JSON array of up to seven distinct exact historical ancestor OIDs
+        type: string
+        required: false
+        default: '[]'
+
+jobs:
+  maintain:
+    name: Maintain signed package pool
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.maintain == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment:
+      name: arch-repo-publish
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: arch-repo-publish
+      cancel-in-progress: false
+      queue: max
+    container:
+      image: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install operation dependencies
+        id: setup
+        run: pacman -Syu --noconfirm --needed git gnupg python libarchive zstd pacman
+
+      - name: Checkout package infrastructure
+        id: checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          clean: true
+          persist-credentials: false
+
+      - name: Run protected operation
+        id: operation
+        uses: ./.github/actions/package-operation
+        with:
+          operation: maintain
+          workflow-inputs: ${{ toJSON(inputs) }}
+          pushover-token: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          pushover-user: ${{ secrets.PUSHOVER_USER_KEY }}
+
+      - name: Report protected operation setup failure
+        id: setup-report
+        if: >-
+          failure() && !cancelled() && steps.operation.outcome == 'skipped' &&
+          (steps.setup.outcome == 'failure' || steps.checkout.outcome == 'failure')
+        continue-on-error: true
+        working-directory: /tmp
+        env:
+          OPERATION_TITLE: Package pool maintenance
+          FAILED_SETUP_STEP: ${{ steps.checkout.outcome == 'failure' && 'infrastructure checkout' || 'dependency installation' }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+        run: |
+          report() {
+            printf '%s\n' "$1"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY" || :
+          }
+
+          result='{"outcome":"unresolved","reason":"setup_failed","owner_attention":true}'
+          printf 'result=%s\nexit_status=unavailable\n' "$result" >> "$GITHUB_OUTPUT" || :
+          printf 'result=%s\nexit_status=unavailable\n' "$result"
+          message="$OPERATION_TITLE is unresolved. The result is unavailable because $FAILED_SETUP_STEP failed."
+          report "## $OPERATION_TITLE"
+          report ''
+          report "$message"
+          if ! command -v curl >/dev/null || [[ -z "$PUSHOVER_APP_TOKEN" || -z "$PUSHOVER_USER_KEY" ]]; then
+            report '- Pushover notification unavailable (curl or credentials missing)'
+            exit 0
+          fi
+          if status="$(curl -q --silent --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            --form-string "token=$PUSHOVER_APP_TOKEN" \
+            --form-string "user=$PUSHOVER_USER_KEY" \
+            --form-string "title=$OPERATION_TITLE" \
+            --form-string "message=$message" \
+            --form-string "url=https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --form-string 'url_title=View operation run' \
+            https://api.pushover.net/1/messages.json)" && [[ "$status" == 200 ]]; then
+            report '- Pushover notification accepted'
+          else
+            report '- Pushover notification failed'
+            exit 1
+          fi

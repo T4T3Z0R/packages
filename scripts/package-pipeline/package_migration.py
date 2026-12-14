@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -71,12 +72,16 @@ def record(name, asset):
     return None
 
 
-def inventory_digest(sources, dest):
+def canonical_inventory(sources, dest):
     def encode(inventory):
         return [inventory.release_id, {name: asdict(asset) for name, asset in inventory.assets.items()}]
 
     evidence = {"sources": {tag: encode(inv) for tag, inv in sources.items()}, "destination": encode(dest)}
-    return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+
+
+def inventory_digest(sources, dest):
+    return hashlib.sha256(canonical_inventory(sources, dest)).hexdigest()
 
 
 class Migration:
@@ -307,7 +312,7 @@ class Migration:
         self.result.unresolved = None
         return reconciled
 
-    def execute(self, workspace, plan_output):
+    def execute(self, workspace, plan_output, inventory_output):
         result = self.result
         self.transition()
         result.reason = "historical_inventory_unverified"
@@ -315,7 +320,8 @@ class Migration:
         result.reason = "destination_inventory_unverified"
         inventory = self.destination()
         self.expected = dict(inventory.assets)
-        digest = inventory_digest(self.sources, inventory)
+        canonical = canonical_inventory(self.sources, inventory)
+        digest = hashlib.sha256(canonical).hexdigest()
         result.observed_inventory_sha256 = digest
         if self.approved.copy and digest != self.approved.inventory_sha256:
             raise Stopped("precondition_failed", "approved_inventory_changed")
@@ -368,6 +374,15 @@ class Migration:
         self.verify_state(writer_checks=self.approved.copy)
         if not self.approved.copy:
             result.outcome, result.reason = "inspection", "inspection_verified"
+            if inventory_output is not None and all(
+                asset.public_url is None or asset_url_matches(asset.public_url, name, tag=tag)
+                for tag, release in (*self.sources.items(), (RELEASE_TAG, inventory))
+                for name, asset in release.assets.items()
+            ):
+                # Export the admitted bytes only. Reporting must preserve the inspection outcome.
+                with suppress(OSError):
+                    inventory_output.write(canonical)
+                    inventory_output.flush()
         elif result.remaining:
             result.outcome, result.reason = "partial_migration", "reconciled_upload_stopped_batch"
         elif result.confirmed_copies:
@@ -376,7 +391,7 @@ class Migration:
             result.outcome, result.reason = "already_migrated", "all_original_assets_already_present"
 
 
-def run_migration(*, root, inputs, output=None, plan_output=None):
+def run_migration(*, root, inputs, output=None, plan_output=None, inventory_output=None):
     """Run one isolated protected migration or inspection and return its exit code."""
     if output is None:
         output = sys.stdout
@@ -394,7 +409,7 @@ def run_migration(*, root, inputs, output=None, plan_output=None):
         result.outcome, result.reason = "precondition_failed", "private_workspace_unavailable"
         migration = Migration(api, public, approved, result, root)
         with tempfile.TemporaryDirectory(prefix="package-history-migration-") as directory:
-            migration.execute(Path(directory), plan_output)
+            migration.execute(Path(directory), plan_output, inventory_output)
     except Stopped as error:
         result.outcome, result.reason = error.outcome, error.reason
     except (PublisherAPIError, ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
