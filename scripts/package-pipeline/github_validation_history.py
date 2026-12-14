@@ -24,13 +24,13 @@ def github_api(endpoint):
     return json.loads(result.stdout)
 
 
-def fetch_pages(api, endpoint, collection):
+def fetch_pages(api, endpoint, collection, *, max_pages=MAX_PAGES):
     """Retrieve a complete GitHub collection, rejecting partial data."""
     items = []
     seen_ids = set()
     expected_count = None
 
-    for page in range(1, MAX_PAGES + 1):
+    for page in range(1, max_pages + 1):
         separator = "&" if "?" in endpoint else "?"
         url = (
             f"{endpoint}{separator}"
@@ -123,7 +123,7 @@ def run_evidence(api, repo, run_id):
     return jobs, artifacts
 
 
-def run_attempt_evidence(api, repo, run_id, attempt_number):
+def run_attempt_evidence(api, repo, run_id, attempt_number, *, max_pages=MAX_PAGES):
     """Read one exact workflow attempt and its complete job collection."""
     if type(run_id) is not int or run_id <= 0:
         raise ValueError("Invalid workflow run ID")
@@ -146,7 +146,7 @@ def run_attempt_evidence(api, repo, run_id, attempt_number):
     ):
         raise ValueError("Workflow attempt identity mismatch")
 
-    jobs = fetch_pages(api, f"{base}/jobs", "jobs")
+    jobs = fetch_pages(api, f"{base}/jobs", "jobs", max_pages=max_pages)
 
     for job in jobs:
         if job.get("run_id") != run_id:

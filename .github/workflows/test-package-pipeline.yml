@@ -131,7 +131,7 @@ jobs:
       - name: Verify package tooling
         run: |
           set -eu
-          for tool in bash python git gpg bsdtar zstd repo-add repo-remove makepkg diff; do
+          for tool in bash python git gpg bsdtar zstd vercmp repo-add repo-remove makepkg diff; do
             command -v "$tool" >/dev/null
             echo "PASS: $tool"
           done
@@ -419,6 +419,13 @@ jobs:
 
       - name: Run publication safety tests
         run: python -m unittest discover -s tests/package-pipeline -p "test_publication.py" -v
+
+      - name: Run replacement publisher admission, preparation and recovery tests
+        run: |
+          set -eu
+          python -m unittest discover -s tests/package-pipeline -p "test_publication_admission.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_publication_preparation.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_publication_orchestration.py" -v
 
       - name: Run retention and archival safety tests
         run: |

@@ -3,7 +3,7 @@
 
 import re
 
-from package_release_contract import SUPPORTED, VALIDATION_JOBS
+from package_release_contract import SUPPORTED, TEMPLATE_PACKAGES, VALIDATION_JOBS
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
@@ -12,6 +12,24 @@ PROTECTED_JOB_PREFIXES = (
     "Sign and publish",
     "Notify signing approval ready",
 )
+
+
+def unsigned_validation_steps(validation, package):
+    """Classify the source binding and upload steps of the unsigned job."""
+    steps = validation.get("steps", [])
+    if package in TEMPLATE_PACKAGES:
+        bound = [step for step in steps
+                 if step.get("name") == "Verify selected manifest source"]
+        if len(bound) != 1 or bound[0].get("conclusion") != "success":
+            return "retry"
+
+    uploads = [
+        step for step in steps
+        if step.get("name") == "Upload unsigned candidate and evidence"
+    ]
+    if len(uploads) != 1 or uploads[0].get("conclusion") != "success":
+        return "manual_review"
+    return "validated"
 
 
 def classify(run, jobs, artifacts, *, package, target, fingerprint):
@@ -68,20 +86,9 @@ def classify(run, jobs, artifacts, *, package, target, fingerprint):
     if validation.get("conclusion") != "success":
         return "manual_review"
 
-    steps = validation.get("steps", [])
-    if package in ("gameshell", "noctalia-custom",
-                   "noctalia-greeter-t4t3z0r"):
-        bound = [step for step in steps
-                 if step.get("name") == "Verify selected manifest source"]
-        if len(bound) != 1 or bound[0].get("conclusion") != "success":
-            return "retry"
-    uploads = [
-        step for step in steps
-        if step.get("name") == "Upload unsigned candidate and evidence"
-    ]
-
-    if len(uploads) != 1 or uploads[0].get("conclusion") != "success":
-        return "manual_review"
+    steps_result = unsigned_validation_steps(validation, package)
+    if steps_result != "validated":
+        return steps_result
 
     protected = [
         job for job in jobs
