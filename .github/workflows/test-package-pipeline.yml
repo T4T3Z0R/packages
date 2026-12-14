@@ -128,7 +128,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd
+        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd jq
 
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -139,7 +139,7 @@ jobs:
       - name: Verify package tooling
         run: |
           set -eu
-          for tool in bash python git gpg bsdtar zstd vercmp repo-add makepkg; do
+          for tool in bash python git gpg gpgconf bsdtar zstd vercmp repo-add makepkg jq curl runuser; do
             command -v "$tool" >/dev/null
             echo "PASS: $tool"
           done
