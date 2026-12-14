@@ -64,6 +64,13 @@ def response(url, payload=None, *, status=200, fields=None, body=None):
     return result
 
 
+def set_quota_header(handle, name, value):
+    key = f"X-RateLimit-{name}"
+    del handle.headers[key]
+    if value is not None:
+        handle.headers[key] = value
+
+
 def quota(*, rest_used=7, graphql_used=21, reset=RESET):
     def resource(used):
         return {"limit": 5000, "remaining": 5000 - used, "used": used, "reset": reset}
@@ -147,6 +154,26 @@ class GitHubTests(unittest.TestCase):
         self.assertIsNone(self.api.report()["rest_effective_remaining"])
         with self.assertRaises(BudgetError):
             self.api.require_forward()
+
+    def test_invalid_read_quota_revokes_previous_rest_capacity(self):
+        for field, value in (("Remaining", None), ("Remaining", "invalid"),
+                             ("Remaining", "5000"), ("Resource", "search"),
+                             ("Reset", "1"), ("Reset", str(RESET - 1))):
+            with self.subTest(field=field, value=value):
+                self.setUp()
+                self.capacity()
+                fields = headers()
+                if value is None:
+                    del fields[f"X-RateLimit-{field}"]
+                else:
+                    fields[f"X-RateLimit-{field}"] = value
+                self.send(main(OID), fields=fields)
+                self.assertEqual(self.api.get(MAIN_REF), main(OID))
+                self.assertIsNone(self.api.report()["rest_effective_remaining"])
+                for recovery in (False, True):
+                    with self.assertRaises(BudgetError):
+                        self.api.get(METADATA_REF, recovery=recovery)
+                self.assertEqual(self.opener.open.call_count, 2)
 
     def test_missing_and_malformed_capacity_resources_fail_closed(self):
         for record in ({}, {"limit": True, "used": 0, "remaining": 1000, "reset": RESET}):
@@ -249,6 +276,28 @@ class GitHubTests(unittest.TestCase):
         with self.assertRaises(BudgetError):
             self.commit("restoration")
         self.assertEqual(self.opener.open.call_count, 3)
+
+    def test_invalid_mutation_quota_keeps_commit_receipt_and_blocks_restoration_write(self):
+        for resource, remaining in ((None, "4993"), ("graphql", "invalid")):
+            with self.subTest(resource=resource, remaining=remaining):
+                self.setUp()
+                self.capacity()
+                fields = headers("graphql")
+                if resource is None:
+                    del fields["X-RateLimit-Resource"]
+                fields["X-RateLimit-Remaining"] = remaining
+                self.send({"data": {"createCommitOnBranch": {"commit": {"oid": OTHER_OID}}}}, fields=fields)
+                self.assertEqual(self.commit(), OTHER_OID)
+                self.send(main(OTHER_OID))
+                self.assertEqual(self.api.get(METADATA_REF, recovery=True), main(OTHER_OID))
+                with self.assertRaises(BudgetError):
+                    self.commit("restoration")
+                report = self.api.report()
+                self.assertEqual(report["graphql_mutation_attempts"], 1)
+                self.assertIsNone(report["graphql_effective_remaining"])
+                self.assertEqual(report["attempts"][1]["status"], 200)
+                self.assertEqual(report["attempts"][1]["request_id"], fields["X-GitHub-Request-Id"])
+                self.assertEqual(self.opener.open.call_count, 3)
 
     def test_graphql_application_error_consumes_successor_allocation(self):
         self.capacity()

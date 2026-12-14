@@ -19,6 +19,17 @@ UPLOAD_LIMIT = 12
 SERVICE_LIMIT = 1_000
 INVENTORY_READS = 4
 COMMIT_READS = 4
+MAINTENANCE_REVISION_LIMIT = 8
+MAINTENANCE_NOMINATION_LIMIT = MAINTENANCE_REVISION_LIMIT - 1  # The current head cannot be nominated.
+MAINTENANCE_DELETE_LIMIT = 12
+MAINTENANCE_ADMISSION_READS = 4
+MAINTENANCE_PLAN_READS = (1 + 2 * MAINTENANCE_REVISION_LIMIT
+                          + MAINTENANCE_NOMINATION_LIMIT + INVENTORY_READS)
+MAINTENANCE_CHECK_READS = INVENTORY_READS + 2  # Inventory, main, metadata head.
+MAINTENANCE_PER_DELETE = INVENTORY_READS + 2  # Inventory, metadata head, DELETE.
+MAINTENANCE_REST_LIMIT = (MAINTENANCE_ADMISSION_READS + MAINTENANCE_PLAN_READS
+                          + 2 * MAINTENANCE_CHECK_READS
+                          + MAINTENANCE_PER_DELETE * MAINTENANCE_DELETE_LIMIT)
 CLEANUP_REST_ATTEMPTS = 2 + 2 * INVENTORY_READS + 2 * UPLOAD_LIMIT
 RESTORATION_READS = INVENTORY_READS + 1 + COMMIT_READS + 1
 REST_FAILURE_RESERVE = COMMIT_READS + RESTORATION_READS + CLEANUP_REST_ATTEMPTS
@@ -144,7 +155,7 @@ class Capacity:
         if (
             all(type(value) is int and value >= 0
                 for value in (limit, remaining, used, reset))
-            and limit > 0 and remaining <= limit and used <= limit and reset > 0
+            and limit > 0 and remaining + used <= limit and reset > 0
         ):
             return cls(max(0, min(remaining, min(limit, SERVICE_LIMIT) - used)),
                        reset)
@@ -155,11 +166,11 @@ class Capacity:
 
 
 def observe_capacity(previous, observed):
-    if observed is None:
-        return previous
+    if observed is None or observed.reset <= time.time():
+        return None
     if previous is not None:
         if observed.reset < previous.reset:
-            return previous
+            return None
         if observed.reset == previous.reset:
             return Capacity(min(previous.remaining, observed.remaining),
                             observed.reset)
@@ -172,9 +183,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class GitHub:
-    """Use one instance for a single publication or protected operator restoration."""
+    """Use one instance for a single protected repository operation."""
 
-    def __init__(self, *, opener=None, operator=False):
+    def __init__(self, *, opener=None, operator=False, maintenance=False):
+        if operator and maintenance:
+            raise ValueError("Select one GitHub operation profile")
         token = os.environ.get("GITHUB_TOKEN")
         if not token or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
             raise ValueError("A workflow GITHUB_TOKEN is required")
@@ -188,7 +201,11 @@ class GitHub:
         self._admission_reads = set()
         self._admitted = False
         self._operator = operator
+        self._maintenance = maintenance
         self._rest_limit = OPERATOR_REST_LIMIT if operator else REST_LIMIT
+        if maintenance:
+            self._rest_limit = MAINTENANCE_REST_LIMIT
+        self._maintenance_targets = None
         self._phase = "forward"
         self._recovery_attempts = 0
         self._upload_reconciliation_attempts = 0
@@ -200,12 +217,12 @@ class GitHub:
 
     def report(self):
         """Return counts and the five quota fields for every attempt."""
-        return {
+        result = {
             "rest_attempts": self._rest_attempts,
             "upload_attempts": self._upload_attempts,
             "recovery_rest_attempts": self._recovery_attempts,
             "upload_reconciliation_rest_attempts": self._upload_reconciliation_attempts,
-            "cleanup_delete_attempts": len(self._delete_attempts),
+            "cleanup_delete_attempts": 0 if self._maintenance else len(self._delete_attempts),
             "graphql_mutation_attempts": len(self._mutations),
             "graphql_reported_used": self._graphql_reported_used,
             "graphql_effective_remaining": self._remaining(self._graphql),
@@ -220,6 +237,10 @@ class GitHub:
                 for attempt in self._attempts
             ],
         }
+        if self._maintenance:
+            result["maintenance_delete_attempts"] = len(self._delete_attempts)
+            result["rest_limit"] = self._rest_limit
+        return result
 
     @staticmethod
     def _remaining(capacity):
@@ -239,12 +260,17 @@ class GitHub:
             raise BudgetError("Insufficient GraphQL point capacity")
 
     def admit_capacity(self):
+        self._admit_capacity(core_only=self._maintenance, rest_attempts=(
+            MAINTENANCE_PLAN_READS if self._maintenance else self._rest_limit - self._rest_attempts - 1
+        ))
+
+    def _admit_capacity(self, *, core_only, rest_attempts):
         if "quota" in self._admission_reads:
             raise BudgetError("Admission quota snapshot already attempted")
         self._admission_reads.add("quota")
         response = self._request("rest", "GET", f"{API}/rate_limit")
         resources = response.json_object().get("resources")
-        for name in ("core", "graphql"):
+        for name in ("core",) if core_only else ("core", "graphql"):
             record = resources.get(name) if isinstance(resources, dict) else None
             if not isinstance(record, dict):
                 raise MalformedResponse("Missing GitHub quota resource", response)
@@ -257,15 +283,16 @@ class GitHub:
             setattr(self, attr, observe_capacity(getattr(self, attr), capacity))
             if name == "graphql":
                 self._graphql_reported_used = record["used"]
-        self._require_rest(self._rest_limit - self._rest_attempts)
-        self._require_graphql((1 if self._operator else 2) * GRAPHQL_POINT_ALLOWANCE)
+        self._require_rest(rest_attempts)
+        if not core_only:
+            self._require_graphql((1 if self._operator else 2) * GRAPHQL_POINT_ALLOWANCE)
         self._admitted = True
 
     def require_forward(self, *, rest_attempts=0):
         """Check headroom before forward work, leaving recovery capacity intact."""
         if type(rest_attempts) is not int or rest_attempts < 0:
             raise ValueError("Invalid forward REST allocation")
-        if self._operator or not self._admitted or self._phase != "forward":
+        if self._operator or self._maintenance or not self._admitted or self._phase != "forward":
             raise BudgetError("Forward GitHub requests require publication admission and forward phase")
         if self._mutations:
             raise BudgetError("Successor mutation already attempted")
@@ -285,7 +312,7 @@ class GitHub:
         self._phase = "forward"
 
     def require_recovery(self, *, rest_attempts, mutation=False):
-        if not self._admitted or (not self._operator
+        if self._maintenance or not self._admitted or (not self._operator
                 and self._recovery_attempts + rest_attempts > REST_FAILURE_RESERVE):
             raise BudgetError("Recovery REST allocation unavailable")
         self._require_rest(rest_attempts)
@@ -298,6 +325,8 @@ class GitHub:
                 break
         else:
             raise ValueError("Unauthorized admission endpoint")
+        if self._maintenance and kind == 1:
+            raise ValueError("Maintenance cannot read candidate artifacts")
         if "quota" in self._admission_reads or kind in self._admission_reads:
             raise BudgetError("Admission read already attempted or admission closed")
         self._admission_reads.add(kind)
@@ -307,6 +336,12 @@ class GitHub:
         return self.get_response(endpoint, recovery=recovery).json_object()
 
     def get_response(self, endpoint, *, recovery=False):
+        if self._maintenance:
+            if recovery or not (endpoint == MAIN_REF or METADATA_AND_POOL_READ.fullmatch(endpoint)
+                                or HISTORY_COMPARE.fullmatch(endpoint)):
+                raise ValueError("Unauthorized maintenance REST endpoint")
+            self.require_maintenance(1)
+            return self._request("rest", "GET", f"{API}/{endpoint}")
         if (METADATA_AND_POOL_READ.fullmatch(endpoint) is None and endpoint != MAIN_REF
                 and not (self._operator and recovery and HISTORY_COMPARE.fullmatch(endpoint))):
             raise ValueError("Unauthorized GitHub REST endpoint")
@@ -336,6 +371,9 @@ class GitHub:
         if self._upload_attempts >= UPLOAD_LIMIT:
             raise BudgetError("Release upload attempt limit reached")
         self.require_forward(rest_attempts=1 + INVENTORY_READS)
+        return self._send_upload(release_id, name, data, size=size, label=label)
+
+    def _send_upload(self, release_id, name, data, *, size, label=None):
         params = {"name": name}
         if label is not None:
             params["label"] = label
@@ -358,8 +396,38 @@ class GitHub:
         if response.attempt.status != 204:
             raise MalformedResponse("Deletion response is not HTTP 204", response)
 
+    def require_maintenance(self, rest_attempts):
+        if (not self._maintenance or not self._admitted or type(rest_attempts) is not int
+                or rest_attempts <= 0):
+            raise BudgetError("Maintenance REST allocation unavailable")
+        self._require_rest(rest_attempts)
+
+    def arm_maintenance(self, targets):
+        """Bind this execution to one fixed, ordered batch of exact IDs."""
+        targets = tuple(targets)
+        if (self._maintenance_targets is not None or not 0 < len(targets) <= MAINTENANCE_DELETE_LIMIT
+                or any(type(identity) is not int or identity <= 0 for identity in targets)
+                or len(targets) != len(set(targets))):
+            raise BudgetError("Invalid maintenance deletion batch")
+        self.require_maintenance(MAINTENANCE_CHECK_READS + MAINTENANCE_PER_DELETE * len(targets))
+        self._maintenance_targets = targets
+
+    def delete_maintenance_asset(self, identity):
+        position = len(self._delete_attempts)
+        if (not self._maintenance or self._maintenance_targets is None
+                or position >= len(self._maintenance_targets) or type(identity) is not int
+                or identity != self._maintenance_targets[position]):
+            raise BudgetError("Asset is outside the authorized maintenance batch")
+        self.require_maintenance(1 + MAINTENANCE_CHECK_READS)
+        self._delete_attempts.add(identity)
+        response = self._request("rest", "DELETE", f"{API}/{REPO_PATH}/releases/assets/{identity}")
+        if response.attempt.status != 204:
+            raise MalformedResponse("Deletion response is not HTTP 204", response)
+
     def commit_metadata(self, operation, *, expected_head, message, additions):
         """Attempt one conditional successor or restoration commit."""
+        if self._maintenance:
+            raise BudgetError("Maintenance cannot mutate metadata")
         if operation not in ("successor", "restoration", "operator_restoration"):
             raise ValueError("Unknown metadata operation")
         if self._operator != (operation == "operator_restoration"):
@@ -479,13 +547,16 @@ class GitHub:
 
     def _observe_headers(self, attempt):
         rate = attempt.rate_limit
-        observed = Capacity.parse(*(rate[name] for name in RATE_HEADERS[:-1]))
-        if attempt.operation in ("rest", "upload") and rate["Resource"] == "core":
+        is_rest = attempt.operation in ("rest", "upload")
+        resource = "core" if is_rest else "graphql"
+        observed = (Capacity.parse(*(rate[name] for name in RATE_HEADERS[:-1]))
+                    if rate["Resource"] == resource else None)
+        # Retain the response for outcome reconciliation even if it invalidates quota.
+        if is_rest:
             self._core = observe_capacity(self._core, observed)
-        elif (attempt.operation in ("successor", "restoration", "operator_restoration")
-                and rate["Resource"] == "graphql"):
+        else:
             self._graphql = observe_capacity(self._graphql, observed)
-            if type(rate["Used"]) is int:
+            if rate["Resource"] == resource and type(rate["Used"]) is int:
                 self._graphql_reported_used = rate["Used"]
 
 

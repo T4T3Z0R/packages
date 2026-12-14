@@ -78,15 +78,24 @@ def parse_asset(record):
 def read_inventory(api, *, recovery=False):
     """Inspect the fixed release in at most one lookup and three asset pages."""
     release = api.get(RELEASE_LOOKUP, recovery=recovery)
+    release_id = release_identity(release, RELEASE_TAG)
+    return read_release_assets(api, release_id, recovery=recovery)
+
+
+def release_identity(release, tag):
     release_id = release.get("id")
-    require(type(release_id) is int and release_id > 0 and release.get("tag_name") == RELEASE_TAG
-            and release.get("draft") is False, "Unexpected production arch-repo release")
+    require(type(release_id) is int and release_id > 0 and release.get("tag_name") == tag
+            and release.get("draft") is False, "Unexpected production release")
     release_url = f"{API}/{REPO_PATH}/releases/{release_id}"
     require(release.get("url") == release_url and release.get("assets_url") == release_url + "/assets",
             "Release inventory is outside the production repository")
+    return release_id
+
+
+def read_release_assets(api, release_id, *, recovery=False, max_pages=ASSET_LIMIT // PER_PAGE):
     assets = {}
     asset_ids = set()
-    for page in range(1, ASSET_LIMIT // PER_PAGE + 1):
+    for page in range(1, max_pages + 1):
         endpoint = f"{REPO_PATH}/releases/{release_id}/assets?per_page={PER_PAGE}&page={page}"
         response = api.get_response(endpoint, recovery=recovery)
         records = response.json_value()

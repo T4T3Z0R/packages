@@ -80,8 +80,8 @@ def admit_operator(api, root, inputs, environ):
     return revision, current, source
 
 
-def require_ancestor(api, source, head):
-    comparison = api.get(f"{REPO_PATH}/compare/{source}...{head}?per_page=1&page=1", recovery=True)
+def require_ancestor(api, source, head, *, recovery=True):
+    comparison = api.get(f"{REPO_PATH}/compare/{source}...{head}?per_page=1&page=1", recovery=recovery)
     require(comparison.get("status") == "ahead" and type(comparison.get("ahead_by")) is int
             and comparison["ahead_by"] > 0 and comparison.get("behind_by") == 0
             and object_value(comparison, "base_commit").get("sha") == source

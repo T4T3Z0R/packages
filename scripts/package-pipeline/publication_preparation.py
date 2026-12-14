@@ -46,9 +46,10 @@ def signature_path(payload):
     return payload.with_name(payload.name + ".sig")
 
 
-def verification_keyring(root, revision, directory):
+def verification_keyring(root, revision, directory, *, git_timeout=None):
     directory.mkdir(mode=0o700)
-    public_key = git(root, "show", f"{revision}:{PUBLIC_KEY}").encode() + b"\n"
+    options = {} if git_timeout is None else {"timeout": git_timeout}
+    public_key = git(root, "show", f"{revision}:{PUBLIC_KEY}", **options).encode() + b"\n"
     gpg(directory, "--no-autostart", "--import", input_data=public_key)
     return partial(verify_signature, directory, subkey=SIGNING_SUBKEY, primary=SIGNING_PRIMARY)
 

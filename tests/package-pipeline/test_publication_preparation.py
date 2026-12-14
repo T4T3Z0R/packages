@@ -462,7 +462,7 @@ class InventoryTests(ScratchTests):
 
 
 @unittest.skipUnless(shutil.which("gpg") and shutil.which("zstd"), "requires GnuPG and zstd")
-class SigningTests(ScratchTests):
+class SigningFixture(ScratchTests):
     def setUp(self):
         super().setUp()
         self.signing = self.root / "signing"
@@ -491,6 +491,8 @@ class SigningTests(ScratchTests):
         records = gpg(self.signing, "--with-colons", "--list-keys").decode().splitlines()
         return [line.split(":")[9] for line in records if line.startswith("fpr:")]
 
+
+class SigningTests(SigningFixture):
     def test_verifies_both_metadata_signatures_and_rejects_wrong_signer(self):
         expected = {"broot": entry("broot")}
         metadata_archives(self.root, expected)

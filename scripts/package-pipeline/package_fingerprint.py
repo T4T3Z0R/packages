@@ -13,10 +13,10 @@ from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_fil
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
-def git(root, *args):
+def git(root, *args, timeout=None):
     return subprocess.check_output(
         ["git", "-C", str(root), *args],
-        stderr=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=timeout,
     ).decode().strip()
 
 

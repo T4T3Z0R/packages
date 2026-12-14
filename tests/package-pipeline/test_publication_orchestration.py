@@ -199,8 +199,9 @@ class Service:
         assert files.keys() == METADATA_PATHS.keys()
         self.attempted_commits.append((self.head, files))
         effect = self.commit_effects.pop(0) if self.commit_effects else "ok"
+        fields = admission.headers("graphql")
         if effect == "rejected":
-            return admission.response(request.full_url, {"errors": [{"type": "STALE_DATA"}]})
+            return admission.response(request.full_url, {"errors": [{"type": "STALE_DATA"}]}, fields=fields)
         if effect == "lost_unchanged":
             raise TimeoutError()
         oid = SUCCESSOR if self.head == BASE else RESTORED
@@ -214,7 +215,8 @@ class Service:
         self.head = oid
         if effect in {"lost", "invalid_lost", "competitor"}:
             raise TimeoutError()
-        return admission.response(request.full_url, {"data": {"createCommitOnBranch": {"commit": {"oid": oid}}}})
+        return admission.response(request.full_url, {"data": {"createCommitOnBranch": {"commit": {"oid": oid}}}},
+                                  fields=fields)
 
     def public_request(self, request, timeout):
         assert not any(request.get_header(name) for name in ("Authorization", "Cookie", "Proxy-authorization"))
@@ -366,6 +368,39 @@ class OrchestrationTests(preparation.ScratchTests):
         self.assertEqual(result.outcome, "published")
         self.assertEqual(len(self.service.attempted_uploads), 2)
         self.assertEqual(result.requests["upload_reconciliation_rest_attempts"], 2)
+
+    def test_invalid_upload_quota_stops_followup_and_preserves_attempt(self):
+        for effect, header in (("ok", None), ("malformed", "invalid")):
+            with self.subTest(effect=effect, header=header):
+                self.setUp()
+                self.service.upload_effects = [effect]
+                requests = []
+
+                def reply(request, timeout):
+                    requests.append(request)
+                    handle = self.service.authenticated(request, timeout)
+                    if request.full_url.startswith("https://uploads.github.com/"):
+                        admission.set_quota_header(handle, "Remaining", header)
+                    return handle
+
+                self.service.api_opener.open = reply
+                result = self.publish()
+                self.assertEqual(result.outcome, "unresolved")
+                self.assertEqual(self.service.attempted_uploads, [preparation.PKG])
+                self.assertFalse(self.service.attempted_deletes or self.service.attempted_commits)
+                self.assertTrue(requests[-1].full_url.startswith("https://uploads.github.com/"))
+                self.assertEqual(result.requests["upload_attempts"], 1)
+                self.assertEqual(result.requests["upload_reconciliation_rest_attempts"], 0)
+                self.assertIsNone(result.requests["rest_effective_remaining"])
+                attempt = result.requests["attempts"][-1]
+                self.assertEqual((attempt["operation"], attempt["status"]), ("upload", 201))
+                self.assertEqual(attempt["request_id"], admission.headers()["X-GitHub-Request-Id"])
+                if effect == "ok":
+                    self.assertEqual(result.confirmed_assets,
+                                     {preparation.PKG: self.service.assets[preparation.PKG]["id"]})
+                else:
+                    self.assertEqual(result.reason, "upload_unresolved")
+                    self.assertEqual(result.confirmed_assets, {})
 
     def test_ambiguous_upload_cannot_resume_when_capacity_falls(self):
         self.service.upload_effects = ["lost", "ok"]
@@ -772,6 +807,22 @@ class OperatorRecoveryTests(preparation.ScratchTests):
             self.service.api.get(METADATA_REF, recovery=True)
         self.assertEqual(self.service.api.report()["rest_attempts"], OPERATOR_REST_LIMIT)
         self.assertFalse(self.service.attempted_uploads or self.service.attempted_deletes)
+
+    def test_operator_verifies_restoration_after_invalid_graphql_quota(self):
+        def reply(request, timeout):
+            handle = self.service.authenticated(request, timeout)
+            if request.full_url == f"{API}/graphql":
+                admission.set_quota_header(handle, "Reset", "invalid")
+            return handle
+
+        self.service.api_opener.open = reply
+        result = self.recover()
+        self.assertEqual(result.outcome, "predecessor_restored")
+        self.assertEqual(result.restored, RESTORED)
+        self.assertIsNone(result.requests["graphql_effective_remaining"])
+        self.assertEqual(result.requests["graphql_mutation_attempts"], 1)
+        self.assertEqual(result.requests["rest_attempts"], 19)
+        self.assertEqual(self.service.attempted_commits, [(SUCCESSOR, self.exact)])
 
     def test_operator_rejects_wrong_runner_identity_and_dispatch_inputs(self):
         for name, value in (
