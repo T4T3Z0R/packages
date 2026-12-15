@@ -178,7 +178,7 @@ def render(
             if generated else
             "- Coordinated manifest and fixed recipe update."
         ),
-        "- Requires human PR review and merge.",
+        "- After human review, use **Create a merge commit** for this source-selection PR.",
         "- No signing or publication is authorized.",
         "- Unsigned validation is a separate subsequent step.",
         "",

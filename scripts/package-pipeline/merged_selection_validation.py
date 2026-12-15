@@ -440,6 +440,12 @@ def plan(event, before, after, pulls, issue=None, history=None, *, reconciling=F
     return {**result, "decision": "review_validation", "workflow": workflow_file(package), "inputs": inputs}
 
 
+def require_selection_merge(parents, before, *, head=None):
+    require(len(parents) == 2 and parents[0] == before
+            and (head is None or parents[1] == head),
+            "Source selection requires Create a merge commit with the reviewed PR head")
+
+
 def cli_api(endpoint):
     raw = subprocess.check_output(["gh", "api", "--method", "GET", endpoint],
                                   text=True)
@@ -466,29 +472,30 @@ def main():
     git(root, "merge-base", "--is-ancestor", before, after)
     original = json.loads(git(root, "show", f"{before}:arch/packages/manifest.json"))
     selected = json.loads(git(root, "show", f"{after}:arch/packages/manifest.json"))
-    associated = collection(cli_api, f"repos/{REPO}/commits/{after}/pulls")
-    candidates = [p for p in associated if p.get("merge_commit_sha") == after
-                  and p.get("merged_at") is not None]
-    require(len(candidates) <= 1, "Ambiguous associated merged PRs")
-    pulls = []
-    if candidates:
+    if changed_source(original, selected) is None:
+        result = plan(event, original, selected, [])
+    else:
+        parents = git(root, "show", "-s", "--format=%P", after).split()
+        require_selection_merge(parents, before)
+        associated = collection(cli_api, f"repos/{REPO}/commits/{after}/pulls")
+        candidates = [p for p in associated if p.get("merge_commit_sha") == after
+                      and p.get("merged_at") is not None]
+        require(len(candidates) == 1, "Exactly one merged PR must match push")
         number = candidates[0].get("number")
         require(type(number) is int and number > 0, "Invalid associated PR")
         full = cli_api(f"repos/{REPO}/pulls/{number}")
         require(isinstance(full, dict) and full.get("id") == candidates[0].get("id"),
                 "Full PR record does not match association")
-        pulls = [full]
-    issue = history = None
-    if changed_source(original, selected):
-        require(len(candidates) == 1, "Ambiguous merged source-selection PR")
-        body = candidates[0].get("body") or ""
-        refs = REVIEW.findall(body)
+        head = full.get("head", {}).get("sha")
+        require(isinstance(head, str) and SHA.fullmatch(head), "Missing reviewed PR head")
+        require_selection_merge(parents, before, head=head)
+        refs = REVIEW.findall(full.get("body") or "")
         require(len(refs) == 1, "Missing unique approval issue reference")
         number = int(refs[0])
         issue = cli_api(f"repos/{REPO}/issues/{number}")
         history = collection(cli_api, f"repos/{REPO}/issues/{number}/events")
-    print(json.dumps(plan(event, original, selected, pulls, issue, history),
-                     indent=2, sort_keys=True))
+        result = plan(event, original, selected, [full], issue, history)
+    print(json.dumps(result, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

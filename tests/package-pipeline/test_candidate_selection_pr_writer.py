@@ -62,7 +62,7 @@ class SourceSelectionWriterTests(unittest.TestCase):
                         render(ORIGINAL, plan | {"source_tag_object": None})
                 self.assertEqual(json.loads(updated), expected)
                 self.assertIn(plan["pr_marker"], body)
-                self.assertIn("Requires human PR review", body)
+                self.assertIn("After human review, use **Create a merge commit**", body)
                 self.assertIn("No signing or publication", body)
 
     def test_fixed_recipe_packages_rejected(self):
@@ -129,7 +129,7 @@ class SourceSelectionWriterTests(unittest.TestCase):
                 )
                 self.assertIn(plan["pr_marker"], body)
                 self.assertIn(
-                    "Requires human PR review", body
+                    "After human review, use **Create a merge commit**", body
                 )
                 self.assertIn(
                     "No signing or publication", body

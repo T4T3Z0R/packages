@@ -358,19 +358,21 @@ jobs:
 
           recheck
 
-          # Refuse existing branches. Never overwrite another attempt.
-          test -z "$(
-            git ls-remote --heads origin "refs/heads/$branch"
-          )"
-
+          # The empty lease makes ref creation conditional on absence.
+          # A prior or concurrent attempt requires owner review.
           gh auth setup-git --hostname github.com
 
-          git push origin "HEAD:refs/heads/$branch"
+          if ! pushed="$(git push --porcelain --force-with-lease="refs/heads/$branch:" \
+            origin "HEAD:refs/heads/$branch")" ||
+            [[ "$pushed" != *$'\n*\t'"HEAD:refs/heads/$branch"$'\t'* ]]; then
+            echo 'Selection branch creation did not complete cleanly. Inspect the exact branch and PR before trying again.' >&2
+            exit 1
+          fi
 
           # Final check before creating the actual GitHub PR.
           recheck
 
-          url="$(
+          if ! url="$(
             gh pr create \
               --repo T4T3Z0R/packages \
               --base main \
@@ -378,7 +380,10 @@ jobs:
               --draft \
               --title "$title" \
               --body-file "$scratch/pr-body.md"
-          )"
+          )"; then
+            echo 'Selection PR creation did not complete cleanly. Inspect the exact branch and PR before trying again.' >&2
+            exit 1
+          fi
 
           revision="$(git rev-parse HEAD)"
           pr_number="${url##*/}"
@@ -402,7 +407,7 @@ jobs:
             echo
             echo 'Authorized source-selection files:'
             printf -- '- %s\\n' "${paths[@]}"
-            echo 'Human PR review and merge remain required.'
+            echo 'After review, use Create a merge commit for this source-selection PR.'
             echo 'No unsigned build, signing, or publication was dispatched.'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -543,6 +548,6 @@ jobs:
             echo "Revision: $EXPECTED_REVISION"
             echo
             echo 'Shared pipeline validation only.'
-            echo 'Human PR review and merge remain required.'
+            echo 'After review, use Create a merge commit for this source-selection PR.'
             echo 'No package build, signing, or publication authorized.'
           } >> "$GITHUB_STEP_SUMMARY"

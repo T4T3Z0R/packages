@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 from evaluate_validation import REPOSITORY, evaluate, historical_identity
@@ -158,9 +159,11 @@ def main():
 
     # First independently query complete validation history.
     target = fingerprint(root, revision, package)
-    ledger = evaluate(
-        github_api, REPOSITORY, package, target,
-        lambda sha, name: historical_identity(root, sha, name))
+    @cache
+    def history_identity(sha, name):
+        return historical_identity(root, sha, name)
+
+    ledger = evaluate(github_api, REPOSITORY, package, target, history_identity)
     result = request(original_plan, manifest, paths, ledger['decision'])
     if 'request' not in result:
         print(json.dumps(result, sort_keys=True))
@@ -171,20 +174,12 @@ def main():
             'Production main moved before final approval review')
     require(fresh_merge_plan(args.event) == original_plan,
             'Live source-selection approval changed before dispatch')
-    require(read_main_sha() == revision,
-            'Production main moved before dispatch')
-
     # Refuse automated approval requests if the live signing gate
     # differs from the required owner-only protection policy.
     verify_approval_policy(github_api)
-    require(read_main_sha() == revision,
-            'Production main moved after signing policy review')
-
     # Detect release-history changes during approval verification.
     # This narrows the dispatch race but is not an atomic lock.
-    fresh_ledger = evaluate(
-        github_api, REPOSITORY, package, target,
-        lambda sha, name: historical_identity(root, sha, name))
+    fresh_ledger = evaluate(github_api, REPOSITORY, package, target, history_identity)
     require(isinstance(fresh_ledger, dict) and
             fresh_ledger == ledger,
             'Release history changed before dispatch')

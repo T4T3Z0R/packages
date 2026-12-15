@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from publication_admission import AdmissionError, recheck_approved_source
-from publication_preparation import metadata_bytes, prepare_publication, verify_metadata
+from publication_preparation import prepare_publication
 from publication_result import PublicationResult
 from publisher_candidate import PreparationError, require
 from publisher_github import (
@@ -103,6 +103,7 @@ def attempt_upload(api, public, release_id, item, occupied, staged, verified, re
             reason = "upload_incomplete_starter" if asset.state == "starter" else "upload_unresolved"
             raise StagingError(reason, preserve=True) from None
         if not item.matches(asset):
+            staged[name] = asset  # The write-specific label established ownership.
             reason = "upload_incomplete_starter" if asset.state == "starter" else "upload_invalid_staging"
             raise StagingError(reason) from None
 
@@ -246,19 +247,17 @@ def restore_metadata(api, public, result, base, files, *, operator=False):
 
 def publish_prepared(api, public, prepared, result):
     result.record_approved(prepared.approved)
-    result.expected_head = result.predecessor = prepared.predecessor_head
+    result.expected_head = result.predecessor = prepared.base.oid
     result.release_id = prepared.inventory.release_id
     result.packages = {name: candidate.version for name, candidate in prepared.candidates.items()}
     staged: dict[str, Asset] = {}
-    head = prepared.predecessor_head
+    head = prepared.base.oid
     inventory_id = result.release_id
     referenced = {name for entry in prepared.predecessor_entries.values()
                   for name in (entry.filename, entry.filename + ".sig")}
     try:
         files = staging_files(prepared)
-        api.require_forward(rest_attempts=3 + INVENTORY_READS + len(files) + FINAL_FORWARD_READS)
-        expect_head(api, head)
-        result.observed_head = head
+        api.require_forward(rest_attempts=2 + INVENTORY_READS + len(files) + FINAL_FORWARD_READS)
         result.public_head = head
         result.public_converged = public.check_branch(prepared.predecessor_files)
         if not result.public_converged:
@@ -270,6 +269,7 @@ def publish_prepared(api, public, prepared, result):
         require(len(inventory.assets) + len(files) <= ASSET_LIMIT, "Insufficient staging asset capacity")
         occupied = {asset.id for snapshot in (prepared.inventory, inventory) for asset in snapshot.assets.values()}
         expect_head(api, head)
+        result.observed_head = head
         recheck_approved_source(api, prepared.approved)
         for index, item in enumerate(files):
             attempt_upload(api, public, inventory_id, item, occupied, staged,
@@ -328,10 +328,9 @@ def publish_prepared(api, public, prepared, result):
         result.recovery = "failed"
         try:
             api.require_recovery(rest_attempts=RESTORATION_READS, mutation=True)
-            require(metadata_bytes(prepared.predecessor) == prepared.predecessor_files,
-                    "Exact signed predecessor files changed locally")
-            entries = verify_metadata(prepared.predecessor, prepared.verify)
-            verify_retained(fixed_inventory(api, inventory_id, recovery=True), entries)
+            # Preparation already authenticated the immutable bytes and decoded
+            # entries. Check that the corresponding release assets still exist.
+            verify_retained(fixed_inventory(api, inventory_id, recovery=True), prepared.predecessor_entries)
             expect_head(api, revision.oid, recovery=True)
         except CompetingHead as error:
             result.outcome, result.observed_head = "unexpected_competing_state", error.observed

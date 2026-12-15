@@ -195,10 +195,6 @@ jobs:
           python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_batch.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_workflow.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_verify_scheduled_snapshot.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_state.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_reader.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_receipt.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_io.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_notification_workflow.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_source_contract.py' -v
@@ -240,15 +236,57 @@ jobs:
 
           python3 - "$scratch/input" <<'PYTHON'
           import json
+          import os
+          import subprocess
           import re
           import sys
           from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts/package-pipeline").resolve()))
+          from select_package_validation import changed_paths, read_manifest, select
 
           output = Path(sys.argv[1])
 
           manifest = json.loads(
               Path("arch/packages/manifest.json").read_text()
           )
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          current = os.environ["GITHUB_SHA"]
+          baseline = None
+          if event_name == "push":
+              baseline = event["before"]
+          elif event_name == "pull_request":
+              baseline = event["pull_request"]["base"]["sha"]
+          elif event_name == "workflow_dispatch" and re.fullmatch(
+              r"refs/heads/source-selection/issue-[1-9][0-9]*-[a-z0-9-]+",
+              os.environ["GITHUB_REF"],
+          ):
+              parents = subprocess.check_output(
+                  ["git", "show", "-s", "--format=%P", current], text=True,
+              ).split()
+              if len(parents) == 1:
+                  baseline = parents[0]
+
+          affected = None  # Full native qualification is the default.
+          if (
+              baseline and re.fullmatch(r"[0-9a-f]{40}", baseline)
+              and subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", baseline, current],
+                  capture_output=True,
+              ).returncode == 0
+          ):
+              changed = changed_paths(Path.cwd(), baseline, current)
+              full_parity_inputs = {
+                  ".github/workflows/test-package-pipeline.yml",
+                  "scripts/package-pipeline/fixed_recipe_metadata.py",
+                  "scripts/package-pipeline/fixed_recipe_selection.py",
+                  "scripts/package-pipeline/resolve_candidate.py",
+                  "scripts/package-pipeline/select_package_validation.py",
+              }
+              if not changed & full_parity_inputs:
+                  affected = set(select(read_manifest(Path.cwd(), baseline), manifest, changed))
 
           expected = {}
 
@@ -257,6 +295,8 @@ jobs:
               "moonlight-qt", "yazi", "broot", "thunar", "mousepad",
               "engrampa",
           ):
+              if affected is not None and package not in affected:
+                  continue
               config = manifest["packages"][package]
               source = Path(config["recipe"]).read_text()
 
@@ -294,14 +334,10 @@ jobs:
                           re.MULTILINE,
                       )
                   assert len(digest) == 1, package
-                  expected[package]["algorithm"] = algorithm
                   expected[package]["checksum"] = digest[0]
 
           (output / "expected.json").write_text(
               json.dumps(expected)
-          )
-          (output / "manifest.json").write_text(
-              json.dumps(manifest)
           )
           PYTHON
 
@@ -370,6 +406,9 @@ jobs:
           expected = json.loads(
               (root / "expected.json").read_text()
           )
+
+          if not expected:
+              print("No fixed-recipe source inputs changed. Native version policy checks completed.", flush=True)
 
           for package, reference in expected.items():
               version = reference["pkgver"]

@@ -16,6 +16,8 @@ concurrency:
 jobs:
   discover:
     name: Report approved upstream updates
+    outputs:
+      report: ${{ steps.discovery_evidence.outcome }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -37,6 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Discover upstream candidates
+        id: upstream
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -141,6 +144,8 @@ jobs:
           SUMMARY
 
       - name: Upload discovery report
+        id: discovery_evidence
+        if: ${{ !cancelled() && steps.upstream.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: upstream-report-${{ github.run_id }}
@@ -152,7 +157,7 @@ jobs:
 
   write-reviews:
     name: Create and verify scheduled candidate reviews
-    if: ${{ github.event_name == 'schedule' }}
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.discover.outputs.report == 'success' }}
     needs: discover
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -185,7 +190,7 @@ jobs:
       - name: Install discovery dependencies
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed python git github-cli
+          pacman -Syu --noconfirm --needed python git github-cli curl
           command -v vercmp
 
       - name: Checkout production source
@@ -219,15 +224,12 @@ jobs:
         run: |
           set -euo pipefail
           test -s scheduled-input/upstream-report.json
-          test -s scheduled-input/candidate-review.json
 
           cp scheduled-input/upstream-report.json \
             upstream-report.json
 
-          cp scheduled-input/candidate-review.json \
-            prewrite-review.json
-
       - name: Revalidate upstream before candidate writes
+        id: revalidate
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -245,16 +247,20 @@ jobs:
             upstream-report.json fresh-upstream-report.json
 
       - name: Create missing reviews with fresh history checks
+        if: ${{ success() && needs.discover.result == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_ISSUE_WRITE_ENABLED: "1"
         run: |
           set -euo pipefail
+          test -s scheduled-input/candidate-review.json
+          cp scheduled-input/candidate-review.json prewrite-review.json
           python3 scripts/package-pipeline/run_candidate_reviews.py \
             upstream-report.json --create |
             tee issue-write-result.json
 
       - name: Verify every issue against current GitHub history
+        if: ${{ success() && needs.discover.result == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -308,7 +314,8 @@ jobs:
           print(summary)
           PYTHON
 
-      - name: Notify verified new candidate reviews
+      - name: Notify verified pending candidate reviews
+        if: ${{ !cancelled() && steps.revalidate.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
@@ -316,17 +323,8 @@ jobs:
           CANDIDATE_NOTIFICATION_WRITE_ENABLED: "1"
         run: |
           set -euo pipefail
-          test "$GITHUB_EVENT_NAME" = schedule
-          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
-          test "$GITHUB_REF" = refs/heads/main
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$(
-            gh api "repos/$GITHUB_REPOSITORY/branches/main" \
-              --jq .commit.sha
-          )" = "$GITHUB_SHA"
-
           python3 scripts/package-pipeline/candidate_notification_io.py \
-            created-review-issues.json | tee notification-result.json
+            --scheduled-report fresh-upstream-report.json | tee notification-result.json
 
       - name: Upload scheduled review evidence
         if: ${{ !cancelled() }}

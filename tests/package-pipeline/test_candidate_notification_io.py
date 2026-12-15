@@ -1,159 +1,202 @@
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
-from urllib.parse import parse_qs
 from types import SimpleNamespace
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'scripts/package-pipeline'))
-from candidate_notification_io import (
-    validate_targets, authorize, post_comment, send_pushover, deliver_batch,
-)
-from candidate_notification_state import TRUSTED_AUTHOR
-TARGET = {'issue_number':42, 'package':'ghostty', 'candidate':'v1.5.0'}
-SHA = 'a' * 40
+from unittest.mock import Mock
+from urllib.parse import parse_qs
 
-class Fake:
-    def __init__(self, targets=None):
-        targets = targets or [TARGET]
-        self.rows = [{**target, 'state':'unclaimed', 'decision':None,
-                      'deliverable':True, 'run_id':None} for target in targets]
-        self.posts = []
-        self.sends = 0
-        self.fail = None
-        self.stale = False
-    def inspect(self):
-        if self.fail == 'read': raise RuntimeError('Read failed')
-        result = [dict(r) for r in self.rows]
-        if self.stale and self.posts:
-            result[0].update(state='unclaimed', deliverable=True, run_id=None)
-        return result
-    def post(self, state, number, package, candidate, run_id, receipt=None):
-        self.posts.append(state)
-        if self.fail == state: raise RuntimeError('Write failed')
-        row = next(r for r in self.rows if r['issue_number']==number)
-        row.update(state=state, deliverable=False, run_id=run_id)
-        if receipt is not None: row['pushover_request'] = receipt
-    def send(self, n,p,c):
-        self.sends += 1
-        if self.fail == 'send': raise TimeoutError('timed out')
-        if self.fail == 'rejected': return {'http_status':200,'status':0,'request':'abc-123'}
-        return {'http_status':200,'status':1,'request':'abc-123'}
-    def run(self, targets=None):
-        return deliver_batch(targets or [TARGET], 100,
-                             inspect=self.inspect, post=self.post, send=self.send)
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
+
+from candidate_notification_io import (
+    authorize, deliver_batch, post_receipt, scheduled_targets, send_pushover,
+)
+from candidate_notification_state import (
+    COMMENT_MARKER, ISSUE_MARKER, TRUSTED_AUTHOR, record_body,
+)
+
+REPO = "T4T3Z0R/packages"
+SHA = "a" * 40
+TARGET = {"issue_number": 42, "package": "ghostty", "candidate": "v1.5.0"}
+BODY = "\n".join((ISSUE_MARKER, "- Package: `ghostty`", "- Selected: `v1.4.0`", "- Candidate: `v1.5.0`"))
+TITLE = "Package candidate: ghostty @ v1.5.0"
+REGISTRY = {"ghostty": {"status": "approved", "auto_publish": False, "source_ref": "v1.4.0"}}
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.endpoint = f"repos/{REPO}/issues/42"
+        self.comment_endpoint = self.endpoint + "/comments?per_page=100&page=1"
+        self.comments = []
+        self.issue = {"number": 42, "id": 142, "user": {"login": TRUSTED_AUTHOR}, "state": "open",
+                      "title": TITLE, "body": BODY, "labels": []}
+        self.calls = []
+        self.send = Mock(return_value="pushover-123")
+        self.post = Mock()
+
+    def read(self, endpoint):
+        self.calls.append(endpoint)
+        if endpoint == self.endpoint:
+            return self.issue | {"comments": len(self.comments)}
+        if endpoint == self.comment_endpoint:
+            return self.comments
+        if endpoint == f"repos/{REPO}/issues/43":
+            return self.issue | {"number": 43, "comments": 0}
+        raise AssertionError(endpoint)
+
+    def deliver(self, *targets):
+        return deliver_batch(targets or [TARGET], REGISTRY, 123, read=self.read, send=self.send, post=self.post)
+
+    def comment(self, body, identity=1, user=TRUSTED_AUTHOR):
+        return {"id": identity, "user": {"login": user}, "body": body}
+
+    def historical(self, state):
+        body = COMMENT_MARKER + "\n" + json.dumps({
+            "state": state, "issue_number": 42, "package": "ghostty",
+            "candidate": "v1.5.0", "run_id": 99,
+        })
+        return self.comment(body, 1 if state == "claimed" else 2)
+
+    def test_deliver_without_claim_or_outbox_rescan(self):
+        self.assertEqual(self.deliver(), [{"issue_number": 42, "outcome": "delivered"}])
+        self.assertEqual(self.calls, [self.endpoint])
+        self.send.assert_called_once_with(42, "ghostty", "v1.5.0")
+        self.post.assert_called_once_with(42, record_body(42, "ghostty", "v1.5.0", 123, "pushover-123"))
+
+    def test_existing_trusted_receipt_skips_delivery(self):
+        self.comments.append(self.comment(record_body(42, "ghostty", "v1.5.0", 10, "abc")))
+        self.assertEqual(self.deliver()[0]["outcome"], "already_delivered")
+        self.assertEqual(self.calls, [self.endpoint, self.comment_endpoint])
+        self.send.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_historical_acceptance_without_request_id_is_preserved(self):
+        self.comments.extend([self.historical("claimed"), self.historical("accepted")])
+        self.assertEqual(self.deliver()[0]["outcome"], "already_delivered")
+        self.send.assert_not_called()
+
+    def test_claim_only_and_forged_receipt_do_not_block_delivery(self):
+        self.comments.extend([
+            self.historical("claimed"),
+            self.comment(record_body(42, "ghostty", "v1.5.0", 10, "abc"), 2, "untrusted"),
+            self.comment(COMMENT_MARKER + "\ninvalid", 3, "untrusted"),
+        ])
+        self.assertEqual(self.deliver()[0]["outcome"], "delivered")
+        self.send.assert_called_once()
+
+    def test_trusted_malformed_record_isolated_to_issue(self):
+        self.comments.append(self.comment(COMMENT_MARKER + "\ninvalid"))
+        self.assertEqual(
+            [row["outcome"] for row in self.deliver(TARGET, TARGET | {"issue_number": 43})],
+            ["issue_verification_failed", "delivered"],
+        )
+        self.send.assert_called_once_with(43, "ghostty", "v1.5.0")
+
+    def test_read_failure_and_ineligible_records_do_not_send(self):
+        for change, outcome in (
+            ({"number": 100}, "issue_verification_failed"),
+            ({"title": "A different candidate"}, "issue_verification_failed"),
+            ({"body": BODY.replace("v1.4.0", "v1.3.0")}, "issue_verification_failed"),
+            ({"user": {"login": "untrusted"}}, "ineligible"),
+            ({"pull_request": {}}, "ineligible"),
+            ({"state": "closed"}, "ineligible"),
+            ({"labels": [{"name": "candidate:approved"}]}, "ineligible"),
+        ):
+            with self.subTest(change=change):
+                previous = self.issue
+                self.issue = previous | change
+                self.assertEqual(self.deliver()[0]["outcome"], outcome)
+                self.issue = previous
+        self.send.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_delivery_and_receipt_failures_are_never_retried_in_same_run(self):
+        self.send.side_effect = TimeoutError("ambiguous delivery")
+        self.assertEqual(self.deliver()[0]["outcome"], "delivery_unconfirmed")
+        self.send.assert_called_once()
+        self.post.assert_not_called()
+
+        self.send.side_effect = None
+        self.post.side_effect = TimeoutError("ambiguous write")
+        self.assertEqual(self.deliver()[0]["outcome"], "receipt_unconfirmed")
+        self.post.assert_called_once()
+        self.post.side_effect = None
+        self.assertEqual(self.deliver()[0]["outcome"], "delivered")
+
+    def test_scheduled_selection_ignores_prs_and_untrusted_matching_titles(self):
+        reader = Mock(return_value=[
+            self.issue | {"number": 99, "id": 199, "pull_request": {}},
+            self.issue | {"number": 98, "id": 198, "user": {"login": "untrusted"}},
+            self.issue,
+        ])
+        proposals = [TARGET | {"title": TITLE}]
+        self.assertEqual(scheduled_targets(proposals, reader), [TARGET])
+        reader.assert_called_once()
+
 
 class AdapterTests(unittest.TestCase):
-    def test_happy_path(self):
-        fake = Fake()
-        result = fake.run()
-        self.assertEqual(result[0]['pushover_request'], 'abc-123')
-        self.assertEqual(fake.posts, ['claimed', 'accepted'])
-        self.assertEqual(fake.sends, 1)
-    def test_rerun_never_sends(self):
-        fake = Fake(); fake.run()
-        with self.assertRaises(ValueError): fake.run()
-        self.assertEqual(fake.sends, 1)
-    def test_ineligible_batch_preflights_before_writes(self):
-        second = {'issue_number':43,'package':'wezterm','candidate':'v1.2.0'}
-        fake = Fake([TARGET,second]); fake.rows[1]['decision'] = 'candidate:approved'
-        with self.assertRaisesRegex(ValueError, 'ineligible'):
-            fake.run([TARGET,second])
-        self.assertEqual(fake.posts, [])
-        self.assertEqual(fake.sends, 0)
-    def test_claim_failure_never_sends(self):
-        fake=Fake();fake.fail='claimed'
-        with self.assertRaises(RuntimeError):fake.run()
-        self.assertEqual(fake.sends, 0)
-    def test_read_lag_after_claim_never_sends(self):
-        fake=Fake();fake.stale=True
-        with self.assertRaises(ValueError):fake.run()
-        self.assertEqual(fake.sends, 0)
-    def test_send_timeout_stays_claimed(self):
-        fake=Fake();fake.fail='send'
-        with self.assertRaises(TimeoutError):fake.run()
-        self.assertEqual(fake.rows[0]['state'], 'claimed')
-        self.assertEqual(fake.posts, ['claimed'])
-    def test_pushover_rejection_stays_claimed(self):
-        fake=Fake();fake.fail='rejected'
-        with self.assertRaises(ValueError):fake.run()
-        self.assertEqual(fake.rows[0]['state'],'claimed')
-    def test_ack_failure_not_retried(self):
-        fake=Fake();fake.fail='accepted'
-        with self.assertRaises(RuntimeError):fake.run()
-        self.assertEqual(fake.sends,1)
-        with self.assertRaises(ValueError):fake.run()
-        self.assertEqual(fake.sends,1)
-    def test_invalid_targets_rejected(self):
-        for batch in ('bad', [{**TARGET, 'issue_number':True}], [TARGET,TARGET],
-                      [{**TARGET,'extra':1}], [{**TARGET,'candidate':'x;rm'}]):
-            with self.subTest(batch=batch):
-                with self.assertRaises(ValueError): validate_targets(batch)
     def test_authorization(self):
         env = {
-            'CANDIDATE_NOTIFICATION_WRITE_ENABLED':'1',
-            'GITHUB_EVENT_NAME':'schedule',
-            'GITHUB_REPOSITORY':'T4T3Z0R/packages',
-            'GITHUB_REF':'refs/heads/main',
-            'GITHUB_RUN_ATTEMPT':'1',
-            'GITHUB_RUN_ID':'100',
-            'GITHUB_SHA':SHA,
-            'GH_TOKEN':'test',
-            'PUSHOVER_APP_TOKEN':'test',
-            'PUSHOVER_USER_KEY':'test',
+            "CANDIDATE_NOTIFICATION_WRITE_ENABLED": "1", "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_REPOSITORY": REPO, "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_RUN_ID": "123", "GITHUB_SHA": SHA, "GH_TOKEN": "test",
+            "PUSHOVER_APP_TOKEN": "test", "PUSHOVER_USER_KEY": "test",
         }
-        self.assertEqual(authorize(env,SHA,SHA), 100)
-        for key, value in [('GITHUB_EVENT_NAME','workflow_dispatch'),
-                           ('GITHUB_RUN_ATTEMPT','2'),
-                           ('GITHUB_REF','refs/heads/feature')]:
-            with self.subTest(key=key):
-                tampered = {**env,key:value}
-                with self.assertRaises(ValueError): authorize(tampered,SHA,SHA)
-        with self.assertRaises(ValueError): authorize(env,SHA,'b'*40)
-    def test_github_comment_is_single_write(self):
-        commands = []
-        def runner(command, **kwargs):
-            commands.append(command)
-            body=command[-1].removeprefix('body=')
-            return SimpleNamespace(stdout=json.dumps({'id':24,'body':body,
-                    'user':{'login':TRUSTED_AUTHOR}}))
-        post_comment('accepted',42,'ghostty','v1.5.0',100,'abc-123',runner=runner)
-        self.assertEqual(len(commands),1)
-        self.assertEqual(commands[0][2:4],['--method','POST'])
-        self.assertIn('abc-123', commands[0][-1])
-    def test_new_ack_requires_receipt(self):
-        with self.assertRaisesRegex(ValueError, "receipt required"):
-            post_comment("accepted",42,"ghostty","v1.5.0",100)
+        read = Mock(return_value={"commit": {"sha": SHA}})
+        checkout = Mock(return_value=SHA)
+        self.assertEqual(authorize(env, read=read, checkout=checkout), 123)
+        read.assert_called_once_with(f"repos/{REPO}/branches/main")
+        manual = env | {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": "T4T3Z0R",
+                        "GITHUB_TRIGGERING_ACTOR": "T4T3Z0R", "REQUESTED_CONFIRMATION": "CREATE REVIEW ISSUE"}
+        self.assertEqual(authorize(manual, read=read, checkout=checkout), 123)
+        for original, key, value in (
+            (env, "GITHUB_RUN_ATTEMPT", "2"), (env, "GITHUB_REF", "refs/heads/feature"),
+            (env, "GITHUB_REPOSITORY", "other/repo"), (env, "GITHUB_EVENT_NAME", "push"),
+            (manual, "GITHUB_ACTOR", "untrusted"), (manual, "GITHUB_TRIGGERING_ACTOR", "untrusted"),
+            (manual, "REQUESTED_CONFIRMATION", ""), (env, "PUSHOVER_APP_TOKEN", ""),
+        ):
+            read.reset_mock()
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                authorize(original | {key: value}, read=read, checkout=checkout)
+            read.assert_not_called()
+        read.return_value = {"commit": {"sha": "b" * 40}}
+        with self.assertRaisesRegex(ValueError, "revision"):
+            authorize(env, read=read, checkout=checkout)
 
-    def test_github_uncertain_response_does_not_retry(self):
-        calls=[]
-        def runner(command,**kw):
-            calls.append(command)
-            return SimpleNamespace(stdout='{}')
-        with self.assertRaises(ValueError):
-            post_comment('claimed',42,'ghostty','v1.5.0',100,runner=runner)
-        self.assertEqual(len(calls),1)
-    def test_pushover_one_post_and_receipt(self):
-        calls=[]
-        class Response:
-            status=200
-            def __enter__(self):return self
-            def __exit__(self,*a):return False
-            def read(self,n):return b'{"status":1,"request":"abc-123"}'
-        def opener(req, timeout):
-            calls.append(req)
-            self.assertEqual(timeout,15)
-            fields=parse_qs(req.data.decode('utf-8'))
-            self.assertEqual(fields['token'],['secret-app'])
-            self.assertEqual(fields['user'],['secret-user'])
-            self.assertEqual(req.get_method(),'POST')
-            return Response()
-        result=send_pushover(42,'ghostty','v1.5.0',app_token='secret-app',
-                             user_key='secret-user',opener=opener)
-        self.assertEqual(result,{'http_status':200,'status':1,'request':'abc-123'})
-        self.assertEqual(len(calls),1)
-    def test_empty_batch_never_reads(self):
-        fake=Fake()
-        self.assertEqual(deliver_batch([], 100, inspect=lambda: 1/0, post=fake.post, send=fake.send), [])
+    def test_comment_checks_response_without_additional_calls(self):
+        body = record_body(42, "ghostty", "v1.5.0", 10, "abc")
+        for response in ({"id": 100, "user": {"login": TRUSTED_AUTHOR}, "body": body}, {}):
+            run = Mock(return_value=SimpleNamespace(stdout=json.dumps(response)))
+            if response:
+                post_receipt(42, body, runner=run)
+            else:
+                with self.assertRaises(ValueError):
+                    post_receipt(42, body, runner=run)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["timeout"], 30)
 
-if __name__=='__main__': unittest.main()
+    def test_pushover_uses_stdin_time_and_response_size_bounds(self):
+        run = Mock(return_value=SimpleNamespace(stdout=b'{"status":1,"request":"abc"}\n200'))
+        self.assertEqual(send_pushover(42, "ghostty", "v1.5.0", app_token="app-secret", user_key="user-secret", runner=run), "abc")
+        run.assert_called_once()
+        command, = run.call_args.args
+        self.assertNotIn("app-secret", " ".join(command))
+        self.assertNotIn("user-secret", " ".join(command))
+        self.assertEqual(command[command.index("--max-time") + 1], "15")
+        self.assertEqual(command[command.index("--max-filesize") + 1], "65536")
+        form = parse_qs(run.call_args.kwargs["input"].decode())
+        self.assertEqual(form["token"], ["app-secret"])
+        self.assertEqual(form["url"], [f"https://github.com/{REPO}/issues/42"])
+
+    def test_pushover_rejection_and_timeout(self):
+        run = Mock()
+        for body in (b'{"status":0,"request":"abc"}\n200', b'{"status":1,"request":"abc"}\n202',
+                     b'{"status":true,"request":"abc"}\n200', b'{"status":1,"request":"malformed ID"}\n200'):
+            run.return_value = SimpleNamespace(stdout=body)
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                send_pushover(42, "ghostty", "v1.5.0", app_token="app", user_key="user", runner=run)
+        run.side_effect = subprocess.TimeoutExpired("curl", 20)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            send_pushover(42, "ghostty", "v1.5.0", app_token="app", user_key="user", runner=run)

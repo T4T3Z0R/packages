@@ -110,6 +110,8 @@ class PublicationTests(unittest.TestCase):
 
         self.jobs = self.jobs_for(self.package)
         self.exact = None
+        self.attempts = None
+        self.selection_config = None
         self.ancestry = True
 
     def jobs_for(self, package):
@@ -172,9 +174,8 @@ class PublicationTests(unittest.TestCase):
                         patch.object(module, "issue_history", return_value=[issue]),
                         patch.object(module, "collection", side_effect=lambda api, endpoint: api(endpoint)),
                         patch.object(module, "validation_runs", return_value=[self.run]),
-                        patch.object(module, "run_attempt_evidence", return_value=(self.run, self.jobs_for(package))),
-                        patch.object(module, "run_artifacts", return_value=[]),
-                        patch.object(module, "fingerprint", return_value=FP) as fingerprint,
+                        patch("evaluate_validation.run_attempt_evidence", return_value=(self.run, self.jobs_for(package))),
+                        patch.object(module, "historical_identity", return_value=FP) as fingerprint,
                     ):
                         [result] = module.reconcile(ROOT, routes.__getitem__, CURRENT)
                     self.assertEqual(result["decision"], "close_published")
@@ -200,25 +201,19 @@ class PublicationTests(unittest.TestCase):
             ),
             patch.object(
                 module, "manifest",
-                return_value={
-                    "packages": {
-                        self.package: self.config
-                    }
-                },
+                side_effect=lambda root, revision: {"packages": {self.package: (
+                    self.selection_config if revision == SELECTION and self.selection_config else self.config
+                )}},
             ),
-            patch.object(
-                module, "run_attempt_evidence",
-                return_value=(
-                    self.exact or copy.deepcopy(self.run),
-                    self.jobs,
+            patch(
+                "evaluate_validation.run_attempt_evidence",
+                side_effect=lambda api, repo, run, attempt: (
+                    self.attempts[attempt] if self.attempts is not None
+                    else (self.exact or copy.deepcopy(self.run), self.jobs)
                 ),
             ),
             patch.object(
-                module, "run_artifacts",
-                return_value=[],
-            ),
-            patch.object(
-                module, "fingerprint",
+                module, "historical_identity",
                 return_value=FP,
             ) as fingerprint,
         ):
@@ -272,6 +267,51 @@ class PublicationTests(unittest.TestCase):
     def test_wrong_source_not_accepted(self):
         self.config["source_ref"] = "f" * 40
 
+        self.assertIsNone(self.check())
+
+    def test_earlier_publication_survives_failed_rerun(self):
+        earlier = copy.deepcopy(self.run)
+        self.run.update(run_attempt=2, conclusion="failure")
+        self.attempts = {1: (earlier, self.jobs), 2: (self.run, [])}
+        self.assertEqual(self.check()["attempt"], 1)
+
+    def test_earlier_publication_survives_active_rerun(self):
+        earlier = copy.deepcopy(self.run)
+        self.run.update(run_attempt=2, status="in_progress", conclusion=None)
+        self.attempts = {1: (earlier, self.jobs)}
+        self.assertEqual(self.check()["attempt"], 1)
+
+    def test_attempts_cannot_supply_each_others_missing_jobs(self):
+        earlier = copy.deepcopy(self.run)
+        self.run.update(run_attempt=2, conclusion="failure")
+        self.attempts = {1: (earlier, self.jobs[:1]), 2: (self.run, self.jobs[1:])}
+        self.assertIsNone(self.check())
+
+    def test_earlier_unsigned_run_cannot_close_issue(self):
+        earlier = copy.deepcopy(self.run)
+        self.run.update(run_attempt=2, conclusion="failure")
+        for job in self.jobs[1:]:
+            job["conclusion"] = "skipped"
+        self.attempts = {1: (earlier, self.jobs), 2: (self.run, [])}
+        self.assertIsNone(self.check())
+
+    def test_earlier_attempt_must_match_trusted_branch_and_source(self):
+        earlier = copy.deepcopy(self.run)
+        self.run.update(run_attempt=2, conclusion="failure")
+        self.attempts = {1: (earlier, self.jobs), 2: (self.run, [])}
+        for key, value in (("head_branch", "other"), ("head_sha", "f" * 40)):
+            with self.subTest(key=key):
+                original = earlier[key]
+                earlier[key] = value
+                with self.assertRaises(ValueError):
+                    self.check()
+                earlier[key] = original
+
+    def test_publication_must_keep_approved_immutable_source_pins(self):
+        self.package = "noctalia-greeter-t4t3z0r"
+        self.jobs = self.jobs_for(self.package)
+        self.selection_config = self.config | {"source_tag_object": "1" * 40, "source_commit": "2" * 40}
+        self.config = self.selection_config | {"source_commit": "3" * 40}
         self.assertIsNone(self.check())
 
     def test_failed_run_not_accepted(self):

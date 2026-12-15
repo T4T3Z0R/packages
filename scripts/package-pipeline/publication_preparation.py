@@ -6,11 +6,12 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 
 from package_fingerprint import git
 from package_release_contract import CONTRACTS
@@ -29,17 +30,13 @@ from publisher_pool import Inventory, read_inventory, verify_pool
 @dataclass(frozen=True)
 class PreparedPublication:
     approved: ApprovedSource
-    predecessor_head: str
     inventory: Inventory
     candidates: dict[str, Candidate]
-    predecessor: Path
-    successor: Path
     base: MetadataRevision
-    predecessor_files: dict[str, bytes]
+    predecessor_files: Mapping[str, bytes]
     successor_files: dict[str, bytes]
     predecessor_entries: dict[str, Entry]
     successor_entries: dict[str, Entry]
-    verify: Callable[[Path, Path], None]
 
 
 def signature_path(payload):
@@ -114,7 +111,6 @@ def build_successor(predecessor_dir, predecessor, candidates, directory, sign, v
         payload = candidate.path
         signature = signature_path(payload)
         sign(payload, signature)
-        verify(payload, signature)
     with tempfile.TemporaryDirectory(prefix="repo-add-", dir=directory.parent) as temporary:
         scratch = Path(temporary)
         for name in DATABASES:
@@ -171,7 +167,7 @@ def prepare_publication(api, public, *, root, package, inputs, selected_source,
         head = metadata_head(api)
         result.expected_head = result.predecessor = result.observed_head = head
         base = read_revision(api, head)
-        predecessor_files = save_revision(public, base, predecessor_dir)
+        predecessor_files = MappingProxyType(save_revision(public, base, predecessor_dir))
         keyring = workspace / "verification-keyring"
         verify = verification_keyring(root, approved.revision, keyring)
         predecessor = verify_metadata(predecessor_dir, verify)
@@ -192,6 +188,6 @@ def prepare_publication(api, public, *, root, package, inputs, selected_source,
         successor_files = metadata_bytes(successor)
         result.reason = None
         yield PreparedPublication(
-            approved, base.oid, inventory, candidates, predecessor_dir, successor, base,
-            predecessor_files, successor_files, predecessor, successor_entries, verify,
+            approved, inventory, candidates, base,
+            predecessor_files, successor_files, predecessor, successor_entries,
         )

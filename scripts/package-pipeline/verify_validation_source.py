@@ -3,8 +3,11 @@
 import argparse
 import json
 import re
-from discover_upstream import DEFAULT_MANIFEST
+from pathlib import Path
+
 from package_release_contract import TEMPLATE_PACKAGES
+
+DEFAULT_MANIFEST = Path(__file__).resolve().parents[2] / "arch/packages/manifest.json"
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 BASE_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){2,3}\Z")

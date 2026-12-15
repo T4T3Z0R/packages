@@ -13,13 +13,14 @@ PER_PAGE = 100
 MAX_PAGES = 100
 
 
-def github_api(endpoint):
+def github_api(endpoint, *, timeout=None):
     """Fetch one GitHub REST API response using gh authentication."""
     result = subprocess.run(
         ["gh", "api", "--method", "GET", endpoint],
         check=True,
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
     return json.loads(result.stdout)
 
@@ -107,20 +108,6 @@ def validation_runs(api, repo, package):
         "?event=workflow_dispatch",
         "workflow_runs",
     )
-
-
-def run_evidence(api, repo, run_id):
-    if type(run_id) is not int or run_id <= 0:
-        raise ValueError("Invalid workflow run ID")
-
-    base = f"repos/{repo}/actions/runs/{run_id}"
-
-    jobs = fetch_pages(api, f"{base}/jobs", "jobs")
-    artifacts = fetch_pages(
-        api, f"{base}/artifacts", "artifacts"
-    )
-
-    return jobs, artifacts
 
 
 def run_attempt_evidence(api, repo, run_id, attempt_number, *, max_pages=MAX_PAGES):

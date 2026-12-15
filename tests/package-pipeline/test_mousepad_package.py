@@ -564,7 +564,7 @@ class MousepadSourceTests(unittest.TestCase):
         self.assertIn(decision["pr_marker"], body)
         self.assertIn("Review issue: #42", body)
         self.assertIn(
-            "Requires human PR review and merge.", body
+            "After human review, use **Create a merge commit**", body
         )
         self.assertIn(
             "No signing or publication is authorized.", body

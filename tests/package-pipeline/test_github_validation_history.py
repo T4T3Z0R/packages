@@ -9,7 +9,6 @@ from github_validation_history import (
     fetch_pages,
     run_artifacts,
     run_attempt_evidence,
-    run_evidence,
     validation_runs,
 )
 
@@ -165,30 +164,6 @@ class HistoryReaderTests(unittest.TestCase):
             "?event=workflow_dispatch",
             calls[0],
         )
-
-    def test_run_evidence_fetches_both_collections(self):
-        calls = []
-
-        def api(url):
-            calls.append(url)
-            if "/jobs?" in url:
-                return {"total_count": 1, "jobs": [{"id": 1}]}
-            if "/artifacts?" in url:
-                return {
-                    "total_count": 1,
-                    "artifacts": [{"id": 2}],
-                }
-            raise AssertionError(url)
-
-        jobs, artifacts = run_evidence(
-            api, "T4T3Z0R/packages", 123
-        )
-
-        self.assertEqual(len(jobs), 1)
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(len(calls), 2)
-
-
 
     def test_attempt_reader_uses_exact_attempt(self):
         calls = []

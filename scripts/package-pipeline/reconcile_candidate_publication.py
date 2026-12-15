@@ -8,12 +8,11 @@ import subprocess
 from pathlib import Path
 
 from candidate_issue_state import classify as classify_issue
+from evaluate_validation import ACTIVE_STATUSES, completed_attempts, historical_identity
 from github_candidate_issues import issue_history
 from github_validation_history import (
     github_api,
     validation_runs,
-    run_attempt_evidence,
-    run_artifacts,
 )
 from merged_selection_validation import (
     collection,
@@ -21,9 +20,9 @@ from merged_selection_validation import (
     TITLE,
     REVIEW,
 )
-from package_fingerprint import fingerprint
 from package_release_contract import SUPPORTED
 from validation_ledger import classify as classify_run
+from verify_validation_source import SOURCE_METADATA
 
 REPO = "T4T3Z0R/packages"
 OWNER = "T4T3Z0R"
@@ -123,15 +122,15 @@ def publication_evidence(
 ):
     """Find successful publication descended from the approved merge."""
 
+    selected = manifest(root, selection)["packages"][package]
+    pinned = {field: selected[field] for field in SOURCE_METADATA.get(package, ()) if field in selected}
     matches = []
 
     for run in validation_runs(api, REPO, package):
-        if (
-            run.get("status") != "completed"
-            or run.get("conclusion") != "success"
-            or run.get("event") != "workflow_dispatch"
-            or run.get("head_branch") != "main"
-        ):
+        if run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main":
+            continue
+        status = run.get("status")
+        if status != "completed" and (status not in ACTIVE_STATUSES or run.get("run_attempt") == 1):
             continue
 
         require(
@@ -158,56 +157,35 @@ def publication_evidence(
             config.get("status") != "approved"
             or config.get("source_ref") != candidate
             or config.get("auto_publish") is not False
+            or any(config.get(field) != value for field, value in pinned.items())
         ):
             continue
 
         run_id = run.get("id")
-        attempt = run.get("run_attempt")
+        require(type(run_id) is int and run_id > 0, "Invalid publisher execution identity")
+        target = historical_identity(root, revision, package)
 
-        require(
-            type(run_id) is int and run_id > 0
-            and type(attempt) is int and attempt > 0,
-            "Invalid publisher execution identity",
-        )
-
-        exact, jobs = run_attempt_evidence(
-            api, REPO, run_id, attempt
-        )
-
-        for field in (
-            "id", "head_sha", "event",
-            "status", "conclusion", "run_attempt",
-        ):
+        for number, exact, jobs in completed_attempts(api, REPO, run):
             require(
-                exact.get(field) == run.get(field),
-                f"Publisher attempt metadata changed: {field}",
+                exact.get("head_branch") == "main"
+                and exact.get("head_repository", {}).get("full_name") == REPO,
+                "Unexpected publisher attempt repository or branch",
             )
-
-        target = fingerprint(root, revision, package)
-
-        outcome = classify_run(
-            exact,
-            jobs,
-            run_artifacts(api, REPO, run_id),
-            package=package,
-            target=target,
-            fingerprint=lambda sha, name: fingerprint(
-                root, sha, name
-            ),
-        )
-
-        if outcome == "published":
-            matches.append({
-                "run_id": run_id,
-                "attempt": attempt,
-                "revision": revision,
-                "fingerprint": target,
-            })
+            # Protected success is proven by the exact jobs even after unsigned
+            # artifacts expire. No artifact inventory is needed for closure.
+            if classify_run(
+                exact, jobs, [], package=package, target=target,
+                fingerprint=lambda sha, name: target,
+            ) == "published":
+                matches.append({
+                    "run_id": run_id, "attempt": number,
+                    "revision": revision, "fingerprint": target,
+                })
 
     if not matches:
         return None
 
-    return max(matches, key=lambda item: item["run_id"])
+    return max(matches, key=lambda item: (item["run_id"], item["attempt"]))
 
 
 def reconcile(root, api, current):
@@ -281,10 +259,10 @@ def reconcile(root, api, current):
             root, "show", "-s", "--format=%P", selection
         ).split()
 
-        require(
-            len(parents) == 2,
-            "Expected a two-parent selection merge",
-        )
+        require(len(parents) == 2, "Expected a two-parent selection merge")
+        head = (pr.get("head") or {}).get("sha")
+        if head is not None:
+            require(parents[1] == head, "Selection merge does not contain the reviewed PR head")
 
         previous = parents[0]
 

@@ -177,8 +177,8 @@ class Service:
             return admission.response(request.full_url, status=422)
         if effect == "absent":
             raise TimeoutError()
-        if effect == "starter":
-            self.add_asset(name, 0, None, state="starter")
+        if effect in {"starter", "owned_starter"}:
+            self.add_asset(name, 0, None, state="starter", label=label if effect == "owned_starter" else None)
             return admission.response(request.full_url, status=502)
         record = self.add_asset(name, len(data), "sha256:" + preparation.sha(data),
                                 label="someone-else" if effect == "foreign" else label,
@@ -282,8 +282,8 @@ class OrchestrationTests(preparation.ScratchTests):
         successor.mkdir()
         self.write_signed_fixture(successor, entries)
         base = MetadataRevision(BASE, (), "Seed metadata", tree_for(self.predecessor_files))
-        return PreparedPublication(approved, BASE, self.seed_inventory, candidates, self.seed, successor, base,
-                                   self.predecessor_files, metadata_bytes(successor), self.previous, entries, self.verify)
+        return PreparedPublication(approved, self.seed_inventory, candidates, base,
+                                   self.predecessor_files, metadata_bytes(successor), self.previous, entries)
 
     def publish(self, family="broot", *, charge_preparation=0, output=None):
         context = self.prepared(family)
@@ -448,6 +448,13 @@ class OrchestrationTests(preparation.ScratchTests):
         self.assertEqual((result.reason, result.cleanup), ("upload_unresolved", "preserved"))
         self.assertIn(preparation.PKG, self.service.assets)
 
+    def test_write_specific_label_allows_owned_starter_cleanup(self):
+        self.service.upload_effects = ["ok", "owned_starter"]
+        result = self.publish()
+        self.assertEqual((result.reason, result.cleanup), ("upload_incomplete_starter", "verified"))
+        self.assertEqual(len(self.service.attempted_deletes), 2)
+        self.assertEqual(self.service.head, BASE)
+
     def test_incomplete_starter_is_visible_and_preserved(self):
         self.service.upload_effects = ["ok", "starter"]
         result = self.publish()
@@ -496,6 +503,7 @@ class OrchestrationTests(preparation.ScratchTests):
         self.assertFalse(self.service.attempted_commits)
 
     def test_unexpected_head_refuses_any_mutation(self):
+        self.service.add_revision(COMPETITOR, self.predecessor_files)
         self.service.head = COMPETITOR
         result = self.publish()
         self.assertEqual((result.outcome, result.observed_head), ("unexpected_competing_state", COMPETITOR))
@@ -595,7 +603,7 @@ class OrchestrationTests(preparation.ScratchTests):
         result = self.publish("syncthing", charge_preparation=12)
         self.assertEqual(result.outcome, "predecessor_restored")
         self.assertEqual(result.requests["recovery_rest_attempts"], REST_FAILURE_RESERVE)
-        self.assertEqual(result.requests["rest_attempts"], REST_LIMIT - 2)
+        self.assertEqual(result.requests["rest_attempts"], REST_LIMIT - 3)
         self.assertEqual(result.requests["upload_attempts"], 12)
         self.assertEqual(result.requests["cleanup_delete_attempts"], 12)
         self.assertEqual(result.requests["upload_reconciliation_rest_attempts"], 12)

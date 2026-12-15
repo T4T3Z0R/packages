@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
 from candidate_selection_pr_writer import render
 from dispatch_unsigned_validation import request
-from merged_selection_validation import changed_source, collection, plan
+from merged_selection_validation import changed_source, collection, plan, require_selection_merge
 from test_candidate_selection_pr_writer import ORIGINAL, fixture as draft_fixture
 from verify_validation_source import SOURCE_METADATA
 
@@ -356,10 +356,17 @@ class MergedSelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             collection(lambda url: [{"id": 1}, {"id": 1}], "x")
 
+    def test_automated_selection_requires_two_exact_merge_parents(self):
+        head = "c" * 40
+        require_selection_merge([BEFORE, head], BEFORE, head=head)
+        for parents in ([BEFORE], [head, BEFORE], [BEFORE, AFTER], [BEFORE, head, AFTER]):
+            with self.subTest(parents=parents), self.assertRaisesRegex(ValueError, "Create a merge commit"):
+                require_selection_merge(parents, BEFORE, head=head)
+
     def test_controller_is_read_only_for_push(self):
         s = (ROOT / ".github/workflows/package-validation-controller.yml").read_text()
         self.assertIn("branches: [main]", s)
-        self.assertIn("if: github.event_name == 'workflow_dispatch'", s)
+        self.assertIn("github.event_name == 'workflow_dispatch'", s)
         self.assertIn("name: Verify merged source selection", s)
         self.assertIn("pull-requests: read", s)
         self.assertIn("issues: read", s)

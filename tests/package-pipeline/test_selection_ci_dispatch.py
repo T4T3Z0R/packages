@@ -1,4 +1,7 @@
+import os
 import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -82,6 +85,41 @@ class SelectionCIDispatchTests(unittest.TestCase):
             'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
             self.receiver,
         )
+
+    def test_selection_push_creates_only_absent_ref(self):
+        script = textwrap.dedent(
+            self.pre_dispatch.split('          if ! pushed=', 1)[1].split(
+                '          # Final check before creating', 1
+            )[0]
+        )
+        script = "if ! pushed=" + script
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            source = scratch / "source"
+            origin = scratch / "origin"
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=source, text=True).strip()
+
+            def attempt():
+                return subprocess.run(
+                    ["bash"], input=script, cwd=source, text=True, capture_output=True,
+                    env=os.environ | {"branch": "source-selection/issue-1-ghostty"},
+                )
+
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("remote", "add", "origin", str(origin))
+            git("commit", "-qm", "first", "--allow-empty")
+            created = attempt()
+            self.assertEqual(created.returncode, 0, created.stderr)
+            exact = git("rev-parse", "HEAD")
+            self.assertNotEqual(attempt().returncode, 0)  # Same object already present.
+            git("commit", "-qm", "second", "--allow-empty")
+            self.assertNotEqual(attempt().returncode, 0)  # Would advance the other ref.
+            self.assertEqual(git("ls-remote", "origin").split()[0], exact)
 
     def test_dispatcher_shell_syntax(self):
         script = self.dispatcher.split(
