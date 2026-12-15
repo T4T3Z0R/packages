@@ -628,7 +628,7 @@ class EngrampaTests(unittest.TestCase):
         expected = {
             "create-package-candidate-review.yml": (
                 "- engrampa",
-                "broot|engrampa|gameshell|",
+                "select_candidate_write.py",
             ),
             "review-package-candidate-approval.yml": (
                 "mousepad|engrampa)",
