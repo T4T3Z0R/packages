@@ -12,7 +12,10 @@ from pathlib import Path
 from textwrap import dedent, indent
 from unittest.mock import patch
 
-from test_workflow_parity import PRODUCTION, ROOT, WORKFLOWS, fixture_curl, job, run_step, steps
+from test_workflow_parity import (
+    ARCH_IMAGE, CHECKOUT_REF, PRODUCTION, ROOT, UPLOAD_ARTIFACT_REF, WORKFLOWS,
+    fixture_curl, job, run_step, steps,
+)
 
 import package_migration_admission as migration
 import package_operation_workflow as workflow
@@ -51,8 +54,9 @@ class RegistrationTests(unittest.TestCase):
                     "    environment:\n      name: arch-repo-publish\n",
                     "    permissions:\n      actions: read\n      contents: write\n",
                     "    timeout-minutes: 120\n",
-                    "      image: archlinux:latest\n",
-                    "        uses: actions/checkout@v6\n",
+                    f"      image: {ARCH_IMAGE}\n",
+                    "        run: pacman -Syu --noconfirm --needed git gnupg python libarchive zstd\n",
+                    f"        uses: {CHECKOUT_REF}\n",
                     "          ref: ${{ github.sha }}\n",
                     "          clean: true\n",
                     "          persist-credentials: false\n",
@@ -94,7 +98,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn("        timeout-minutes: 5", source)
         self.assertIn("        timeout-minutes: 2", source)
         self.assertIn("        continue-on-error: true\n        timeout-minutes: 1\n"
-                      "        uses: actions/upload-artifact@v4", source)
+                      f"        uses: {UPLOAD_ARTIFACT_REF}\n", source)
         self.assertIn("path: ${{ steps.operation.outputs.approval-inventory }}", source)
         workflow = (WORKFLOWS / "test-package-pipeline.yml").read_text()
         for path in [".github/actions/package-operation/**", ".github/actions/publish-package/**",

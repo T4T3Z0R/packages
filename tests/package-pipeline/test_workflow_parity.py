@@ -15,6 +15,10 @@ WORKFLOWS = ROOT / ".github/workflows"
 SHARED = ROOT / ".github/actions/publish-package/action.yml"
 PRODUCTION = "154947b58380af8e309cafd454484d2e8988966f"
 SETUP_REPORT = "Report protected publisher setup failure"
+CHECKOUT_REF = "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0"
+UPLOAD_ARTIFACT_REF = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2"
+DOWNLOAD_ARTIFACT_REF = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2"
+ARCH_IMAGE = "docker.io/library/archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c"
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
 from package_release_contract import CONTRACTS
@@ -83,6 +87,23 @@ def fixture_repo(directory):
 
 
 class WorkflowParityTests(unittest.TestCase):
+    def test_retained_workflows_use_reviewed_action_and_container_refs(self):
+        actions = ROOT / ".github/actions"
+        sources = sorted(WORKFLOWS.glob("*.y*ml")) + sorted(actions.rglob("action.y*ml"))
+        reviewed_actions = {CHECKOUT_REF, UPLOAD_ARTIFACT_REF, DOWNLOAD_ARTIFACT_REF}
+        for path in sources:
+            with self.subTest(path=path.relative_to(ROOT)):
+                source = path.read_text()
+                references = re.findall(r"^\s*(?:- )?uses: ([^\n]+)$", source, re.M)
+                self.assertLessEqual({ref for ref in references if not ref.startswith("./")}, reviewed_actions)
+                self.assertLessEqual(set(re.findall(r"^\s*image: ([^\n]+)$", source, re.M)), {ARCH_IMAGE})
+                nonpersisted = re.findall(
+                    r"^        uses: actions/checkout@[^\n]+\n        with:\n"
+                    r"(?:          [^\n]*\n)*?          persist-credentials: false$",
+                    source, re.M,
+                )
+                self.assertEqual(len(nonpersisted), references.count(CHECKOUT_REF))
+
     def test_protected_contract_and_dispatch_match_production(self):
         self.assertEqual({file.name for file in WORKFLOWS.glob("publish-*.yml")},
                          {contract.workflow for contract in CONTRACTS.values()})
@@ -104,6 +125,8 @@ class WorkflowParityTests(unittest.TestCase):
                     "          CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}\n", "")
                 approval = re.sub(r"\n          if \[\[ ! \"\$CANDIDATE_ARTIFACT_ID\".*?\n          fi\n",
                                   "", approval, count=1, flags=re.S)
+                self.assertEqual(approval.count("    permissions: {}\n"), 1)
+                approval = approval.replace("    permissions: {}\n", "", 1)
                 self.assertEqual(approval.count("          curl --max-time 15 "), 1)
                 approval = approval.replace("          curl --max-time 15 ", "          curl ", 1)
                 old_approval = job(original, "approval-ready")
@@ -121,9 +144,10 @@ class WorkflowParityTests(unittest.TestCase):
                     "environment:\n      name: arch-repo-publish",
                     "permissions:\n      actions: read\n      contents: write",
                     "concurrency:\n      group: arch-repo-publish\n      cancel-in-progress: false\n      queue: max",
-                    "image: archlinux:latest",
+                    f"image: {ARCH_IMAGE}",
                     "pacman -Syu --noconfirm --needed git gnupg python libarchive zstd",
-                    "uses: actions/checkout@v6\n        with:\n          ref: ${{ github.sha }}\n          persist-credentials: false",
+                    f"uses: {CHECKOUT_REF}\n        with:\n"
+                    "          ref: ${{ github.sha }}\n          persist-credentials: false",
                     "uses: ./.github/actions/publish-package",
                     "workflow-inputs: ${{ toJSON(inputs) }}",
                     "selected-source: ${{ needs.validate.outputs.selected_source }}",
@@ -175,6 +199,12 @@ class WorkflowParityTests(unittest.TestCase):
             with self.subTest(family=family):
                 original = steps(job(production(contract.workflow), "validate"))
                 current = steps(job((WORKFLOWS / contract.workflow).read_text(), "validate"))
+                for name, step in current.items():
+                    step = step.replace(UPLOAD_ARTIFACT_REF, "actions/upload-artifact@v4")
+                    step = step.replace(CHECKOUT_REF, "actions/checkout@v6")
+                    if family not in affected and original.get(name, "").rstrip() == "        uses: actions/checkout@v6":
+                        step = step.replace("        with:\n          persist-credentials: false\n", "", 1)
+                    current[name] = step
                 differences = {name for name in original.keys() & current.keys()
                                if original[name].rstrip() != current[name].rstrip()}
                 source = next(name for name in original if name.startswith("Load verified ")

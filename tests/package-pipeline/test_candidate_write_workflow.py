@@ -4,6 +4,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from test_workflow_parity import CHECKOUT_REF
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / (
     ".github/workflows/create-package-candidate-review.yml"
@@ -274,10 +276,8 @@ class CandidateWriteWorkflowTests(unittest.TestCase):
 
     def test_checkout_credentials_disabled(self):
         self.assertIn(
-            "uses: actions/checkout@v6", self.source
-        )
-        self.assertIn(
-            "persist-credentials: false", self.source
+            f"uses: {CHECKOUT_REF}\n        with:\n          persist-credentials: false",
+            self.source,
         )
         self.assertIn(
             'test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"',

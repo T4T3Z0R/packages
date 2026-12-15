@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
 
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
 
     defaults:
       run:
@@ -61,7 +61,7 @@ jobs:
             tomlplusplus nlohmann-json stb
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -75,7 +75,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Checkout upstream greeter
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: noctalia-dev/noctalia-greeter
           ref: refs/tags/${{ inputs.source_tag }}
@@ -311,7 +311,7 @@ jobs:
 
       - name: Upload unsigned candidate and evidence
         id: candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
@@ -323,7 +323,7 @@ jobs:
       - name: Upload unsigned build diagnostics
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-diagnostics
           path: |
@@ -337,6 +337,7 @@ jobs:
     needs: validate
     if: inputs.publish == true
     runs-on: ubuntu-latest
+    permissions: {}
 
     steps:
       - name: Send Pushover approval notification
@@ -395,7 +396,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     container:
-      image: archlinux:latest
+      image: docker.io/library/archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
     defaults:
       run:
         shell: bash
@@ -406,7 +407,7 @@ jobs:
 
       - name: Checkout package infrastructure
         id: checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
