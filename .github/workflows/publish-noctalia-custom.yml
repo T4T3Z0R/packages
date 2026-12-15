@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Noctalia source branch, tag, or commit
+        description: Exact manifest-approved Noctalia source commit
         required: true
-        default: custom
         type: string
       expected_revision:
         description: Exact infrastructure commit expected for unsigned validation
@@ -63,6 +62,8 @@ jobs:
 
       - name: Checkout package infrastructure
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Verify requested infrastructure revision
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_revision != '' }}
@@ -73,12 +74,22 @@ jobs:
           [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
+      - name: Resolve source metadata
+        env:
+          REQUESTED_SOURCE: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          python3 scripts/package-pipeline/verify_validation_source.py \
+            --package noctalia-custom --source "$REQUESTED_SOURCE" --workflow-env \
+            >> "$GITHUB_ENV"
+
       - name: Checkout Noctalia source
         uses: actions/checkout@v6
         with:
           repository: T4T3Z0R/noctalia
-          ref: ${{ inputs.source_ref }}
+          ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 0
+          persist-credentials: false
           path: source/noctalia
 
       - name: Trust checked-out repositories
@@ -88,44 +99,13 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/source/noctalia"
 
-      - name: Resolve source metadata
-        run: |
-          set -euo pipefail
-
-          git -C source/noctalia fetch --force \
-            https://github.com/noctalia-dev/noctalia.git \
-            'refs/tags/v*:refs/tags/v*'
-
-          source_sha="$(git -C source/noctalia rev-parse HEAD)"
-          short_sha="${source_sha:0:8}"
-
-          base_tag="$(
-            git -C source/noctalia describe \
-              --tags \
-              --abbrev=0 \
-              --match 'v*' \
-              "$source_sha"
-          )"
-
-          base_ver="${base_tag#v}"
-          pkgver="${base_ver//-/_}.custom.${short_sha}"
-
-          {
-            echo "SOURCE_SHA=${source_sha}"
-            echo "BASE_TAG=${base_tag}"
-            echo "PKGVER=${pkgver}"
-          } >> "$GITHUB_ENV"
-
-          echo "Base tag: ${base_tag}"
-          echo "Source commit: ${source_sha}"
-          echo "Package version: ${pkgver}"
-
       - name: Verify selected manifest source
         id: source-selection
         run: |
           set -euo pipefail
-          python3 scripts/package-pipeline/verify_validation_source.py \
-            --package noctalia-custom --source "$SOURCE_SHA"
+          test "$(git -C source/noctalia rev-parse HEAD)" = "$SOURCE_SHA"
+          git -C source/noctalia merge-base --is-ancestor "$BASE_SHA" "$SOURCE_SHA"
+          test "$(git -C source/noctalia show "${SOURCE_SHA}:VERSION")" = "$BASE_VERSION"
           printf 'selected_source=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Create build user
@@ -183,15 +163,15 @@ jobs:
             > evidence/source-SHA256SUMS
 
           git -C source/noctalia \
-            diff --stat "${BASE_TAG}..${SOURCE_SHA}" \
+            diff --stat "${BASE_SHA}..${SOURCE_SHA}" \
             > evidence/custom-diff-stat.txt
 
           git -C source/noctalia \
-            diff --name-status "${BASE_TAG}..${SOURCE_SHA}" \
+            diff --name-status "${BASE_SHA}..${SOURCE_SHA}" \
             > evidence/custom-diff-files.txt
 
           git -C source/noctalia \
-            log --oneline "${BASE_TAG}..${SOURCE_SHA}" \
+            log --oneline "${BASE_SHA}..${SOURCE_SHA}" \
             > evidence/custom-commits.txt
 
           grep -Ei \
@@ -350,15 +330,8 @@ jobs:
               "diagnostics/package-root/$packaged_notice"
           done
 
-          namcap build/noctalia-custom/PKGBUILD \
-            > evidence/namcap-PKGBUILD.txt \
-            2>&1 || true
-
-          namcap "$pkg" \
-            > evidence/namcap-package.txt \
-            2>&1 || true
-
-          python scripts/package-pipeline/validate_noctalia_namcap.py \
+          python3 scripts/package-pipeline/validate_noctalia_namcap.py --allow-pam-helper \
+            --run build/noctalia-custom/PKGBUILD "$pkg" \
             evidence/namcap-PKGBUILD.txt evidence/namcap-package.txt
 
           package_sha256="$(
@@ -396,7 +369,7 @@ jobs:
             echo '## noctalia-custom unsigned candidate'
             echo
             echo "- Requested source: \`${SOURCE_REF}\`"
-            echo "- Upstream base tag: \`${BASE_TAG}\`"
+            echo "- Approved base commit: \`${BASE_SHA}\`"
             echo "- Exact source commit: \`${SOURCE_SHA}\`"
             echo "- Source SHA-256: \`${SOURCE_SHA256}\`"
             echo "- Package: \`${PACKAGE_FILE}\`"

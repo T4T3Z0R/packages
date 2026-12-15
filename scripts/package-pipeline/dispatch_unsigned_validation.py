@@ -18,6 +18,7 @@ from github_validation_history import github_api
 from package_fingerprint import fingerprint
 from release_approval_policy import verify as verify_approval_policy
 from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
+from verify_validation_source import GREETER, selection
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REVIEWER = Path(__file__).with_name('merged_selection_validation.py')
@@ -71,14 +72,11 @@ def request(plan, manifest, paths, history_decision):
             'Unexpected publisher workflow')
 
     expected = {'publish': False}
-    if package == 'noctalia-custom':
-        expected['source_ref'] = config['source_ref']
-    elif package == 'noctalia-greeter-t4t3z0r':
-        expected['source_tag'] = config['source_ref']
-    elif package == 'gameshell':
-        require(config.get('tracking_ref') == 'refs/tags/latest',
-                'GameShell tracking ref changed')
-        expected['source_ref'] = 'latest'
+    if package in TEMPLATE_PACKAGES:
+        selection(manifest, package, config['source_ref'])
+        expected['source_tag' if package == GREETER else 'source_ref'] = config['source_ref']
+    if package == 'gameshell':
+        require(config.get('tracking_ref') == 'refs/tags/latest', 'GameShell tracking ref changed')
     require(plan.get('inputs') == expected,
             'Merged approval contains unexpected publisher inputs')
 

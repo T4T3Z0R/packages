@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -61,6 +62,26 @@ def fixture_curl(directory):
     }
 
 
+def run_validation_step(step, directory, env):
+    script = dedent(step.split("        run: |\n", 1)[1])
+    return subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+                          cwd=directory, env=os.environ | env, capture_output=True, text=True)
+
+
+def git(directory, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(directory), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+        text=True, stderr=subprocess.PIPE).strip()
+
+
+def fixture_repo(directory):
+    directory.mkdir(parents=True)
+    git(directory, "init", "-q")
+    git(directory, "commit", "--allow-empty", "-qm", "Security baseline")
+    return git(directory, "rev-parse", "HEAD")
+
+
 class WorkflowParityTests(unittest.TestCase):
     def test_protected_contract_and_dispatch_match_production(self):
         self.assertEqual({file.name for file in WORKFLOWS.glob("publish-*.yml")},
@@ -69,7 +90,15 @@ class WorkflowParityTests(unittest.TestCase):
             with self.subTest(family=family):
                 original = production(contract.workflow)
                 current = (WORKFLOWS / contract.workflow).read_text()
-                self.assertEqual(current.split("\npermissions:")[0], original.split("\npermissions:")[0])
+                header = current.split("\npermissions:")[0]
+                if family == "noctalia-custom":
+                    header = header.replace("Exact manifest-approved Noctalia source commit", "Noctalia source branch, tag, or commit")
+                    header = header.replace("        required: true\n", "        required: true\n        default: custom\n", 1)
+                if family == "gameshell":
+                    header = header.replace("recipe validation", "latest")
+                    header = header.replace("Exact manifest-approved GameShell source commit", "Upstream GameShell release tag")
+                    header = header.replace("        required: true\n", "        required: true\n        default: latest\n", 1)
+                self.assertEqual(header, original.split("\npermissions:")[0])
                 self.assertIn(f"    name: {contract.validation_job}\n", job(current, "validate"))
                 approval = job(current, "approval-ready").replace(
                     "          CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}\n", "")
@@ -77,7 +106,10 @@ class WorkflowParityTests(unittest.TestCase):
                                   "", approval, count=1, flags=re.S)
                 self.assertEqual(approval.count("          curl --max-time 15 "), 1)
                 approval = approval.replace("          curl --max-time 15 ", "          curl ", 1)
-                self.assertEqual(approval, job(original, "approval-ready"))
+                old_approval = job(original, "approval-ready")
+                if family == "gameshell":
+                    old_approval = old_approval.replace("      needs.detect.outputs.update == 'true' &&\n", "")
+                self.assertEqual(approval, old_approval)
                 protected = job(current, "publish")
                 self.assertEqual(protected.split("    if:")[0], job(original, "publish").split("    if:")[0])
                 for declaration in (
@@ -121,12 +153,30 @@ class WorkflowParityTests(unittest.TestCase):
                     self.assertNotIn(filename, source)
 
     def test_unsigned_build_and_inspection_match_production(self):
+        upload = "Upload unsigned candidate and evidence"
+        diagnostics = "Upload unsigned build diagnostics"
+        affected = {
+            "gameshell": (
+                {"Checkout package infrastructure", "Checkout exact upstream source",
+                 "Build unsigned package", "Generate package sources", "Candidate summary"},
+                {"Verify mutable upstream tag has not moved"}, {diagnostics},
+            ),
+            "noctalia-custom": (
+                {"Checkout package infrastructure", "Checkout Noctalia source",
+                 "Resolve source metadata", "Generate package source", "Candidate summary"},
+                set(), {diagnostics},
+            ),
+            "noctalia-greeter-t4t3z0r": (
+                {"Checkout package infrastructure", "Checkout upstream greeter"},
+                {"Verify upstream tag and security baseline"}, {diagnostics},
+            ),
+        }
         for family, contract in CONTRACTS.items():
             with self.subTest(family=family):
                 original = steps(job(production(contract.workflow), "validate"))
                 current = steps(job((WORKFLOWS / contract.workflow).read_text(), "validate"))
-                differences = {name for name in original if original[name].rstrip() != current[name].rstrip()}
-                upload = "Upload unsigned candidate and evidence"
+                differences = {name for name in original.keys() & current.keys()
+                               if original[name].rstrip() != current[name].rstrip()}
                 source = next(name for name in original if name.startswith("Load verified ")
                               or name == "Verify selected manifest source")
                 original_upload = original[upload]
@@ -134,20 +184,24 @@ class WorkflowParityTests(unittest.TestCase):
                     original_upload = original_upload.replace("        continue-on-error: true\n", "")
                 self.assertEqual(current[upload].replace("        id: candidate\n", "").rstrip(),
                                  original_upload.rstrip())
-                expected = {upload, source}
-                if family == "gameshell":
-                    inspection = "Inspect and smoke-test candidate"
-                    self.assertEqual(current[inspection].replace("mkdir -p candidate\n",
-                                     "mkdir -p candidate evidence/package-root\n"), original[inspection])
+                changed, removed, added = affected.get(family, (set(), set(), set()))
+                expected = {upload, source} | changed
+                if family in affected:
+                    inspection = "Inspect and smoke-test candidate" if family == "gameshell" else "Inspect candidate package"
+                    previous = re.sub(r"          namcap .*?(?=          (?:pacman -U|package_sha256=))",
+                                      "", original[inspection], flags=re.S)
+                    actual = re.sub(r"          python3 scripts/package-pipeline/validate_noctalia_namcap.py.*?"
+                                    r"(?=          (?:pacman -U|package_sha256=))",
+                                    "", current[inspection], flags=re.S)
+                    actual = actual.replace("diagnostics/package-root", "evidence/package-root")
+                    if family == "gameshell":
+                        actual = actual.replace("mkdir -p candidate\n", "mkdir -p candidate evidence/package-root\n")
+                    self.assertEqual(actual, previous)
+                    self.assertIn("--run build/", current[inspection])
+                    self.assertEqual("--allow-pam-helper" in current[inspection], family == "noctalia-custom")
                     expected.add(inspection)
-                if family.startswith("noctalia-"):
-                    inspection = "Inspect candidate package"
-                    self.assertEqual(current[inspection].replace("diagnostics/package-root", "evidence/package-root"),
-                                     original[inspection])
-                    expected.add(inspection)
-                    self.assertEqual(current.keys() - original.keys(), {"Upload unsigned build diagnostics"})
-                else:
-                    self.assertEqual(current.keys(), original.keys())
+                self.assertEqual(current.keys() - original.keys(), added)
+                self.assertEqual(original.keys() - current.keys(), removed)
                 self.assertEqual(differences, expected)
 
     def test_candidate_layouts_and_noctalia_failure_evidence(self):
@@ -266,6 +320,8 @@ class WorkflowParityTests(unittest.TestCase):
     def test_verified_source_steps_export_current_selection(self):
         manifest = json.loads((ROOT / "arch/packages/manifest.json").read_text())["packages"]
         for family, contract in CONTRACTS.items():
+            if family in EXTRA_EVIDENCE:
+                continue  # Generated recipes use checked-out source fixtures below.
             with self.subTest(family=family), tempfile.TemporaryDirectory() as directory:
                 source = (WORKFLOWS / contract.workflow).read_text()
                 validation = job(source, "validate")
@@ -274,30 +330,27 @@ class WorkflowParityTests(unittest.TestCase):
                 selected = manifest[family]["source_ref"]
                 scratch = Path(directory)
                 output = scratch / "output"
-                env = os.environ | {
-                    "GITHUB_ENV": str(scratch / "env"), "GITHUB_OUTPUT": str(output),
-                    "SOURCE_SHA": selected, "SOURCE_TAG": selected, "PYTHONDONTWRITEBYTECODE": "1",
-                }
-                run = dedent(selection.split("        run: |\n", 1)[1])
-                if family == "noctalia-greeter-t4t3z0r":
-                    self.assertIn("evidence/upstream-tag-verification.json", run)
-                    # The upstream step writes this evidence in Actions. Use its fixture here.
-                    evidence = scratch / "tag.json"
-                    evidence.write_text(json.dumps({"tag": selected}))
-                    run = run.replace("evidence/upstream-tag-verification.json", str(evidence))
-                self.assertEqual(subprocess.run(["bash", "-c", run], env=env, cwd=ROOT,
-                                                capture_output=True, text=True, check=True).returncode, 0)
+                env = {"GITHUB_ENV": str(scratch / "env"), "GITHUB_OUTPUT": str(output),
+                       "PYTHONDONTWRITEBYTECODE": "1"}
+                result = run_validation_step(selection, ROOT, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(output.read_text(), f"selected_source={selected}\n")
 
     def test_gameshell_detection_dependencies_and_outputs(self):
         workflow = CONTRACTS["gameshell"].workflow
         current = (WORKFLOWS / workflow).read_text()
-        self.assertEqual(job(current, "detect"), job(production(workflow), "detect"))
+        detect = job(current, "detect")
         validation = job(current, "validate")
-        self.assertIn("needs: detect\n    if: needs.detect.outputs.update == 'true'", validation)
+        self.assertIn("needs: detect", validation)
         self.assertIn("ref: ${{ needs.detect.outputs.source_sha }}", validation)
+        self.assertIn("ref: ${{ env.SOURCE_SHA }}", detect)
+        for checkout_job in (detect, validation):
+            for step in steps(checkout_job).values():
+                if "uses: actions/checkout@" in step:
+                    self.assertIn("persist-credentials: false", step)
         protected = job(current, "publish")
-        self.assertIn("      needs.detect.outputs.update == 'true' &&", protected)
+        self.assertNotIn("outputs.update", current)
+        self.assertNotIn("gh release view", current)
         for field in ("source_sha", "pkgver", "pkgrel", "package_file"):
             self.assertIn(f"gameshell-{field.replace('_', '-')}: ${{{{ needs.detect.outputs.{field} }}}}", protected)
 
@@ -315,70 +368,198 @@ class WorkflowParityTests(unittest.TestCase):
         self.assertIn("NOTIFICATION_STATUS: ${{ steps.notification.outcome }}", completion)
         self.assertNotIn("GITHUB_TOKEN:", completion)
 
-    def test_gameshell_release_lookup_fails_closed(self):
-        source = (
-            ROOT / ".github/workflows/publish-gameshell.yml"
-        ).read_text()
+    def validation_checkout(self, scratch, family, **config):
+        shutil.copytree(ROOT / "scripts/package-pipeline", scratch / "scripts/package-pipeline")
+        manifest = json.loads((ROOT / "arch/packages/manifest.json").read_text())
+        manifest["packages"][family].update(config)
+        dest = scratch / "arch/packages/manifest.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(manifest))
+        recipe = ROOT / "arch" / family
+        shutil.copytree(recipe, scratch / "arch" / family, dirs_exist_ok=True)
+        return {"GITHUB_WORKSPACE": str(scratch), "GITHUB_ENV": str(scratch / "env"),
+                "GITHUB_OUTPUT": str(scratch / "output"), "PYTHONDONTWRITEBYTECODE": "1"}
 
-        start = '          package_exists=false\n'
-        end = '          {\n            echo "source_ref=$SOURCE_REF"\n'
-
-        self.assertEqual(source.count(start), 1)
-        self.assertEqual(source.count(end), 1)
-
-        body = start + source.split(start, 1)[1].split(end, 1)[0]
-
-        script = (
-            "set -euo pipefail\n"
-            "package_file=gameshell-2.0-1-any.pkg.tar.zst\n"
-            + body
-            + '\nprintf "%s:%s\\n" "$package_exists" "$update"\n'
-        )
-
+    def test_gameshell_uses_approved_commit_even_when_latest_moves_or_disappears(self):
+        workflow = (WORKFLOWS / "publish-gameshell.yml").read_text()
+        detect = steps(job(workflow, "detect"))
+        verify = steps(job(workflow, "validate"))["Verify selected manifest source"]
         with tempfile.TemporaryDirectory() as directory:
-            stub = Path(directory) / "gh"
-            stub.write_text(
-                "#!/bin/sh\n"
-                "case \"$TEST_GH_MODE\" in\n"
-                "  found) echo gameshell-2.0-1-any.pkg.tar.zst;;\n"
-                "  missing) echo unrelated-1.0-1-any.pkg.tar.zst;;\n"
-                "  error) echo 'API unavailable' >&2; exit 17;;\n"
-                "  *) exit 99;;\n"
-                "esac\n"
+            scratch = Path(directory)
+            upstream = scratch / "source/GameShell"
+            base = fixture_repo(upstream)
+            git(upstream, "commit", "--allow-empty", "-qm", "Approved source")
+            approved = git(upstream, "rev-parse", "HEAD")
+            git(upstream, "commit", "--allow-empty", "-qm", "Different source")
+            newer = git(upstream, "rev-parse", "HEAD")
+            env = self.validation_checkout(scratch, "gameshell", source_ref=approved,
+                                           version_base_commit=base, version_base="0.6.0")
+            for event, requested in (("pull_request", ""), ("workflow_dispatch", approved)):
+                (scratch / "env").write_text("")
+                result = run_validation_step(detect["Resolve approved source"], scratch,
+                    env | {"GITHUB_EVENT_NAME": event, "REQUESTED_SOURCE": requested})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"SOURCE_SHA={approved}\n", (scratch / "env").read_text())
+            metadata = dict(line.split("=", 1) for line in (scratch / "env").read_text().splitlines())
+            env.update(metadata)
+            git(upstream, "tag", "latest", newer)
+            git(upstream, "checkout", "--detach", approved)
+            for state in ("moved", "absent"):
+                with self.subTest(state=state):
+                    result = run_validation_step(detect["Resolve package version"], scratch, env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"pkgver=0.6.0.r1.g{approved[:12]}\n", (scratch / "output").read_text())
+                    result = run_validation_step(verify, scratch, env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if state == "moved":
+                        git(upstream, "tag", "-d", "latest")
+            git(upstream, "checkout", "--detach", newer)
+            self.assertNotEqual(run_validation_step(verify, scratch, env).returncode, 0)
+
+    def test_noctalia_versions_from_immutable_inputs_and_unsafe_values_refused(self):
+        workflow = (WORKFLOWS / "publish-noctalia-custom.yml").read_text()
+        validation = steps(job(workflow, "validate"))
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            upstream = scratch / "source/noctalia"
+            base = fixture_repo(upstream)
+            (upstream / "VERSION").write_text("5.6.0\n")
+            git(upstream, "add", "VERSION")
+            git(upstream, "commit", "-qm", "Approved Noctalia")
+            source = git(upstream, "rev-parse", "HEAD")
+            env = self.validation_checkout(scratch, "noctalia-custom", source_ref=source,
+                                           version_base_commit=base, version_base="5.6.0")
+            env["REQUESTED_SOURCE"] = source
+            for tag in (None, "v999.1.1", "v991.2.3"):
+                if tag:
+                    git(upstream, "tag", tag)
+                (scratch / "env").write_text("")
+                result = run_validation_step(validation["Resolve source metadata"], scratch, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                metadata = dict(line.split("=", 1) for line in (scratch / "env").read_text().splitlines())
+                self.assertEqual(metadata["PKGVER"], f"5.6.0.custom.{source[:8]}")
+                result = run_validation_step(validation["Verify selected manifest source"], scratch, env | metadata)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            manifest_path = scratch / "arch/packages/manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["packages"]["noctalia-custom"]["version_base"] = "5.6.0\nPKGVER=unsafe"
+            manifest_path.write_text(json.dumps(manifest))
+            (scratch / "env").write_text("")
+            result = run_validation_step(validation["Resolve source metadata"], scratch, env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((scratch / "env").read_text(), "")
+
+    def test_gameshell_generator_privilege_handoff_and_installed_launcher(self):
+        workflow = (WORKFLOWS / "publish-gameshell.yml").read_text()
+        generate = steps(job(workflow, "validate"))["Generate package sources"]
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            upstream = scratch / "source/GameShell"
+            fixture_repo(upstream)
+            (upstream / "LICENSE").write_text("upstream license\n")
+            (upstream / "utils").mkdir()
+            generator = upstream / "utils/gameshell_archive.sh"
+            generator.write_text(
+                '#!/bin/bash\nset -eu\n'
+                'test "$FIXTURE_USER" = builduser\n'
+                'test -f "$GITHUB_WORKSPACE/build-user-created"\n'
+                'test "$1" = -N\n'
+                'printf \'#!/bin/bash\\nprintf "starter %%s\\\\n" "$1"\\n\' > "$2.sh"\n'
             )
-            stub.chmod(0o755)
+            generator.chmod(0o755)
+            git(upstream, "add", "LICENSE", "utils")
+            git(upstream, "commit", "-qm", "Archive generator fixture")
+            source = git(upstream, "rev-parse", "HEAD")
+            env = self.validation_checkout(scratch, "gameshell") | {"SOURCE_SHA": source, "PKGVER": "0.6.0"}
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            commands = {
+                "useradd": 'test "$*" = "-m builduser" && touch "$GITHUB_WORKSPACE/build-user-created"\n',
+                "chown": 'test "$*" = "-R builduser:builduser source/GameShell"\n',
+                "install": 'test "$*" = "-d -m700 -o builduser -g builduser build/gameshell-archive"\n'
+                           'mkdir -p build/gameshell-archive\n',
+                "runuser": 'test "$1 $2 $3" = "-u builduser --"\n'
+                           'shift 3\nexport FIXTURE_USER=builduser\nexec "$@"\n',
+            }
+            for name, body in commands.items():
+                tool = bin_dir / name
+                tool.write_text("#!/bin/sh\nset -eu\n" + body)
+                tool.chmod(0o755)
+            env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+            refused = run_validation_step(generate, scratch, env | {"PKGVER": "0.6.0; invalid"})
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertFalse((scratch / "build").exists())
+            result = run_validation_step(generate, scratch, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
-            cases = (
-                ("pull_request", "", "error", 0, "false:true\n"),
-                ("workflow_dispatch", "false", "error", 0, "false:true\n"),
-                ("workflow_dispatch", "true", "error", 17, ""),
-                ("workflow_dispatch", "true", "found", 0, "true:false\n"),
-                ("workflow_dispatch", "true", "missing", 0, "false:true\n"),
-            )
+            build = scratch / "build/gameshell"
+            with tarfile.open(build / "GameShell-source.tar.gz") as archive:
+                self.assertEqual(archive.extractfile("GameShell-source/LICENSE").read(), b"upstream license\n")
+            dest = scratch / "package"
+            subprocess.run(["bash", "-ec", 'source PKGBUILD; package'], cwd=build,
+                           env=os.environ | {"pkgdir": str(dest)}, check=True)
+            launcher = dest / "usr/bin/gameshell"
+            starter = dest / "usr/share/gameshell/gameshell.sh"
+            embedded_source = dest / f"usr/share/gameshell/source/GameShell-{source}.tar.gz"
+            self.assertEqual(embedded_source.read_bytes(), (build / "GameShell-source.tar.gz").read_bytes())
+            self.assertEqual((dest / "usr/share/licenses/gameshell/LICENSE").read_bytes(), b"upstream license\n")
+            self.assertEqual(launcher.read_bytes(), (ROOT / "arch/gameshell/gameshell-launcher").read_bytes())
+            self.assertTrue(os.access(launcher, os.X_OK))
+            # Redirect the packaged starter path for the local behavior test.
+            launcher.write_text(launcher.read_text().replace("/usr/share/gameshell/gameshell.sh", str(starter)))
+            data_home = scratch / "xdg"
+            launch_env = os.environ | {"HOME": str(scratch), "XDG_DATA_HOME": str(data_home)}
+            launch_env.pop("GAMESHELL_HOME", None)
+            for flag in ("-V", "-h"):
+                self.assertEqual(subprocess.check_output([launcher, flag], env=launch_env, text=True),
+                                 f"starter {flag}\n")
+            state = data_home / "gameshell"
+            self.assertEqual((state / "gameshell.sh").read_bytes(), starter.read_bytes())
+            save = state / "gameshell-save-progress.sh"
+            save.write_text("#!/bin/sh\necho saved progress\n")
+            save.chmod(0o700)
+            self.assertEqual(subprocess.check_output([launcher, "-V"], env=launch_env, text=True),
+                             "saved progress\n")
 
-            for event, intent, mode, status, output in cases:
-                with self.subTest(event=event, intent=intent, mode=mode):
-                    env = os.environ.copy()
-                    env.update({
-                        "PATH": directory + os.pathsep + env.get("PATH", ""),
-                        "TEST_GH_MODE": mode,
-                        "RELEASE_TAG": "arch-repo",
-                        "GITHUB_REPOSITORY": "T4T3Z0R/packages",
-                        "GITHUB_EVENT_NAME": event,
-                        "REQUESTED_PUBLISH": intent,
-                    })
+    def test_greeter_source_binding_keeps_signature_and_ancestry_gates(self):
+        workflow = (WORKFLOWS / "publish-noctalia-greeter.yml").read_text()
+        verify = steps(job(workflow, "validate"))["Verify selected manifest source"]
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            upstream = scratch / "source/noctalia-greeter"
+            baseline = fixture_repo(upstream)
+            git(upstream, "commit", "--allow-empty", "-qm", "Approved Greeter")
+            source = git(upstream, "rev-parse", "HEAD")
+            git(upstream, "tag", "-am", "Original tag", "v1.7.1")
+            tag_object = git(upstream, "rev-parse", "refs/tags/v1.7.1")
+            git(upstream, "commit", "--allow-empty", "-qm", "Later unrelated required fix")
+            missing_ancestor = git(upstream, "rev-parse", "HEAD")
+            git(upstream, "checkout", "--detach", source)
 
-                    result = subprocess.run(
-                        ["bash", "-c", script],
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                    )
-
-                    self.assertEqual(
-                        result.returncode, status, result.stderr
-                    )
-                    self.assertEqual(result.stdout, output)
+            env = self.validation_checkout(scratch, "noctalia-greeter-t4t3z0r", source_ref="v1.7.1",
+                                           source_commit=source, source_tag_object=tag_object)
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            curl = bin_dir / "curl"
+            curl.write_text('#!/bin/sh\nprintf "%s\\n" "$TAG_JSON"\n')
+            curl.chmod(0o755)
+            tag = {"sha": tag_object, "tag": "v1.7.1", "object": {"type": "commit", "sha": source},
+                   "verification": {"verified": True, "reason": "valid"}}
+            env.update(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", GH_TOKEN="fixture",
+                       UPSTREAM_REPOSITORY="noctalia-dev/noctalia-greeter", REQUESTED_TAG="v1.7.1")
+            for signature, ancestor, expected in ((True, baseline, 0), (False, baseline, 1),
+                                                   (True, missing_ancestor, 1)):
+                with self.subTest(signature=signature, ancestor=ancestor):
+                    tag["verification"]["verified"] = signature
+                    result = run_validation_step(verify, scratch,
+                        env | {"TAG_JSON": json.dumps(tag), "SECURITY_FIX": ancestor})
+                    self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual((scratch / "output").read_text(), "selected_source=v1.7.1\n")
+            git(upstream, "tag", "-fam", "Replacement tag", "v1.7.1")
+            result = run_validation_step(verify, scratch,
+                env | {"TAG_JSON": json.dumps(tag), "SECURITY_FIX": baseline})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("differs from manifest", result.stderr)
 
     def test_only_approved_housekeeping_workflows_are_scheduled(self):
         workflows = ROOT / ".github/workflows"

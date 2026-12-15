@@ -57,10 +57,16 @@ class SevenPackageValidation(unittest.TestCase):
 
     def test_source_matches_manifest_exactly(self):
         for package in GENERATED:
-            selected = self.manifest["packages"][package]["source_ref"]
-            self.assertTrue(verify(self.manifest, package, selected)["verified"])
+            config = self.manifest["packages"][package]
+            selected = config["source_ref"]
+            identity = {"tag_object": config.get("source_tag_object"), "source_commit": config.get("source_commit")}
+            self.assertTrue(verify(self.manifest, package, selected, **identity)["verified"])
             with self.assertRaises(ValueError):
-                verify(self.manifest, package, "invalid-source")
+                verify(self.manifest, package, "invalid-source", **identity)
+            if package == "noctalia-greeter-t4t3z0r":
+                for field in identity:
+                    with self.subTest(field=field), self.assertRaisesRegex(ValueError, "differs"):
+                        verify(self.manifest, package, selected, **(identity | {field: "f" * 40}))
         with self.assertRaises(ValueError):
             verify(self.manifest, "yazi", "anything")
 
@@ -106,21 +112,13 @@ class SevenPackageValidation(unittest.TestCase):
                 content = " ".join(step)
 
                 self.assertIn(
-                    "verify_validation_source.py", content
+                    "verify_validation_source.py" if package != "noctalia-custom" else "rev-parse HEAD", content
                 )
                 self.assertNotIn(
                     "inputs.publish != true", content
                 )
 
-                if package == "gameshell":
-                    self.assertIn(
-                        "        if: ${{ github.event_name == 'workflow_dispatch' }}",
-                        step,
-                    )
-                else:
-                    self.assertFalse(
-                        any("        if:" in line for line in step)
-                    )
+                self.assertFalse(any("        if:" in line for line in step))
 
                 artifact = (f"{package}-${{{{ github.run_id }}}}-"
                             f"${{{{ github.run_attempt }}}}-candidate")

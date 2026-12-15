@@ -104,7 +104,7 @@ class PublisherWorkflowTests(unittest.TestCase):
         self.summary = Path(staging.name) / "summary"
         self.source = "c" * 40
         self.expected = "a" * 40
-        self.inputs = {"publish": True, "expected_revision": self.expected, "source_ref": "latest"}
+        self.inputs = {"publish": True, "expected_revision": self.expected, "source_ref": self.source}
         self.env = {
             "PUBLISH_PACKAGE": "gameshell", "SELECTED_SOURCE": self.source, "CANDIDATE_ARTIFACT_ID": "123",
             "WORKFLOW_INPUTS": json.dumps(self.inputs), "GAMESHELL_SOURCE_SHA": self.source,

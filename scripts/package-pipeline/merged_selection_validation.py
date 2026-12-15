@@ -12,6 +12,7 @@ from pathlib import Path
 
 from candidate_issue_state import classify
 from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
+from verify_validation_source import GREETER, SOURCE_METADATA, selection, validate_metadata
 
 REPO = "T4T3Z0R/packages"
 OWNER = "T4T3Z0R"
@@ -137,7 +138,7 @@ def collection(api, endpoint):
     raise ValueError("GitHub collection exceeds pagination limit")
 
 
-def changed_source(before, after):
+def changed_source(before, after, *, reconciling=False):
     """Return the only changed approved source or None; fail on ambiguity."""
     require(isinstance(before, dict) and isinstance(after, dict),
             "Invalid manifest data")
@@ -253,6 +254,7 @@ def changed_source(before, after):
         return None
 
     differences = []
+    metadata_added = False
     for package in new:
         a, b = old[package], new[package]
         require(isinstance(a, dict) and isinstance(b, dict),
@@ -265,15 +267,31 @@ def changed_source(before, after):
         require(a.get("auto_publish") is False
                 and b.get("auto_publish") is False,
                 "Automatic publishing must remain disabled")
-        require(isinstance(a.get("source_ref"), str)
-                and isinstance(b.get("source_ref"), str)
-                and a["source_ref"] != b["source_ref"],
-                "Invalid source selection")
-        require({k: v for k, v in a.items() if k != "source_ref"} ==
-                {k: v for k, v in b.items() if k != "source_ref"},
+        fields = SOURCE_METADATA.get(package, ())
+        allowed = {"source_ref", *fields}
+        require({k: v for k, v in a.items() if k not in allowed} ==
+                {k: v for k, v in b.items() if k not in allowed},
                 "Other manifest fields changed")
+        require(isinstance(a.get("source_ref"), str) and isinstance(b.get("source_ref"), str),
+                "Invalid source selection")
+        had_metadata = any(field in a for field in fields)
+        if had_metadata:
+            validate_metadata(package, a)
+        # Only reconciliation may read a selection from before either side carried pins.
+        legacy = reconciling and not had_metadata and not any(field in b for field in fields)
+        if package in TEMPLATE_PACKAGES and not legacy:
+            selection(after, package, b["source_ref"])
+        if a["source_ref"] == b["source_ref"]:
+            require(fields and not any(field in a for field in fields),
+                    "Invalid source selection")
+            metadata_added = True
+            continue
+        if package == GREETER and not legacy:
+            require(a.get("source_tag_object") != b["source_tag_object"],
+                    "Greeter release label changed without a new tag object")
         differences.append((package, a["source_ref"], b["source_ref"], b))
     require(len(differences) <= 1, "Multiple source changes in one push")
+    require(not (differences and metadata_added), "Unrelated source metadata added in selection")
     return differences[0] if differences else None
 
 
@@ -309,7 +327,7 @@ def owner_approved(events, issue, merged_at):
             "Approval was applied after the PR was merged")
 
 
-def plan(event, before, after, pulls, issue=None, history=None):
+def plan(event, before, after, pulls, issue=None, history=None, *, reconciling=False):
     require(isinstance(event, dict), "Invalid push event")
     require(event.get("ref") == "refs/heads/main"
             and isinstance(event.get("repository"), dict)
@@ -328,7 +346,7 @@ def plan(event, before, after, pulls, issue=None, history=None):
             and predecessor != "0" * 40,
             "Invalid before revision")
 
-    change = changed_source(before, after)
+    change = changed_source(before, after, reconciling=reconciling)
     if change is None:
         decision = (
             "bootstrap_registry_expansion"
@@ -405,21 +423,21 @@ def plan(event, before, after, pulls, issue=None, history=None):
             "Source-selection issue is not approved")
     owner_approved(history, issue, merged_at)
 
-    inputs = {"publish": False}
-    if package == "noctalia-custom":
-        inputs["source_ref"] = new_ref
-    elif package == "noctalia-greeter-t4t3z0r":
-        inputs["source_tag"] = new_ref
-    elif package == "gameshell":
-        require(config.get("tracking_ref") == "refs/tags/latest",
-                "GameShell tracking ref changed")
-        inputs["source_ref"] = "latest"
+    if package == "gameshell":
+        require(config.get("tracking_ref") == "refs/tags/latest", "GameShell tracking ref changed")
 
-    return {"decision": "review_validation", "revision": revision,
-            "package": package, "selected": new_ref,
-            "workflow": workflow_file(package), "inputs": inputs,
-            "pr_number": pr.get("number"), "issue_number": issue_number,
-            "validation_dispatched": False, "publication_authorized": False}
+    result = {
+        "revision": revision, "package": package, "selected": new_ref,
+        "pr_number": pr.get("number"), "issue_number": issue_number,
+        "validation_dispatched": False, "publication_authorized": False,
+    }
+    if reconciling:
+        return {**result, "decision": "reconcile_selection"}
+
+    inputs = {"publish": False}
+    if package in TEMPLATE_PACKAGES:
+        inputs["source_tag" if package == GREETER else "source_ref"] = new_ref
+    return {**result, "decision": "review_validation", "workflow": workflow_file(package), "inputs": inputs}
 
 
 def cli_api(endpoint):

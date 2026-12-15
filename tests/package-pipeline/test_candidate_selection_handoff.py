@@ -80,7 +80,6 @@ class HandoffTests(unittest.TestCase):
         for package, selected, candidate in (
             ("gameshell", "a" * 40, "b" * 40),
             ("noctalia-custom", "a" * 40, "b" * 40),
-            ("noctalia-greeter-t4t3z0r", "v1.7.1", "v1.7.2"),
         ):
             with self.subTest(package=package):
                 e, issue, upstream, m = fixture(
@@ -89,6 +88,26 @@ class HandoffTests(unittest.TestCase):
                 result = plan(e, issue, upstream, [], m)
                 self.assertEqual(result["status"], "template_pr_ready")
                 self.assertFalse(result["pr_created"])
+
+    def test_greeter_handoff_resolves_the_exact_signed_annotated_tag(self):
+        package = "noctalia-greeter-t4t3z0r"
+        event, issue, upstream, manifest = fixture(package, "v1.7.1", "v1.7.2")
+        manifest["packages"][package]["upstream"] = "noctalia-dev/noctalia-greeter"
+        base = "https://api.github.com/repos/noctalia-dev/noctalia-greeter/git"
+        tag_object, commit = "a" * 40, "b" * 40
+        ref = {"ref": "refs/tags/v1.7.2", "object": {"type": "tag", "sha": tag_object}}
+        tag = {"tag": "v1.7.2", "sha": tag_object, "object": {"type": "commit", "sha": commit},
+               "verification": {"verified": True, "reason": "valid"}}
+        routes = {f"{base}/ref/tags/v1.7.2": ref, f"{base}/tags/{tag_object}": tag}
+        args = (event, issue, upstream, [], manifest)
+        result = plan(*args, fetch=routes.__getitem__)
+        self.assertEqual((result["source_tag_object"], result["source_commit"]), (tag_object, commit))
+        tag["verification"]["verified"] = False
+        with self.assertRaisesRegex(ValueError, "signature"):
+            plan(*args, fetch=routes.__getitem__)
+        ref["object"]["type"] = "commit"
+        with self.assertRaisesRegex(ValueError, "annotated"):
+            plan(*args, fetch=routes.__getitem__)
 
     def test_already_selected_legacy_approval_is_noop(self):
         e, issue, upstream, m = fixture(

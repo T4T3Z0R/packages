@@ -11,7 +11,8 @@ from dispatch_unsigned_validation import request, permitted_changes
 MANIFEST = json.loads((ROOT / 'arch/packages/manifest.json').read_text())
 REV = 'f' * 40
 TEMPLATES = {
-    'gameshell': ('publish-gameshell.yml', {'publish': False, 'source_ref': 'latest'}),
+    'gameshell': ('publish-gameshell.yml',
+                  {'publish': False, 'source_ref': MANIFEST['packages']['gameshell']['source_ref']}),
     'noctalia-custom': ('publish-noctalia-custom.yml',
                         {'publish': False, 'source_ref': MANIFEST['packages']['noctalia-custom']['source_ref']}),
     'noctalia-greeter-t4t3z0r': ('publish-noctalia-greeter.yml',
@@ -72,6 +73,7 @@ class DispatchTests(unittest.TestCase):
             lambda p: p.update(workflow='publish-ghostty.yml'),
             lambda p: p.update(selected='0'*40),
             lambda p: p['inputs'].update(publish=True),
+            lambda p: p['inputs'].update(source_ref='latest'),
             lambda p: p['inputs'].update(expected_revision=REV),
         )
         for change in mutations:
@@ -129,19 +131,6 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(text.count('name: Verify requested infrastructure revision'), 1)
             self.assertIn('test "$GITHUB_SHA" = "$EXPECTED_REVISION"', text)
             self.assertIn('inputs.publish == true', text)
-
-    def test_gameshell_manual_validation_not_skipped_for_existing_asset(self):
-        source = (ROOT / '.github/workflows/publish-gameshell.yml').read_text()
-        self.assertIn('case "$REQUESTED_PUBLISH" in', source)
-        self.assertIn('false)', source)
-        self.assertIn('update=true', source)
-        self.assertIn('remote_assets="$(', source)
-        self.assertIn(
-            'if grep -Fxq "$package_file" <<< "$remote_assets"; then',
-            source,
-        )
-        self.assertIn('github.event_name == \'workflow_dispatch\'', source)
-        self.assertNotIn('github.event_name == \'schedule\'', source)
 
     def test_dispatch_permission_separate_from_read_only_verifier(self):
         workflow = (ROOT / '.github/workflows/package-validation-controller.yml').read_text()

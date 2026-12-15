@@ -69,6 +69,9 @@ class ApprovedSource:
     artifact_digest: str
     archive_size: int
     recipe_version: str
+    pkgver: str | None = None
+    source_tag_object: str | None = None
+    source_commit: str | None = None
 
 
 def check_main(get, revision):
@@ -189,17 +192,17 @@ def admit_publication(api, *, root, package, inputs, selected_source,
             "Package is ineligible for manual publication")
     require(isinstance(selected_source, str) and selected_source == config.get("source_ref"),
             "Candidate source differs from the approved manifest selection")
+    pkgver = None
     if contract.recipe_style == "generated":
         require(config.get("recipe") == f"arch/{package}/PKGBUILD.in"
                 and (root / config["recipe"]).is_file(), "Missing generated recipe template")
-        verify_validation_source.verify(manifest, package, selected_source)
-        input_name = "source_tag" if package == "noctalia-greeter-t4t3z0r" else "source_ref"
+        verify_validation_source.selection(manifest, package, selected_source)
+        input_name = "source_tag" if package == verify_validation_source.GREETER else "source_ref"
         upstream_ref = inputs.get(input_name)
-        require(isinstance(upstream_ref, str) and upstream_ref
-                and event_inputs.get(input_name) == upstream_ref,
-                "Upstream dispatch input mismatch")
-        if input_name == "source_tag":
-            require(upstream_ref == selected_source, "Unexpected greeter source tag")
+        require(upstream_ref == selected_source and event_inputs.get(input_name) == selected_source,
+                "Upstream dispatch input differs from approved source")
+        if package == "noctalia-custom":
+            pkgver = verify_validation_source.noctalia_version(config)
         recipe = (root / config["recipe"]).read_text()
         version = recipe_version(
             recipe, "@PKGVER@", verify_source_contract.assignment(recipe, "pkgrel")
@@ -265,4 +268,5 @@ def admit_publication(api, *, root, package, inputs, selected_source,
     check_main(api.admission_get, revision)
     api.admit_capacity()
     return ApprovedSource(package, revision, selected_source, run_id, run_attempt,
-                          artifact_id, digest, size, version)
+                          artifact_id, digest, size, version, pkgver,
+                          config.get("source_tag_object"), config.get("source_commit"))

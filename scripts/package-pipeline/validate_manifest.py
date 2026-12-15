@@ -6,6 +6,7 @@ from pathlib import Path
 
 import xfce_source
 import mate_source
+from verify_validation_source import GREETER, GREETER_TAG, SOURCE_METADATA, validate_metadata
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "arch/packages/manifest.json"
@@ -51,7 +52,7 @@ def validate():
         if (
             type(config) is not dict
             or not REQUIRED_FIELDS <= set(config)
-            or set(config) - REQUIRED_FIELDS - {"tracking_ref"}
+            or set(config) - REQUIRED_FIELDS - {"tracking_ref"} - set(SOURCE_METADATA.get(name, ()))
         ):
             raise ValueError(f"{name}: unexpected or missing fields")
 
@@ -62,6 +63,9 @@ def validate():
 
         policy = config["release_policy"]
         ref = config["source_ref"]
+        validate_metadata(name, config)
+        if name == GREETER and (policy != "stable-git-tag" or not GREETER_TAG.fullmatch(ref)):
+            raise ValueError("Greeter requires a stable v-prefixed release tag")
 
         if name == mate_source.PACKAGE and policy != mate_source.POLICY:
             raise ValueError("Engrampa requires the MATE source policy")

@@ -29,6 +29,7 @@ from publisher_metadata import (
     sign_detached, verify_signature,
 )
 from publisher_pool import ASSET_LIMIT, Asset, Inventory, read_inventory, vercmp, verify_pool
+from verify_validation_source import noctalia_version
 
 REVISION = "a" * 40
 TREE = "b" * 40
@@ -221,7 +222,7 @@ class CandidateTests(ScratchTests):
                     extract_candidates(approved(path), path, Path(temp) / "candidate")
 
     def test_generated_workflow_artifact_layouts(self):
-        tag = "v2.0-rc1"
+        tag = "v2.0.0"
         custom_version = f"2.0.custom.{REVISION[:8]}"
         template = (ROOT / "arch/noctalia-custom/PKGBUILD.in").read_text()
         tag_evidence = {"tag": tag, "tag_object": REVISION, "target": TREE,
@@ -232,7 +233,7 @@ class CandidateTests(ScratchTests):
             ("noctalia-custom", REVISION, f"{custom_version}-2", "x86_64", "noctalia-src.tar.gz",
              {"rendered-PKGBUILD": template.replace("@PKGVER@", custom_version)
               .replace("@SOURCE_SHA256@", SOURCE_DIGEST)}),
-            ("noctalia-greeter-t4t3z0r", tag, "2.0_rc1-1", "x86_64", "noctalia-greeter-src.tar.gz",
+            ("noctalia-greeter-t4t3z0r", tag, "2.0.0-1", "x86_64", "noctalia-greeter-src.tar.gz",
              {"upstream-tag-verification.json": json.dumps(tag_evidence)}),
         )
         for family, source, version, arch, source_file, evidence in cases:
@@ -245,6 +246,17 @@ class CandidateTests(ScratchTests):
                 pkgver, pkgrel = version.rsplit("-", 1)
                 outputs = GameShellOutputs(source, pkgver, pkgrel, file) if family == "gameshell" else None
                 source_record = approved(archive, family=family, version=f"@PKGVER@-{pkgrel}", source=source)
+                if family == "noctalia-custom":
+                    source_record = replace(source_record, pkgver=custom_version)
+                    with self.assertRaisesRegex(PreparationError, "approved commit and release"):
+                        extract_candidates(replace(source_record, pkgver=f"9.0.custom.{REVISION[:8]}"),
+                                           archive, self.root / "wrong-version", template=template)
+                if family == "noctalia-greeter-t4t3z0r":
+                    source_record = replace(source_record, source_tag_object=REVISION, source_commit=TREE)
+                    for field in ("source_tag_object", "source_commit"):
+                        with self.subTest(field=field), self.assertRaisesRegex(PreparationError, "annotated-tag"):
+                            extract_candidates(replace(source_record, **{field: "e" * 40}),
+                                               archive, self.root / f"wrong-{field}")
                 result = extract_candidates(source_record, archive, self.root / family,
                                             gameshell=outputs, template=template)
                 self.assertEqual(result[family].version, version)
@@ -585,6 +597,17 @@ class SigningTests(SigningFixture):
 
 @unittest.skipUnless(shutil.which("vercmp"), "requires native Arch vercmp")
 class NativeVersionTests(ScratchTests):
+    def test_native_noctalia_version_matches_current_publication(self):
+        name = "noctalia-custom"
+        manifest = json.loads((ROOT / "arch/packages/manifest.json").read_text())
+        template = (ROOT / "arch/noctalia-custom/PKGBUILD.in").read_text()
+        pkgrel = next(line.removeprefix("pkgrel=") for line in template.splitlines()
+                      if line.startswith("pkgrel="))
+        version = recipe_version(template, noctalia_version(manifest["packages"][name]), pkgrel)
+        published = "5.6.0.custom.23080f65-2"
+        self.assertEqual(vercmp(version, published), 0)
+        self.assertEqual(vercmp(version, "5.6.0.custom.0a0dd757-2"), 1)
+
     def test_native_epoch_pkgrel_and_non_increasing_replacement_rejection(self):
         self.assertEqual(vercmp("2:1-1", "1:99-99"), 1)
         self.assertEqual(vercmp("2:1-2", "2:1-1"), 1)

@@ -10,11 +10,12 @@ from candidate_approval_event import (
     OWNER, REPOSITORY, TITLE, approval_plan,
 )
 from candidate_issue_state import classify
-from discover_upstream import DEFAULT_MANIFEST
+from discover_upstream import DEFAULT_MANIFEST, fetch_json, greeter_tag_identity
 from github_validation_history import github_api
 from report_upstream import report
 from select_package_validation import TEMPLATE_PACKAGES
 from fixed_recipe_selection import FIXED_PACKAGES
+from verify_validation_source import GREETER
 
 MAX_PAGES = 100
 PER_PAGE = 100
@@ -56,7 +57,7 @@ def pull_history(api):
     raise ValueError("PR history exceeds pagination limit")
 
 
-def plan(event, live_issue, upstream, pulls, manifest):
+def plan(event, live_issue, upstream, pulls, manifest, *, fetch=fetch_json):
     """Return a decision requiring no GitHub writes."""
     require(isinstance(event, dict), "Malformed event")
     require(event.get("action") == "labeled", "Unexpected event")
@@ -227,8 +228,12 @@ def plan(event, live_issue, upstream, pulls, manifest):
     else:
         raise ValueError("Unsupported source-selection recipe")
 
+    tag_identity = (
+        greeter_tag_identity(config["upstream"], candidate, fetch) if package == GREETER else {}
+    )
     return {
         **result,
+        **tag_identity,
         "status": status,
         "branch": branch,
         "pr_title": f"Select {package} candidate {candidate}",

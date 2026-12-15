@@ -13,6 +13,7 @@ from pathlib import Path
 from package_release_contract import (
     SUPPORTED, TEMPLATE_PACKAGES, workflow_file,
 )
+from verify_validation_source import SOURCE_METADATA
 
 SELECTION_FIELDS = (
     "source_ref",
@@ -52,7 +53,7 @@ def select(before, after, changed_paths):
             not isinstance(previous, dict)
             or any(
                 previous.get(key) != current.get(key)
-                for key in SELECTION_FIELDS
+                for key in (*SELECTION_FIELDS, *SOURCE_METADATA.get(name, ()))
             )
         )
 

@@ -62,6 +62,8 @@ jobs:
 
       - name: Checkout package infrastructure
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Verify requested infrastructure revision
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_revision != '' }}
@@ -76,8 +78,9 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: noctalia-dev/noctalia-greeter
-          ref: ${{ inputs.source_tag }}
+          ref: refs/tags/${{ inputs.source_tag }}
           fetch-depth: 0
+          persist-credentials: false
           path: source/noctalia-greeter
 
       - name: Trust checked-out repositories
@@ -87,90 +90,45 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/source/noctalia-greeter"
 
-      - name: Verify upstream tag and security baseline
+      - name: Verify selected manifest source
+        id: source-selection
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_TAG: ${{ inputs.source_tag }}
+          REQUESTED_TAG: ${{ inputs.source_tag }}
         run: |
           set -euo pipefail
 
-          if [[ ! "$SOURCE_TAG" =~ ^v[0-9A-Za-z._+-]+$ ]]; then
-            echo "Invalid source tag: $SOURCE_TAG" >&2
-            exit 1
-          fi
+          repo=source/noctalia-greeter
+          [[ "$REQUESTED_TAG" =~ ^v[0-9]+(\.[0-9]+){2,3}$ ]]
+          tag_ref="refs/tags/$REQUESTED_TAG"
+          tag_sha="$(git -C "$repo" rev-parse --verify "${tag_ref}^{tag}")"
+          source_sha="$(git -C "$repo" rev-parse --verify "${tag_ref}^{commit}")"
+          test "$(git -C "$repo" rev-parse HEAD)" = "$source_sha"
 
-          mkdir -p evidence
-
-          ref_json="$(
-            curl \
-              --fail \
-              --silent \
-              --show-error \
-              --location \
-              --header "Authorization: Bearer $GH_TOKEN" \
-              --header "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${UPSTREAM_REPOSITORY}/git/ref/tags/${SOURCE_TAG}"
-          )"
-
-          tag_type="$(jq -r '.object.type' <<< "$ref_json")"
-
-          if [[ "$tag_type" != "tag" ]]; then
-            echo "Release tag is not an annotated tag" >&2
-            exit 1
-          fi
-
-          tag_sha="$(jq -r '.object.sha' <<< "$ref_json")"
+          metadata="$(python3 scripts/package-pipeline/verify_validation_source.py \
+            --package noctalia-greeter-t4t3z0r --source "$REQUESTED_TAG" \
+            --tag-object "$tag_sha" --source-commit "$source_sha" --workflow-env)"
 
           tag_json="$(
-            curl \
-              --fail \
-              --silent \
-              --show-error \
-              --location \
+            curl --fail --silent --show-error --location \
               --header "Authorization: Bearer $GH_TOKEN" \
               --header "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${UPSTREAM_REPOSITORY}/git/tags/${tag_sha}"
           )"
-
-          verified="$(jq -r '.verification.verified' <<< "$tag_json")"
-          reason="$(jq -r '.verification.reason' <<< "$tag_json")"
-
-          if [[ "$verified" != "true" || "$reason" != "valid" ]]; then
-            echo "Upstream tag signature is not verified and valid" >&2
+          jq -e --arg tag "$REQUESTED_TAG" --arg object "$tag_sha" --arg commit "$source_sha" '
+            .tag == $tag and .sha == $object and .object.type == "commit" and
+            .object.sha == $commit and .verification.verified == true and .verification.reason == "valid"
+          ' <<< "$tag_json" >/dev/null || {
+            echo "Upstream tag signature or identity verification failed" >&2
             exit 1
-          fi
+          }
 
-          api_source_sha="$(jq -r '.object.sha' <<< "$tag_json")"
-
-          local_source_sha="$(
-            git -C source/noctalia-greeter \
-              rev-parse "${SOURCE_TAG}^{}"
-          )"
-
-          if [[ "$local_source_sha" != "$api_source_sha" ]]; then
-            echo "Checked-out commit does not match verified tag target" >&2
-            exit 1
-          fi
-
-          if ! git -C source/noctalia-greeter \
-            merge-base --is-ancestor \
-            "$SECURITY_FIX" \
-            "$local_source_sha"
-          then
+          if ! git -C "$repo" merge-base --is-ancestor "$SECURITY_FIX" "$source_sha"; then
             echo "Required security fix is not present in candidate" >&2
             exit 1
           fi
 
-          pkgver="${SOURCE_TAG#v}"
-          pkgver="${pkgver//-/_}"
-
-          {
-            echo "SOURCE_TAG=$SOURCE_TAG"
-            echo "TAG_SHA=$tag_sha"
-            echo "SOURCE_SHA=$local_source_sha"
-            echo "PKGVER=$pkgver"
-          } >> "$GITHUB_ENV"
-
+          mkdir -p evidence
           jq '{
             tag_object: .sha,
             tag: .tag,
@@ -180,20 +138,10 @@ jobs:
               reason: .verification.reason,
               verified_at: .verification.verified_at
             }
-          }' <<< "$tag_json" \
-            > evidence/upstream-tag-verification.json
+          }' <<< "$tag_json" > evidence/upstream-tag-verification.json
 
-      - name: Verify selected manifest source
-        id: source-selection
-        env:
-          SOURCE_TAG: ${{ inputs.source_tag }}
-        run: |
-          set -euo pipefail
-          verified_tag="$(jq -er '.tag' evidence/upstream-tag-verification.json)"
-          test "$verified_tag" = "$SOURCE_TAG"
-          python3 scripts/package-pipeline/verify_validation_source.py \
-            --package noctalia-greeter-t4t3z0r --source "$verified_tag"
-          printf 'selected_source=%s\n' "$verified_tag" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$metadata" >> "$GITHUB_ENV"
+          printf 'selected_source=%s\n' "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Create package source
         run: |
@@ -324,23 +272,9 @@ jobs:
             exit 1
           fi
 
-          namcap build/noctalia-greeter/PKGBUILD \
-            > evidence/namcap-PKGBUILD.txt \
-            2>&1 || true
-
-          namcap "$pkg" \
-            > evidence/namcap-package.txt \
-            2>&1 || true
-
-          if grep -Eq ' E: ' \
-            evidence/namcap-PKGBUILD.txt \
-            evidence/namcap-package.txt
-          then
-            echo "Namcap reported package errors" >&2
-            cat evidence/namcap-PKGBUILD.txt >&2
-            cat evidence/namcap-package.txt >&2
-            exit 1
-          fi
+          python3 scripts/package-pipeline/validate_noctalia_namcap.py \
+            --run build/noctalia-greeter/PKGBUILD "$pkg" \
+            evidence/namcap-PKGBUILD.txt evidence/namcap-package.txt
 
           package_sha256="$(
             sha256sum "$pkg" \

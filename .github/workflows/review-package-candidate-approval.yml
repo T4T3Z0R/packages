@@ -303,9 +303,14 @@ jobs:
             <(printf '%s\n' "${paths[@]}" | LC_ALL=C sort) \
             <(git diff --name-only | LC_ALL=C sort)
 
-          # The manifest must still change by precisely one line.
-          test "$(git diff --numstat -- arch/packages/manifest.json)" = \
-            "$(printf '1\t1\tarch/packages/manifest.json')"
+          # Greeter also replaces the annotated tag object and, when changed, its commit.
+          manifest_diff="$(git diff --numstat -- arch/packages/manifest.json)"
+          if [[ "$package" == noctalia-greeter-t4t3z0r ]]; then
+            [[ "$manifest_diff" == "$(printf '2\t2\tarch/packages/manifest.json')" ||
+               "$manifest_diff" == "$(printf '3\t3\tarch/packages/manifest.json')" ]]
+          else
+            test "$manifest_diff" = "$(printf '1\t1\tarch/packages/manifest.json')"
+          fi
 
           test -z "$(git ls-files --others --exclude-standard)"
 

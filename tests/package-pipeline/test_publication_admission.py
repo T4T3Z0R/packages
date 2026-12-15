@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import urllib.error
 import urllib.request
 import urllib.response
 import zipfile
+from copy import deepcopy
 from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -18,9 +20,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
 from package_release_contract import CONTRACTS
+from package_fingerprint import git
 from publication_admission import AdmissionError, admit_publication, recheck_approved_source
 from publication_orchestration import run_publisher
 from publication_preparation import prepare_publication
+from verify_validation_source import SOURCE_METADATA
 from publisher_candidate import PreparationError
 from publisher_github import (
     API, GRAPHQL_POINT_ALLOWANCE, HTTP_TIMEOUT, MAIN_REF, METADATA_REF, REPO_PATH, REST_FAILURE_RESERVE,
@@ -443,6 +447,12 @@ class AdmissionTests(unittest.TestCase):
         cls.root = Path(cls.workspace.name) / "checkout"
         subprocess.run(["git", "clone", "-q", "--shared", str(ROOT), str(cls.root)],
                        check=True, capture_output=True)
+        manifest_path = Path("arch/packages/manifest.json")
+        shutil.copyfile(ROOT / manifest_path, cls.root / manifest_path)
+        subprocess.run(["git", "-C", str(cls.root), "add", str(manifest_path)], check=True)
+        subprocess.run(["git", "-C", str(cls.root), "-c", "user.name=Test",
+                        "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                        "commit", "--allow-empty", "-qm", "Admitted source fixture"], check=True)
         cls.revision = subprocess.check_output(
             ["git", "-C", str(cls.root), "rev-parse", "HEAD"], text=True,
         ).strip()
@@ -484,7 +494,7 @@ class AdmissionTests(unittest.TestCase):
             if package == "noctalia-greeter-t4t3z0r":
                 self.inputs["source_tag"] = self.source
             else:
-                self.inputs["source_ref"] = "latest" if package == "gameshell" else self.source
+                self.inputs["source_ref"] = self.source
             steps.insert(0, {"name": "Verify selected manifest source", "conclusion": "success",
                              "status": "completed"})
         self.event = {"ref": "refs/heads/main", "workflow": self.workflow,
@@ -540,6 +550,41 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(approved.artifact_digest, self.artifact["digest"])
                 self.assertEqual(self.api.report()["rest_attempts"], 5)
                 self.assertEqual(self.api.report()["graphql_mutation_attempts"], 0)
+
+    def test_generated_manual_inputs_must_match_approved_commit(self):
+        for package in ("gameshell", "noctalia-custom"):
+            with self.subTest(package=package):
+                self.configure(package)
+                self.inputs["source_ref"] = "latest" if package == "gameshell" else "a" * 40
+                self.event["inputs"]["source_ref"] = self.inputs["source_ref"]
+                self.event_file.write_text(json.dumps(self.event))
+                with self.assertRaisesRegex(AdmissionError, "differs from approved source"):
+                    self.admit()
+                self.opener.open.assert_not_called()
+
+    def test_generated_admission_requires_all_valid_source_metadata_before_api_calls(self):
+        for package, fields in SOURCE_METADATA.items():
+            self.configure(package)
+            original = json.loads((self.root / "arch/packages/manifest.json").read_text())
+            for removal in (True, False):
+                with self.subTest(package=package, missing=removal):
+                    manifest = deepcopy(original)
+                    config = manifest["packages"][package]
+                    if removal:
+                        for field in fields:
+                            del config[field]
+                    else:
+                        config[fields[0]] = None
+
+                    def read(root, *args):
+                        if args == ("show", f"{self.revision}:arch/packages/manifest.json"):
+                            return json.dumps(manifest)
+                        return git(root, *args)
+
+                    with patch("publication_admission.git", side_effect=read):
+                        with self.assertRaisesRegex(ValueError, f"invalid {fields[0]}"):
+                            self.admit()
+                    self.opener.open.assert_not_called()
 
     def reset_client(self):
         self.opener.reset_mock()

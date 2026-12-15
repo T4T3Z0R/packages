@@ -288,8 +288,7 @@ def reconcile(root, api, current):
 
         previous = parents[0]
 
-        # Reconstruct the original merged-selection evidence.
-        # This is a read-only plan, not a workflow authorization.
+        # Reconstruct the original merged-selection evidence for reconciliation.
         event = {
             "ref": "refs/heads/main",
             "repository": {"full_name": REPO},
@@ -311,10 +310,11 @@ def reconcile(root, api, current):
             collection(
                 api, f"repos/{REPO}/issues/{number}/events"
             ),
+            reconciling=True,
         )
 
         require(
-            verified.get("decision") == "review_validation"
+            verified.get("decision") == "reconcile_selection"
             and verified.get("package") == package
             and verified.get("selected") == candidate
             and verified.get("issue_number") == number,

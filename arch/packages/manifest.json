@@ -49,6 +49,8 @@
     "noctalia-custom": {
       "upstream": "T4T3Z0R/noctalia",
       "source_ref": "23080f658aa845feeda54cf72cb842700c8bad8e",
+      "version_base": "5.6.0",
+      "version_base_commit": "a5444b9a2c2bc7c1aed5c59298a268e45de14055",
       "release_policy": "reviewed-commit",
       "tracking_ref": "refs/heads/custom",
       "license": "MIT AND Apache-2.0",
@@ -59,6 +61,8 @@
     "noctalia-greeter-t4t3z0r": {
       "upstream": "noctalia-dev/noctalia-greeter",
       "source_ref": "v1.7.1",
+      "source_tag_object": "985eda0f7df3b1d3457443be1e4168b2d4532352",
+      "source_commit": "2726e75375d95d5458d021f76c330ab14f6a5d03",
       "release_policy": "stable-git-tag",
       "license": "MIT",
       "recipe": "arch/noctalia-greeter-t4t3z0r/PKGBUILD.in",
@@ -68,6 +72,8 @@
     "gameshell": {
       "upstream": "phyver/GameShell",
       "source_ref": "63ae30982cf28ec7de1a4de23b85d15eccc031d8",
+      "version_base": "0.6.0",
+      "version_base_commit": "285d8b1a9d5078ef1da4ebf7e509b4db668479cd",
       "release_policy": "development-commit",
       "tracking_ref": "refs/tags/latest",
       "license": "GPL-3.0-only",

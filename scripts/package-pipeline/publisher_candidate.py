@@ -14,7 +14,6 @@ from pathlib import Path
 
 from package_release_contract import CONTRACTS
 from publication_admission import MAX_ARCHIVE_BYTES, verified_candidate_archive
-from verify_source_contract import assignment
 
 NAME = re.compile(r"[a-z0-9][a-z0-9._+-]*")
 PKGVER = r"[A-Za-z0-9][A-Za-z0-9._+]*"
@@ -211,8 +210,8 @@ def expected_version(approved, read, gameshell, template):
                 "GameShell detection filename does not match approved version")
     elif package == "noctalia-custom":
         rendered = read("rendered-PKGBUILD").decode()
-        pkgver = assignment(rendered, "pkgver")
-        require(pkgver.endswith(f".custom.{approved.selected_source[:8]}")
+        pkgver = approved.pkgver
+        require(isinstance(pkgver, str) and re.fullmatch(PKGVER, pkgver)
                 and template is not None
                 and rendered == template.replace("@PKGVER@", pkgver).replace("@SOURCE_SHA256@", source_digest),
                 "Rendered Noctalia version does not match the approved commit and release")
@@ -221,8 +220,10 @@ def expected_version(approved, read, gameshell, template):
         verification = tag.get("verification") if isinstance(tag, dict) else None
         require(isinstance(verification, dict) and verification.get("verified") is True
                 and verification.get("reason") == "valid" and tag.get("tag") == approved.selected_source
-                and all(isinstance(tag.get(key), str) and re.fullmatch(r"[0-9a-f]{40}", tag[key])
-                        for key in ("tag_object", "target")),
+                and isinstance(approved.source_tag_object, str)
+                and isinstance(approved.source_commit, str)
+                and tag.get("tag_object") == approved.source_tag_object
+                and tag.get("target") == approved.source_commit,
                 "Invalid Noctalia Greeter annotated-tag evidence")
         pkgver = approved.selected_source.removeprefix("v").replace("-", "_")
     require(re.fullmatch(PKGVER, pkgver), "Invalid generated package version")

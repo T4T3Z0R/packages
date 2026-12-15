@@ -1,5 +1,5 @@
 name: Publish gameshell
-run-name: "GameShell ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || 'latest' }}"
+run-name: "GameShell ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || 'recipe validation' }}"
 
 on:
   pull_request:
@@ -9,9 +9,8 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Upstream GameShell release tag
+        description: Exact manifest-approved GameShell source commit
         required: true
-        default: latest
         type: string
       expected_revision:
         description: Exact infrastructure commit expected for unsigned validation
@@ -28,9 +27,7 @@ permissions:
   contents: read
 
 env:
-  UPSTREAM_REPOSITORY: phyver/GameShell
   PACKAGE_NAME: gameshell
-  RELEASE_TAG: arch-repo
 
 jobs:
   detect:
@@ -38,8 +35,6 @@ jobs:
     runs-on: ubuntu-latest
 
     outputs:
-      update: ${{ steps.resolve.outputs.update }}
-      source_ref: ${{ steps.resolve.outputs.source_ref }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       pkgver: ${{ steps.resolve.outputs.pkgver }}
       pkgrel: ${{ steps.resolve.outputs.pkgrel }}
@@ -48,6 +43,8 @@ jobs:
     steps:
       - name: Checkout package infrastructure
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Verify requested infrastructure revision
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_revision != '' }}
@@ -58,134 +55,56 @@ jobs:
           [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
+      - name: Resolve approved source
+        env:
+          REQUESTED_SOURCE: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            args=(--source "$REQUESTED_SOURCE")
+          fi
+          python3 scripts/package-pipeline/verify_validation_source.py \
+            --package gameshell "${args[@]}" --workflow-env >> "$GITHUB_ENV"
+
       - name: Checkout upstream GameShell
         uses: actions/checkout@v6
         with:
           repository: phyver/GameShell
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || 'latest' }}
+          ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 0
+          persist-credentials: false
           path: source/GameShell
 
-      - name: Resolve version and update state
+      - name: Resolve package version
         id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || 'latest' }}
-          REQUESTED_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
 
-          if [[ ! "$SOURCE_REF" =~ ^[0-9A-Za-z._+-]+$ ]]; then
-            echo "Invalid upstream ref: $SOURCE_REF" >&2
-            exit 1
+          repo=source/GameShell
+          test "$(git -C "$repo" rev-parse HEAD)" = "$SOURCE_SHA"
+          git -C "$repo" merge-base --is-ancestor "$BASE_SHA" "$SOURCE_SHA"
+          revs="$(git -C "$repo" rev-list --count "${BASE_SHA}..${SOURCE_SHA}")"
+          [[ "$revs" =~ ^[0-9]+$ ]]
+
+          pkgver="$BASE_VERSION"
+          if [[ "$revs" != 0 ]]; then
+            pkgver="${BASE_VERSION}.r${revs}.g${SOURCE_SHA:0:12}"
           fi
 
-          if ! git -C source/GameShell show-ref \
-            --verify --quiet "refs/tags/${SOURCE_REF}"
-          then
-            echo "Upstream ref is not a tag: $SOURCE_REF" >&2
-            exit 1
-          fi
-
-          source_sha="$(git -C source/GameShell rev-parse HEAD)"
-          ref_sha="$(git -C source/GameShell rev-parse "${SOURCE_REF}^{commit}")"
-
-          if [[ "$source_sha" != "$ref_sha" ]]; then
-            echo "Checked-out source does not match requested tag" >&2
-            exit 1
-          fi
-
-          base_tag="$(
-            git -C source/GameShell describe \
-              --tags --abbrev=0 --match 'v[0-9]*' "$source_sha"
-          )"
-          base_ver="${base_tag#v}"
-          revs="$(
-            git -C source/GameShell rev-list \
-              --count "${base_tag}..${source_sha}"
-          )"
-          short_sha="$(
-            git -C source/GameShell rev-parse --short=12 "$source_sha"
-          )"
-
-          if [[ "$revs" == 0 ]]; then
-            pkgver="$base_ver"
-          else
-            pkgver="${base_ver}.r${revs}.g${short_sha}"
-          fi
-
-          pkgrel="$(
-            awk -F= '$1 == "pkgrel" { print $2; exit }' \
-              arch/gameshell/PKGBUILD.in
-          )"
-          if [[ ! "$pkgrel" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Invalid pkgrel in PKGBUILD.in: $pkgrel" >&2
-            exit 1
-          fi
-
-          package_file="gameshell-${pkgver}-${pkgrel}-any.pkg.tar.zst"
-          package_exists=false
-
-          case "$GITHUB_EVENT_NAME" in
-            pull_request)
-              # Always validate recipe changes on a PR, even when this exact
-              # package version already exists in the rolling repository.
-              update=true
-              ;;
-            workflow_dispatch)
-              case "$REQUESTED_PUBLISH" in
-                false)
-                  # An unsigned validation is meaningful even when the
-                  # identical package version has already been published.
-                  update=true
-                  ;;
-                true)
-                  # A failed release-asset query must stop publication.
-                  remote_assets="$(
-                    gh release view "$RELEASE_TAG" \
-                      --repo "$GITHUB_REPOSITORY" \
-                      --json assets \
-                      --jq '.assets[].name'
-                  )"
-                  if grep -Fxq "$package_file" <<< "$remote_assets"; then
-                    package_exists=true
-                    update=false
-                  else
-                    update=true
-                  fi
-                  ;;
-                *) echo 'Invalid publish intent' >&2; exit 1 ;;
-              esac
-              ;;
-            *)
-              echo "Unsupported GameShell event: $GITHUB_EVENT_NAME" >&2
-              exit 1
-              ;;
-          esac
+          pkgrel="$(awk -F= '$1 == "pkgrel" { print $2; exit }' arch/gameshell/PKGBUILD.in)"
+          [[ "$pkgrel" =~ ^[1-9][0-9]*$ ]]
 
           {
-            echo "source_ref=$SOURCE_REF"
-            echo "source_sha=$source_sha"
+            echo "source_sha=$SOURCE_SHA"
             echo "pkgver=$pkgver"
             echo "pkgrel=$pkgrel"
-            echo "package_file=$package_file"
-            echo "update=$update"
+            echo "package_file=gameshell-${pkgver}-${pkgrel}-any.pkg.tar.zst"
           } >> "$GITHUB_OUTPUT"
-
-          {
-            echo '## GameShell update check'
-            echo
-            echo "- Upstream ref: \`$SOURCE_REF\`"
-            echo "- Upstream commit: \`$source_sha\`"
-            echo "- Package: \`$package_file\`"
-            echo "- Existing package: **$package_exists**"
-            echo "- Build required: **$update**"
-          } >> "$GITHUB_STEP_SUMMARY"
 
   validate:
     name: Validate unsigned candidate
     needs: detect
-    if: needs.detect.outputs.update == 'true'
     runs-on: ubuntu-latest
 
     container:
@@ -208,6 +127,8 @@ jobs:
 
       - name: Checkout package infrastructure
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Checkout exact upstream source
         uses: actions/checkout@v6
@@ -215,6 +136,7 @@ jobs:
           repository: phyver/GameShell
           ref: ${{ needs.detect.outputs.source_sha }}
           fetch-depth: 0
+          persist-credentials: false
           path: source/GameShell
 
       - name: Trust checked-out repositories
@@ -226,36 +148,14 @@ jobs:
 
       - name: Verify selected manifest source
         id: source-selection
-        if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
           SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
         run: |
           set -euo pipefail
+          test "$(git -C source/GameShell rev-parse HEAD)" = "$SOURCE_SHA"
           python3 scripts/package-pipeline/verify_validation_source.py \
             --package gameshell --source "$SOURCE_SHA"
           printf 'selected_source=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
-
-      - name: Verify mutable upstream tag has not moved
-        env:
-          SOURCE_REF: ${{ needs.detect.outputs.source_ref }}
-          SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-
-          git -C source/GameShell fetch --force origin \
-            "refs/tags/${SOURCE_REF}:refs/tags/${SOURCE_REF}"
-
-          current_ref_sha="$(
-            git -C source/GameShell rev-parse "${SOURCE_REF}^{commit}"
-          )"
-          checked_out_sha="$(git -C source/GameShell rev-parse HEAD)"
-
-          [[ "$checked_out_sha" == "$SOURCE_SHA" ]]
-          if [[ "$current_ref_sha" != "$SOURCE_SHA" ]]; then
-            echo "Upstream tag moved after candidate detection." >&2
-            echo "Refusing to publish a stale candidate." >&2
-            exit 1
-          fi
 
       - name: Generate package sources
         env:
@@ -264,13 +164,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          [[ "$PKGVER" =~ ^[0-9]+(\.[0-9]+){2,3}(\.r[1-9][0-9]*\.g[0-9a-f]{12})?$ ]]
           mkdir -p build/gameshell evidence
-
-          (
-            cd source/GameShell
-            ./utils/gameshell_archive.sh \
-              -N "$GITHUB_WORKSPACE/build/gameshell/gameshell"
-          )
 
           cp source/GameShell/LICENSE build/gameshell/LICENSE
           cp arch/gameshell/gameshell-launcher \
@@ -283,6 +178,15 @@ jobs:
             --prefix=GameShell-source/ \
             "$SOURCE_SHA" \
             > build/gameshell/GameShell-source.tar.gz
+
+          useradd -m builduser
+          chown -R builduser:builduser source/GameShell
+          install -d -m700 -o builduser -g builduser build/gameshell-archive
+          runuser -u builduser -- bash -euc '
+            cd "$1"
+            ./utils/gameshell_archive.sh -N "$2"
+          ' _ "$GITHUB_WORKSPACE/source/GameShell" "$GITHUB_WORKSPACE/build/gameshell-archive/gameshell"
+          runuser -u builduser -- cat build/gameshell-archive/gameshell.sh > build/gameshell/gameshell.sh
 
           archive_sha256="$(
             sha256sum build/gameshell/gameshell.sh | awk '{print $1}'
@@ -325,8 +229,7 @@ jobs:
       - name: Build unsigned package
         run: |
           set -euo pipefail
-          useradd -m builduser
-          chown -R builduser:builduser build
+          chown -R builduser:builduser build/gameshell
           su builduser -c "
             cd '$GITHUB_WORKSPACE/build/gameshell'
             makepkg --noconfirm --cleanbuild
@@ -368,18 +271,9 @@ jobs:
           grep -Fxq 'arch = any' evidence/PKGINFO
           grep -Fxq 'license = GPL-3.0-only' evidence/PKGINFO
 
-          namcap build/gameshell/PKGBUILD \
-            > evidence/namcap-PKGBUILD.txt 2>&1 || true
-          namcap "$pkg" \
-            > evidence/namcap-package.txt 2>&1 || true
-          if grep -Eq ' E: ' \
-            evidence/namcap-PKGBUILD.txt \
-            evidence/namcap-package.txt
-          then
-            cat evidence/namcap-PKGBUILD.txt >&2
-            cat evidence/namcap-package.txt >&2
-            exit 1
-          fi
+          python3 scripts/package-pipeline/validate_noctalia_namcap.py \
+            --run build/gameshell/PKGBUILD "$pkg" \
+            evidence/namcap-PKGBUILD.txt evidence/namcap-package.txt
 
           pacman -U --noconfirm "$pkg"
           install -d -m700 -o builduser -g builduser \
@@ -407,13 +301,11 @@ jobs:
 
       - name: Candidate summary
         env:
-          SOURCE_REF: ${{ needs.detect.outputs.source_ref }}
           SOURCE_SHA: ${{ needs.detect.outputs.source_sha }}
         run: |
           {
             echo '## GameShell unsigned candidate'
             echo
-            echo "- Upstream ref: \`$SOURCE_REF\`"
             echo "- Source commit: \`$SOURCE_SHA\`"
             echo "- Package: \`$PACKAGE_FILE\`"
             echo "- Package SHA-256: \`$PACKAGE_SHA256\`"
@@ -432,13 +324,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload unsigned build diagnostics
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameshell-${{ github.run_id }}-${{ github.run_attempt }}-diagnostics
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 7
+
   approval-ready:
     name: Notify signing approval ready
     needs:
       - detect
       - validate
     if: >-
-      needs.detect.outputs.update == 'true' &&
       github.event_name == 'workflow_dispatch' &&
       inputs.publish == true
     runs-on: ubuntu-latest
@@ -480,7 +381,6 @@ jobs:
       - validate
       - approval-ready
     if: >-
-      needs.detect.outputs.update == 'true' &&
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       inputs.publish == true &&

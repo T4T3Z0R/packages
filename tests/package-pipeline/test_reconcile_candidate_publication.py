@@ -14,6 +14,8 @@ from package_release_contract import (
     VALIDATION_JOBS,
     TEMPLATE_PACKAGES,
 )
+from test_merged_selection_validation import fixture
+from verify_validation_source import SOURCE_METADATA
 
 REPO = module.REPO
 SELECTION = "a" * 40
@@ -137,6 +139,49 @@ class PublicationTests(unittest.TestCase):
                 "conclusion": "success",
             },
         ]
+
+    def test_reconcile_preserves_successful_publication_before_and_after_source_pins(self):
+        for package, prior, candidate in (
+            ("noctalia-custom", "c" * 40, CANDIDATE),
+            ("noctalia-greeter-t4t3z0r", "v1.7.0", "v1.7.1"),
+            ("gameshell", "c" * 40, CANDIDATE),
+        ):
+            for legacy in (True, False):
+                with self.subTest(package=package, legacy=legacy):
+                    _, before, after, [pr], issue, history = fixture(package, prior, candidate)
+                    issue["body"] += "\n<!-- t4t3z0r:candidate-alert:v1 -->"
+                    if legacy:
+                        for tree in (before, after):
+                            for field in SOURCE_METADATA[package]:
+                                del tree["packages"][package][field]
+                    previous = "8" * 40
+                    pr["merge_commit_sha"] = SELECTION
+                    trees = {previous: before, SELECTION: after, REVISION: after}
+                    routes = {
+                        f"repos/{REPO}/pulls/{pr['number']}": pr,
+                        f"repos/{REPO}/pulls?state=closed": [pr],
+                        f"repos/{REPO}/issues/{issue['number']}/events": history,
+                    }
+                    git_calls = {("rev-parse", "HEAD"): CURRENT,
+                                 ("show", "-s", "--format=%P", SELECTION): f"{previous} {'f' * 40}"}
+                    ancestry = {(SELECTION, CURRENT), (SELECTION, REVISION), (REVISION, CURRENT)}
+                    with (
+                        patch.object(module, "git", side_effect=lambda root, *args: git_calls[args]),
+                        patch.object(module, "manifest", side_effect=lambda root, rev: trees[rev]),
+                        patch.object(module, "ancestor", side_effect=lambda root, old, new: (old, new) in ancestry),
+                        patch.object(module, "issue_history", return_value=[issue]),
+                        patch.object(module, "collection", side_effect=lambda api, endpoint: api(endpoint)),
+                        patch.object(module, "validation_runs", return_value=[self.run]),
+                        patch.object(module, "run_attempt_evidence", return_value=(self.run, self.jobs_for(package))),
+                        patch.object(module, "run_artifacts", return_value=[]),
+                        patch.object(module, "fingerprint", return_value=FP) as fingerprint,
+                    ):
+                        [result] = module.reconcile(ROOT, routes.__getitem__, CURRENT)
+                    self.assertEqual(result["decision"], "close_published")
+                    self.assertEqual(result["publication"], {
+                        "run_id": 123, "attempt": 1, "revision": REVISION, "fingerprint": FP,
+                    })
+                    self.assertEqual(fingerprint.call_args_list[0].args, (ROOT, REVISION, package))
 
     def check(self):
         with (

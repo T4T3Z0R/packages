@@ -47,11 +47,19 @@ class SourceSelectionWriterTests(unittest.TestCase):
         for package, candidate in candidates.items():
             with self.subTest(package=package):
                 plan = fixture(package, candidate)
+                if package == "noctalia-greeter-t4t3z0r":
+                    plan.update(source_tag_object="7" * 40, source_commit="8" * 40)
                 updated, body = render(ORIGINAL, plan)
 
                 expected = copy.deepcopy(MANIFEST)
                 expected["packages"][package]["source_ref"] = candidate
 
+                if package == "noctalia-greeter-t4t3z0r":
+                    expected["packages"][package].update(source_tag_object="7" * 40, source_commit="8" * 40)
+                    self.assertIn("7" * 40, body)
+                    self.assertIn("8" * 40, body)
+                    with self.assertRaises(ValueError):
+                        render(ORIGINAL, plan | {"source_tag_object": None})
                 self.assertEqual(json.loads(updated), expected)
                 self.assertIn(plan["pr_marker"], body)
                 self.assertIn("Requires human PR review", body)
