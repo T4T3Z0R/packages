@@ -1,6 +1,7 @@
 """Stage and publish one prepared family, or restore an exact signed revision."""
 
 import hashlib
+import json
 import os
 import secrets
 import stat
@@ -134,10 +135,30 @@ def rejected_without_commit(error):
     return False
 
 
-def attempt_commit(api, operation, base, files):
+def publication_receipt(prepared):
+    approved = prepared.approved
+    return json.dumps({
+        "schema": "packages-publication-v1",
+        "package": approved.package,
+        "infrastructure_revision": approved.revision,
+        "selected_source": approved.selected_source,
+        "source_tag_object": approved.source_tag_object,
+        "source_commit": approved.source_commit,
+        "run_id": approved.run_id,
+        "run_attempt": approved.run_attempt,
+        "artifact_id": approved.artifact_id,
+        "artifact_digest": approved.artifact_digest,
+        "packages": {candidate.path.name: candidate.sha256
+                     for candidate in prepared.candidates.values()},
+    }, sort_keys=True, separators=(",", ":"))
+
+
+def attempt_commit(api, operation, base, files, *, provenance=None):
     """Read the authoritative outcome once, regardless of the mutation reply."""
     action = "Publish" if operation == "successor" else "Restore"
     message = f"{action} signed repository metadata [packages-r02-{secrets.token_hex(16)}]"
+    if provenance is not None:
+        message += "\n\n" + provenance
     receipt = None
     rejected = False
     try:
@@ -315,7 +336,10 @@ def publish_prepared(api, public, prepared, result):
     # Convergence of the predecessor says nothing about delivery of the new revision.
     result.public_head = None
     result.public_converged = None
-    state, observed, revision = attempt_commit(api, "successor", prepared.base, prepared.successor_files)
+    state, observed, revision = attempt_commit(
+        api, "successor", prepared.base, prepared.successor_files,
+        provenance=publication_receipt(prepared),
+    )
     result.observed_head = observed
     if revision is not None:
         result.successor = revision.oid

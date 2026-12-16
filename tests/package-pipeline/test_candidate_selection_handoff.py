@@ -111,11 +111,11 @@ class HandoffTests(unittest.TestCase):
 
     def test_already_selected_legacy_approval_is_noop(self):
         e, issue, upstream, m = fixture(
-            "wezterm", "a" * 40, "b" * 40
+            "wezterm", "a" * 40, "ee6f3044d09f83f21a32aead8dac2bc2a32e7fcb"
         )
-        m["packages"]["wezterm"]["source_ref"] = "b" * 40
-        issue["body"] = "Legacy approval; no v1 marker"
-        e["issue"]["body"] = issue["body"]
+        m["packages"]["wezterm"]["source_ref"] = "ee6f3044d09f83f21a32aead8dac2bc2a32e7fcb"
+        issue.update(id=6550654489, number=16, body=issue["body"].replace("<!-- t4t3z0r:candidate-alert:v1 -->", ""))
+        e["issue"] = copy.deepcopy(issue)
         result = plan(e, issue, upstream, [], m)
         self.assertEqual(result["status"], "already_selected")
 
@@ -126,12 +126,56 @@ class HandoffTests(unittest.TestCase):
             "number": 18,
             "state": "closed",
             "merged_at": "2026-11-23T00:00:00Z",
-            "base": {"ref": "main"},
-            "body": "Review issue: #42\n",
+            "user": {"login": "github-actions[bot]"},
+            "base": {"ref": "main", "repo": {"id": 1345506543}},
+            "head": {"ref": "source-selection/issue-42-ghostty", "repo": {"id": 1345506543}},
+            "body": "<!-- t4t3z0r:source-selection:v1 issue=42 package=ghostty candidate=v1.4.1 -->\nReview issue: #42\n",
         }
         result = plan(e, issue, upstream, [pr], m)
         self.assertEqual(result["status"], "existing_selection_pr")
         self.assertTrue(result["pr_merged"])
+
+    def test_foreign_or_untrusted_pr_cannot_suppress_selection(self):
+        e, issue, upstream, m = fixture()
+        pr = {
+            "id": 99, "number": 18, "state": "open",
+            "user": {"login": "github-actions[bot]"},
+            "base": {"ref": "main", "repo": {"id": 1345506543}},
+            "head": {"ref": "source-selection/issue-42-ghostty", "repo": {"id": 1345506543}},
+            "body": "<!-- t4t3z0r:source-selection:v1 issue=42 package=ghostty candidate=v1.4.1 -->\nReview issue: #42",
+        }
+        for change in (lambda p: p["head"]["repo"].update(id=111),
+                       lambda p: p["user"].update(login="stranger"),
+                       lambda p: p["base"]["repo"].update(id=111)):
+            with self.subTest(change=change):
+                foreign = copy.deepcopy(pr)
+                change(foreign)
+                self.assertEqual(plan(e, issue, upstream, [foreign], m)["status"], "fixed_pr_ready")
+        for change in (lambda p: p.update(body="Review issue: #42"),
+                       lambda p: p["head"].update(ref="wrong-branch"),
+                       lambda p: p.update(body=p["body"] + "\nReview issue: #43")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                invalid = copy.deepcopy(pr)
+                change(invalid)
+                plan(e, issue, upstream, [invalid], m)
+
+    def test_exact_legacy_manual_pr_reuse_does_not_authorize_markerless_issue(self):
+        candidate = "ee6f3044d09f83f21a32aead8dac2bc2a32e7fcb"
+        e, issue, upstream, m = fixture("wezterm", "a" * 40, candidate)
+        issue.update(id=6550654489, number=16)
+        e["issue"] = copy.deepcopy(issue)
+        pr = {"id": 5446112089, "number": 18, "state": "closed", "merged_at": "2026-11-23T02:38:45Z",
+              "user": {"login": "T4T3Z0R"},
+              "base": {"ref": "main", "repo": {"id": 1345506543}},
+              "head": {"ref": "feature/wezterm-approved-source-selection", "repo": {"id": 1345506543}},
+              "body": "Review issue: #16"}
+        self.assertEqual(plan(e, issue, upstream, [pr], m)["pr_number"], 18)
+        with self.assertRaises(ValueError):
+            plan(e, issue, upstream, [dict(pr, id=5446112090)], m)
+        issue["body"] = issue["body"].replace("<!-- t4t3z0r:candidate-alert:v1 -->", "")
+        e["issue"] = copy.deepcopy(issue)
+        with self.assertRaises(ValueError):
+            plan(e, issue, upstream, [pr], m)
 
     def test_stale_or_changed_inputs_fail_closed(self):
         changes = (
@@ -161,8 +205,10 @@ class HandoffTests(unittest.TestCase):
             "id": 91,
             "number": 21,
             "state": "open",
-            "base": {"ref": "main"},
-            "body": "Review issue: #42",
+            "user": {"login": "github-actions[bot]"},
+            "base": {"ref": "main", "repo": {"id": 1345506543}},
+            "head": {"ref": "source-selection/issue-42-ghostty", "repo": {"id": 1345506543}},
+            "body": "<!-- t4t3z0r:source-selection:v1 issue=42 package=ghostty candidate=v1.4.1 -->\nReview issue: #42",
         }
         other = dict(pr, id=92, number=22)
         with self.assertRaises(ValueError):

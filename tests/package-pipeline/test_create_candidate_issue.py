@@ -12,12 +12,14 @@ PROPOSAL = {
     "selected": "v1.4.0",
     "candidate": "v1.5.0",
     "title": "Package candidate: ghostty @ v1.5.0",
-    "body": "Review candidate v1.5.0",
+    "body": "<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `ghostty`\n- Candidate: `v1.5.0`",
 }
 
 
 def issue(number=42, labels=None, state="open"):
     return {
+        "user": {"login": "github-actions[bot]"},
+        "body": "<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `ghostty`\n- Candidate: `v1.5.0`",
         "id": 1000 + number,
         "number": number,
         "title": PROPOSAL["title"],

@@ -38,7 +38,7 @@ class ClosureTests(unittest.TestCase):
                 "Package candidate: noctalia-custom @ "
                 + CANDIDATE
             ),
-            "body": "<!-- t4t3z0r:candidate-alert:v1 -->",
+            "body": f"<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `noctalia-custom`\n- Candidate: `{CANDIDATE}`",
             "user": {"login": "github-actions[bot]"},
             "labels": [{"name": "candidate:approved"}],
         }

@@ -14,6 +14,8 @@ PROPOSAL = {
 
 def issue(labels=None, state="open", number=42):
     return {
+        "user": {"login": "github-actions[bot]"},
+        "body": "<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `ghostty`\n- Candidate: `v1.5.0`",
         "number": number,
         "title": PROPOSAL["title"],
         "state": state,
@@ -99,10 +101,37 @@ class CandidateIssueStateTests(unittest.TestCase):
     def test_unrelated_issue_ignored(self):
         other = issue()
         other["title"] = "Something else"
+        other["body"] = "Unrelated"
         self.assertEqual(
             self.check([other])["action"],
             "create",
         )
+
+    def test_untrusted_copy_cannot_suppress_review(self):
+        copied = issue(["candidate:denied"], "closed")
+        copied["user"] = {"login": "stranger"}
+        self.assertEqual(self.check([copied])["action"], "create")
+        self.assertEqual(self.check([copied, issue()])["action"], "pending")
+
+    def test_renamed_review_retains_identity(self):
+        renamed = issue(["candidate:postponed"])
+        renamed["title"] = "Review renamed by owner"
+        self.assertEqual(self.check([renamed])["action"], "postponed")
+
+    def test_trusted_matching_title_with_invalid_body_fails_closed(self):
+        for body in ("", issue()["body"].replace("v1.5.0", "v1.6.0"),
+                     issue()["body"] + "\n- Candidate: `v1.6.0`"):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "identity"):
+                self.check([dict(issue(), body=body)])
+
+    def test_exact_markerless_legacy_issue_only(self):
+        candidate = "ee6f3044d09f83f21a32aead8dac2bc2a32e7fcb"
+        title = f"Package candidate: wezterm @ {candidate}"
+        legacy = dict(issue(["candidate:approved"], "closed", 16), id=6550654489,
+                      title=title, body=f"- Package: `wezterm`\n- Candidate: `{candidate}`")
+        self.assertEqual(classify({"title": title}, [legacy])["action"], "approved")
+        with self.assertRaisesRegex(ValueError, "identity"):
+            classify({"title": title}, [dict(legacy, id=6550654490)])
 
     def test_duplicate_issues_rejected(self):
         with self.assertRaisesRegex(ValueError, "Duplicate"):
@@ -121,19 +150,17 @@ class CandidateIssueStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check([issue(state="closed")])
 
-    def test_malformed_issue_rejected(self):
-        with self.assertRaises(ValueError):
-            self.check([{"title": PROPOSAL["title"]}])
+    def test_unauthenticated_issue_ignored(self):
+        self.assertEqual(self.check([{"title": PROPOSAL["title"]}])["action"], "create")
 
     def test_incomplete_collection_rejected(self):
         with self.assertRaises(ValueError):
             self.check(None)
 
-    def test_pr_collision_rejected(self):
+    def test_pr_collision_ignored(self):
         record = issue()
         record["pull_request"] = {"url": "example"}
-        with self.assertRaises(ValueError):
-            self.check([record])
+        self.assertEqual(self.check([record])["action"], "create")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from pathlib import Path
 from candidate_approval_event import (
     OWNER, REPOSITORY, TITLE, approval_plan,
 )
-from candidate_issue_state import classify
+from candidate_issue_state import LEGACY_ISSUE, classify
 from discover_upstream import DEFAULT_MANIFEST, fetch_json, greeter_tag_identity
 from github_validation_history import github_api
 from report_upstream import report
@@ -17,6 +17,7 @@ from select_package_validation import TEMPLATE_PACKAGES
 from fixed_recipe_selection import FIXED_PACKAGES
 from verify_validation_source import GREETER
 
+REPOSITORY_ID = 1345506543
 MAX_PAGES = 100
 PER_PAGE = 100
 
@@ -164,45 +165,56 @@ def plan(event, live_issue, upstream, pulls, manifest, *, fetch=fetch_json):
     matches = []
 
     source_marker = re.compile(
-        r"<!-- t4t3z0r:source-selection:v1 issue=[1-9][0-9]*"
-        r" package=" + re.escape(package)
-        + r" candidate=" + re.escape(candidate) + r" -->"
+        r"<!-- t4t3z0r:source-selection:v1 issue=([1-9][0-9]*)"
+        r" package=([a-z0-9-]+) candidate=([A-Za-z0-9._+-]{1,100}) -->"
     )
     issue_marker = (
         f"<!-- t4t3z0r:source-selection:v1 issue={number}"
         f" package={package} candidate={candidate} -->"
-    )
-    legacy_marker = re.compile(
-        rf"(?m)^Review issue: #{number}[ \t]*$"
     )
     branch = f"source-selection/issue-{number}-{package}"
 
     for pr in pulls:
         require(isinstance(pr, dict), "Malformed PR history")
         pr_id = pr.get("id")
-        require(
-            type(pr_id) is int and pr_id > 0,
-            "Invalid historical PR ID",
-        )
+        require(type(pr_id) is int and pr_id > 0, "Invalid historical PR ID")
         require(pr_id not in seen_ids, "Duplicate historical PR")
         seen_ids.add(pr_id)
 
-        base = pr.get("base")
-        if not isinstance(base, dict) or base.get("ref") != "main":
+        author = pr.get("user") or {}
+        base = pr.get("base") or {}
+        head = pr.get("head") or {}
+        if (not all(isinstance(item, dict) for item in (author, base, head))
+                or author.get("login") not in (OWNER, "github-actions[bot]")
+                or base.get("ref") != "main"
+                or any(not isinstance(ref.get("repo"), dict)
+                       or ref["repo"].get("id") != REPOSITORY_ID for ref in (base, head))):
             continue
 
         body = pr.get("body") or ""
         require(isinstance(body, str), "Invalid PR body")
-        head = pr.get("head") or {}
-        head_ref = head.get("ref") if isinstance(head, dict) else None
-
-        if (
-            issue_marker in body
-            or source_marker.search(body) is not None
-            or legacy_marker.search(body) is not None
-            or head_ref == branch
-        ):
+        lines = body.splitlines()
+        markers = [source_marker.fullmatch(line) for line in lines]
+        markers = [match.groups() for match in markers if match is not None]
+        reviews = [line for line in lines if line.startswith("Review issue: #")]
+        related = (head.get("ref") == branch or f"Review issue: #{number}" in reviews
+                   or any((p, c) == (package, candidate) for _, p, c in markers))
+        if not related:
+            continue
+        legacy = ((pr_id, pr.get("number")) == (5446112089, 18)
+                  and (identity, number, package, candidate) == LEGACY_ISSUE)
+        if (legacy and author.get("login") == OWNER and not markers
+                and reviews == ["Review issue: #16"]
+                and head.get("ref") == "feature/wezterm-approved-source-selection"):
             matches.append(pr)
+            continue
+        require(len(markers) == 1, "Malformed historical selection marker")
+        prior_issue, prior_package, prior_candidate = markers[0]
+        require((prior_package, prior_candidate) == (package, candidate)
+                and reviews == [f"Review issue: #{prior_issue}"]
+                and head.get("ref") == f"source-selection/issue-{prior_issue}-{package}",
+                "Mismatched historical selection identity")
+        matches.append(pr)
 
     require(len(matches) <= 1, "Ambiguous existing source-selection PRs")
 

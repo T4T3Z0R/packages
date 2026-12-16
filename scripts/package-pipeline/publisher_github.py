@@ -451,6 +451,10 @@ class GitHub:
             normalized[path] = base64.b64encode(content).decode("ascii")
         if normalized.keys() != METADATA_PATHS.keys():
             raise ValueError("Expected exactly four regular metadata additions")
+        headline, separator, body = message.partition("\n\n")
+        commit_message = {"headline": headline}
+        if separator:
+            commit_message["body"] = body
         payload = {
             "query": COMMIT_MUTATION,
             "variables": {"input": {
@@ -459,7 +463,7 @@ class GitHub:
                     "branchName": "repo-metadata",
                 },
                 "expectedHeadOid": expected_head,
-                "message": {"headline": message},
+                "message": commit_message,
                 "fileChanges": {"additions": [
                     {"path": path, "contents": content} for path, content in normalized.items()
                 ]},

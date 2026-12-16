@@ -17,13 +17,16 @@ import test_publication_preparation as preparation
 import test_validation_ledger as ledger
 import verify_source_contract
 from package_release_contract import CONTRACTS
-from publication_orchestration import publish, run_publisher
+from publication_orchestration import attempt_commit, publication_receipt, publish, run_publisher
+from publication_admission import ApprovedSource
+from pathlib import Path
+from types import SimpleNamespace
 from publication_preparation import PreparedPublication, metadata_bytes, signature_path
 from publication_recovery import (
     RECOVERY_JOB_ID, RECOVERY_JOB_NAME, RECOVERY_WORKFLOW, recover_publication, run_operator_recovery,
 )
 from publication_result import PublicationResult
-from publisher_candidate import PreparationError, extract_candidates, filename, read_native
+from publisher_candidate import Candidate, PreparationError, extract_candidates, filename, read_native
 from publisher_github import (
     API, MAIN_REF, METADATA_PATHS, METADATA_REF, REST_FAILURE_RESERVE, REST_LIMIT,
     OPERATOR_REST_LIMIT, RELEASE_LOOKUP, REPO_PATH, GitHub, BudgetError,
@@ -207,6 +210,8 @@ class Service:
         oid = SUCCESSOR if self.head == BASE else RESTORED
         parent = self.head
         message = variables["message"]["headline"]
+        if "body" in variables["message"]:
+            message += "\n\n" + variables["message"]["body"]
         if effect == "competitor":
             oid, message = COMPETITOR, "Competing commit"
         if effect in {"invalid", "invalid_lost"}:
@@ -611,6 +616,35 @@ class OrchestrationTests(preparation.ScratchTests):
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_publication_receipt_and_readback_survive_lost_response(self):
+        approved = ApprovedSource("noctalia-greeter-t4t3z0r", "a" * 40, "v1.7.3",
+                                  7, 2, 9, "sha256:" + "b" * 64, 100, "1.7.3-1",
+                                  source_tag_object="c" * 40, source_commit="d" * 40)
+        names = ["greeter-1.7.3-1-x86_64.pkg.tar.zst", "greeter-debug-1.7.3-1-x86_64.pkg.tar.zst"]
+        candidates = {name: Candidate(name, "1.7.3-1", "x86_64", Path(name), char * 64, 10)
+                      for name, char in zip(names, "ef", strict=True)}
+        body = publication_receipt(SimpleNamespace(approved=approved, candidates=candidates))
+        self.assertEqual(json.loads(body), {
+            "schema": "packages-publication-v1", "package": approved.package,
+            "infrastructure_revision": approved.revision, "selected_source": approved.selected_source,
+            "source_tag_object": approved.source_tag_object, "source_commit": approved.source_commit,
+            "run_id": 7, "run_attempt": 2, "artifact_id": 9, "artifact_digest": approved.artifact_digest,
+            "packages": {name: char * 64 for name, char in zip(names, "ef", strict=True)},
+        })
+        for effect in ("ok", "lost"):
+            service = Service()
+            files = dict.fromkeys(METADATA_PATHS, b"old")
+            successor = dict.fromkeys(METADATA_PATHS, b"new")
+            service.add_revision(BASE, files)
+            base = MetadataRevision(BASE, (), "Seed metadata", tree_for(files))
+            service.api.admit_capacity()
+            service.commit_effects = [effect]
+            state, observed, revision = attempt_commit(service.api, "successor", base, successor, provenance=body)
+            self.assertEqual((state, observed), ("verified", SUCCESSOR))
+            self.assertEqual(revision.message.split("\n\n", 1)[1], body)
+            self.assertEqual(len(service.attempted_commits), 1)
+            self.assertEqual(service.api.report()["graphql_mutation_attempts"], 1)
+
     def test_each_candidate_outcome_is_reportable_and_only_verified_publishes(self):
         for outcome in (
             "published", "preparation_failed", "staging_failed_predecessor_preserved",

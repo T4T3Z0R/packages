@@ -20,6 +20,8 @@ REPORT = [{
 
 def issue():
     return {
+        "user": {"login": "github-actions[bot]"},
+        "body": "<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `ghostty`\n- Candidate: `v1.5.0`",
         "id": 1042,
         "number": 42,
         "title": "Package candidate: ghostty @ v1.5.0",
@@ -52,7 +54,7 @@ class CandidateRunnerTests(unittest.TestCase):
 
         def creator(title, body):
             writes.append((title, body))
-            return issue()
+            return {**issue(), "body": body}
 
         result = run(
             REPORT,

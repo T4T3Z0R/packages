@@ -55,7 +55,7 @@ def fixture(package="noctalia-custom", old="c" * 40, new="d" * 40):
              "title": f"Package candidate: {package} @ {new}",
              "user": {"login": "github-actions[bot]"},
              "labels": [{"name": "candidate:approved"}],
-             "body": f"- Package: `{package}`\n- Selected: `{old}`\n"
+             "body": f"<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `{package}`\n- Selected: `{old}`\n"
                      f"- Candidate: `{new}`"}
     history = [{"id": 30, "event": "labeled", "created_at":
                 "2026-11-23T12:00:00Z", "actor": {"login": "T4T3Z0R"},
@@ -341,7 +341,11 @@ class MergedSelectionTests(unittest.TestCase):
             plan(*args)
 
     def test_legacy_wezterm_approval_accepted(self):
-        args = fixture("wezterm", "c"*40, "d"*40)
+        args = fixture("wezterm", "e1eae81a56be8b5487dc77a29616afa568fb57b7",
+                       "ee6f3044d09f83f21a32aead8dac2bc2a32e7fcb")
+        args[4].update(id=6550654489, number=16,
+                       body=args[4]["body"].replace("<!-- t4t3z0r:candidate-alert:v1 -->\n", ""))
+        args[3][0]["body"] = "Review issue: #16"
         self.assertEqual(plan(*args)["decision"], "review_validation")
 
     def test_pagination_and_duplicates(self):

@@ -34,7 +34,7 @@ class CandidateTests(unittest.TestCase):
                 "Package candidate: noctalia-custom @ "
                 + CANDIDATE
             ),
-            "body": "<!-- t4t3z0r:candidate-alert:v1 -->",
+            "body": f"<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `noctalia-custom`\n- Candidate: `{CANDIDATE}`",
             "user": {"login": "github-actions[bot]"},
             "labels": [{"name": "candidate:approved"}],
         }
@@ -70,10 +70,9 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.approved_candidate(self.issue)
 
-    def test_untrusted_author_rejected(self):
+    def test_untrusted_author_ignored(self):
         self.issue["user"]["login"] = "unknown"
-        with self.assertRaises(ValueError):
-            module.approved_candidate(self.issue)
+        self.assertIsNone(module.approved_candidate(self.issue))
 
     def test_missing_marker_rejected(self):
         self.issue["body"] = "No evidence"
@@ -151,7 +150,6 @@ class PublicationTests(unittest.TestCase):
             for legacy in (True, False):
                 with self.subTest(package=package, legacy=legacy):
                     _, before, after, [pr], issue, history = fixture(package, prior, candidate)
-                    issue["body"] += "\n<!-- t4t3z0r:candidate-alert:v1 -->"
                     if legacy:
                         for tree in (before, after):
                             for field in SOURCE_METADATA[package]:

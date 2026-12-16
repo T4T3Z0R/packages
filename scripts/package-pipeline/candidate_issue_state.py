@@ -1,6 +1,40 @@
 #!/usr/bin/env python3
 """Read-only classification of existing GitHub candidate issues."""
 
+import re
+
+TITLE = re.compile(r"Package candidate: ([a-z0-9-]+) @ ([A-Za-z0-9._+-]{1,100})\Z")
+MARKER = "<!-- t4t3z0r:candidate-alert:v1 -->"
+TRUSTED = {"T4T3Z0R", "github-actions[bot]"}
+LEGACY_ISSUE = (6550654489, 16, "wezterm", "ee6f3044d09f83f21a32aead8dac2bc2a32e7fcb")
+
+
+def matches_candidate(issue, title):
+    """Match trusted review evidence, independently of the mutable title."""
+    match = TITLE.fullmatch(title)
+    if match is None:
+        raise ValueError("Invalid candidate title")
+    package, candidate = match.groups()
+    author = issue.get("user")
+    if (not isinstance(author, dict) or author.get("login") not in TRUSTED
+            or "pull_request" in issue):
+        return False
+    body = issue.get("body")
+    lines = body.splitlines() if isinstance(body, str) else []
+    packages = [line for line in lines if line.startswith("- Package: ")]
+    candidates = [line for line in lines if line.startswith("- Candidate: ")]
+    expected_package = f"- Package: `{package}`"
+    expected_candidate = f"- Candidate: `{candidate}`"
+    if (issue.get("title") != title and not
+            (expected_package in packages and expected_candidate in candidates)):
+        return False
+    legacy = (issue.get("id"), issue.get("number"), package, candidate) == LEGACY_ISSUE
+    if (packages != [expected_package] or candidates != [expected_candidate]
+            or (lines.count(MARKER) != 1 and not (legacy and MARKER not in lines))):
+        raise ValueError("Malformed historical candidate identity")
+    return True
+
+
 DECISIONS = {
     "candidate:approved": "approved",
     "candidate:denied": "denied",
@@ -20,9 +54,7 @@ def classify(proposal, issues):
 
     title = proposal.get("title")
 
-    if not isinstance(title, str) or not title.startswith(
-        "Package candidate: "
-    ):
+    if not isinstance(title, str) or not TITLE.fullmatch(title):
         raise ValueError("Invalid candidate title")
 
     if not isinstance(issues, list):
@@ -34,13 +66,8 @@ def classify(proposal, issues):
         if not isinstance(issue, dict):
             raise ValueError("Malformed issue")
 
-        if issue.get("title") != title:
-            continue
-
-        if "pull_request" in issue:
-            raise ValueError("Candidate title belongs to a PR")
-
-        matches.append(issue)
+        if matches_candidate(issue, title):
+            matches.append(issue)
 
     if not matches:
         return {

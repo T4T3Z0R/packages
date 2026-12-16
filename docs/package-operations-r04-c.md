@@ -8,6 +8,63 @@ Each run exposes the callable's sanitized result and plan, when available, in th
 
 Migration has a 120-minute job timeout. The operation process gets 110 minutes with SIGINT at expiry and SIGKILL after another 30 seconds. The install, checkout and inventory upload steps are capped at five, two and one minutes respectively. The workflow reports GNU timeout's exit status when supervision intervenes and preserves any independently readable plan and nonzero result.
 
+## Candidate review and publication (replacement architecture)
+
+These instructions apply after the separately authorized R07 activation, not to
+current legacy production writers. The package upstream check runs daily at
+10:17 UTC. It reports approved registry entries and scheduled candidate review
+creation; its manual discovery run is not permission to publish. For an explicit
+review request, the owner may dispatch `create-package-candidate-review.yml`
+with the package, exact currently discovered candidate and the confirmation
+`CREATE REVIEW ISSUE`. Review the issue's author, package, selected source and
+candidate before recording a decision. `candidate:denied`,
+`candidate:postponed` and `candidate:pinned` apply to that candidate, not a new
+package-wide policy. A renamed issue retains its review identity; restore the
+canonical candidate title before approval. The owner applies `candidate:approved` to request source
+selection. Approval alone is neither validation nor signing authority.
+
+Review the generated source-selection PR, its exact source identity and
+infrastructure changes. The approved merge-commit path triggers the unsigned
+validation controller. Check the exact workflow revision, source, run and
+attempt, the validation outcome and artifact identity. A successful unsigned
+build is not a published package. Do not reuse a stale artifact across attempts.
+For actual publication dispatch the registered package workflow from `main` with
+`publish=true`, the exact `expected_revision`, and any package-specific source
+input required by that workflow (for GameShell and Noctalia custom, the manifest-approved
+`source_ref`; for Noctalia Greeter, the approved `source_tag`). Review the fresh
+same-run candidate and approve the protected environment only after the inputs
+and intended package set agree. See the
+[publisher outcome contract](package-publisher-r02-d.md). Successful successor
+metadata commits retain a `packages-publication-v1` JSON receipt in the commit
+body, linking the approved source and infrastructure revision, validation run
+and attempt, artifact identity and digest, and package filenames and digests.
+The receipt is Git history, not part of the signed Pacman database; upstream
+object reachability and hosted commit readback still require qualification.
+
+When a run fails or is interrupted, inspect its exact run and attempt before any
+retry. A failed later attempt does not erase an earlier successful publication.
+A notification failure does not negate a verified publication. A missing result,
+ambiguous upload/commit, unexpected head or unconfirmed public convergence is
+not proof that no mutation occurred. Check the current authoritative metadata
+head, the four signed metadata files and their referenced asset identities, the
+release inventory and the existing run/result evidence. Do not blindly rerun a
+protected publication. Preserve verified successors awaiting public convergence;
+staleness alone does not justify restoration.
+
+If the head requires restoration, use the protected restoration dispatch with
+`restore=true`, the exact approved infrastructure revision, the current metadata
+head and the verified signed ancestor; follow the existing admission and public
+verification requirements. Verify the restored head and package references
+before authorizing any further mutation. For interrupted staging, inspect exact
+asset IDs, names, digest, size, labels, ownership evidence and signed metadata
+references under a writer hold. Only separately authorized, demonstrably owned,
+unreferenced partial assets may be removed; recheck the authoritative head and
+inventory before each removal. Preserve uncertain or foreign assets and obtain
+owner review rather than guessing. Once the repository is consistent and the
+approved source is still current, deliberately dispatch a fresh validation and
+publication if required. Do not automatically delete candidate branches, prune
+orphan assets, restore metadata or redispatch workflows.
+
 ## Migration approval evidence
 
 Use a verified `inspection` run at the intended main revision. In Actions, download `migration-approval-inventory-<run attempt>` and extract `approval-inventory.json`. Check that the run's actual process exit was zero and its result contains `migration_verified: true`, `outcome: inspection` and the intended `approved_revision`.

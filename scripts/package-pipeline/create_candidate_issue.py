@@ -5,7 +5,7 @@ The caller supplies the GitHub API reader and issue creator.
 This module makes no network requests or notifications itself.
 """
 
-from candidate_issue_state import classify
+from candidate_issue_state import classify, matches_candidate
 from github_candidate_issues import issue_history
 
 TITLE_PREFIX = "Package candidate: "
@@ -57,6 +57,8 @@ def create_if_missing(proposal, api, create):
         or result.get("title") != title
         or result.get("state") != "open"
         or "pull_request" in result
+        or result.get("body") != body
+        or not matches_candidate(result, title)
     ):
         raise ValueError("Created issue identity mismatch")
 

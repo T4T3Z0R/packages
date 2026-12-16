@@ -96,6 +96,7 @@ def approved_candidate(issue):
     if package not in SUPPORTED:
         return None
 
+    # Untrusted lookalikes are not review records and must not block reconciliation.
     result = classify_issue({"title": title}, [issue])
 
     if result["action"] != "approved":

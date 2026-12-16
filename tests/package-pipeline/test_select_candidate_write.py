@@ -81,7 +81,8 @@ class CandidateWriteSelectionTests(unittest.TestCase):
         def creator(title, body):
             writes.append((title, body))
             issue = {"id": 1042, "number": 42, "title": title,
-                     "state": "open", "labels": []}
+                     "state": "open", "labels": [], "body": body,
+                     "user": {"login": "github-actions[bot]"}}
             issues.append(issue)
             return issue
 
@@ -102,6 +103,8 @@ class CandidateWriteSelectionTests(unittest.TestCase):
         history = [{"id": 1042, "number": 42,
                     "title": f"Package candidate: wezterm @ {NEW}",
                     "state": "closed",
+                    "user": {"login": "github-actions[bot]"},
+                    "body": f"<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `wezterm`\n- Candidate: `{NEW}`",
                     "labels": [{"name": "candidate:denied"}]}]
 
         def forbidden(*args):
