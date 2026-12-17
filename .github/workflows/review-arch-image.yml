@@ -1,0 +1,66 @@
+name: Review Arch container image update
+
+on:
+  schedule:
+    - cron: '23 13 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: github.repository == 'T4T3Z0R/packages'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install verification tools
+        run: pacman -Syu --noconfirm --needed cosign git python curl
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Verify latest image and prepare update
+        id: proposal
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cosign version
+          output="$RUNNER_TEMP/arch-image-review"
+          python scripts/package-pipeline/review_arch_image.py "$output" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -s "$output/arch-image.patch" ]]; then
+            git apply --check "$output/arch-image.patch"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload verified update proposal
+        if: steps.proposal.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arch-image-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arch-image-review/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Notify owner of verified update
+        if: steps.proposal.outputs.changed == 'true' && github.ref == 'refs/heads/main'
+        env:
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 15 \
+            --output /dev/null \
+            --data-urlencode "token=$PUSHOVER_APP_TOKEN" \
+            --data-urlencode "user=$PUSHOVER_USER_KEY" \
+            --data-urlencode 'title=Arch container image update available' \
+            --data-urlencode "message=Verified image update patch ready for review: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            https://api.pushover.net/1/messages.json

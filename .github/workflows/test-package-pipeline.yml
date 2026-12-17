@@ -27,6 +27,8 @@ on:
       - ".github/actions/package-operation/**"
       - "arch/packages/**"
       - ".github/workflows/test-package-pipeline.yml"
+      - ".github/workflows/review-arch-image.yml"
+      - ".github/dependabot.yml"
       - ".github/workflows/recover-package-publication.yml"
       - ".github/workflows/maintain-package-pool.yml"
       - ".github/workflows/migrate-package-history.yml"
@@ -69,6 +71,8 @@ on:
       - ".github/actions/package-operation/**"
       - "arch/packages/**"
       - ".github/workflows/test-package-pipeline.yml"
+      - ".github/workflows/review-arch-image.yml"
+      - ".github/dependabot.yml"
       - ".github/workflows/recover-package-publication.yml"
       - ".github/workflows/maintain-package-pool.yml"
       - ".github/workflows/migrate-package-history.yml"
@@ -113,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
 
     container:
-      image: docker.io/library/archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
 
     steps:
       - name: Verify dispatched revision
@@ -159,6 +163,7 @@ jobs:
           python -m unittest discover -s tests/package-pipeline -p 'test_manifest.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_noctalia_namcap.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_workflow_parity.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_review_arch_image.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_release_candidates.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_upstream_discovery.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_upstream_checker.py' -v

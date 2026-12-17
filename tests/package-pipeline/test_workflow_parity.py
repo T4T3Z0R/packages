@@ -15,14 +15,26 @@ WORKFLOWS = ROOT / ".github/workflows"
 SHARED = ROOT / ".github/actions/publish-package/action.yml"
 PRODUCTION = "154947b58380af8e309cafd454484d2e8988966f"
 SETUP_REPORT = "Report protected publisher setup failure"
-CHECKOUT_REF = "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0"
-UPLOAD_ARTIFACT_REF = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2"
-DOWNLOAD_ARTIFACT_REF = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2"
-ARCH_IMAGE = "docker.io/library/archlinux@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c"
+
+
+def reviewed_action(workflow, name):
+    source = (WORKFLOWS / workflow).read_text()
+    refs = set(re.findall(r"^\s*(?:- )?uses: (" + re.escape(name) + r"@[^\n]+)$", source, re.M))
+    if len(refs) != 1 or not re.fullmatch(re.escape(name) + r"@[0-9a-f]{40}(?: # [^\n]+)?", next(iter(refs), "")):
+        raise ValueError(f"Expected a single immutable reference to {name} in {workflow}")
+    return refs.pop()
+
+
+CHECKOUT_REF = reviewed_action("test-package-pipeline.yml", "actions/checkout")
+UPLOAD_ARTIFACT_REF = reviewed_action("check-package-upstream.yml", "actions/upload-artifact")
+DOWNLOAD_ARTIFACT_REF = reviewed_action("check-package-upstream.yml", "actions/download-artifact")
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
 from package_release_contract import CONTRACTS
 from publisher_candidate import COMMON_EVIDENCE, EXTRA_EVIDENCE, GENERATED_EVIDENCE
+from review_arch_image import current_image
+
+ARCH_IMAGE = current_image(ROOT)
 
 
 def production(workflow):
@@ -603,6 +615,7 @@ class WorkflowParityTests(unittest.TestCase):
         self.assertEqual(scheduled, [
             "check-package-upstream.yml",
             "reconcile-package-candidates.yml",
+            "review-arch-image.yml",
         ])
 
         reconciliation = (
