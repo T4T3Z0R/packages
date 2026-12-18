@@ -4,6 +4,7 @@ import os
 import shutil
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_publication_admission as admission
@@ -12,7 +13,7 @@ import test_publication_preparation as fixtures
 from package_release_contract import CONTRACTS
 from pool_maintenance import maintain_pool, run_maintenance
 from pool_maintenance_admission import JOB_ID, JOB_NAME, WORKFLOW
-from pool_maintenance_evidence import SUPPORT_ASSETS
+from pool_maintenance_evidence import SUPPORT_ASSETS, transition
 from publication_preparation import metadata_bytes, signature_path
 from publisher_candidate import PreparationError
 from publisher_github import (
@@ -185,6 +186,28 @@ class Scenario(fixtures.ScratchTests):
         self.legacy(current)
         self.service.head = oid(9)
 
+    def receipt_message(self, version):
+        entries = self.entries(version)
+        approved = orchestration.ApprovedSource(
+            package="broot",
+            revision=self.service.revision,
+            selected_source="fixture",
+            run_id=7,
+            run_attempt=1,
+            artifact_id=9,
+            artifact_digest="sha256:" + "a" * 64,
+            archive_size=100,
+            recipe_version=version,
+        )
+        candidates = {
+            name: SimpleNamespace(path=Path(entry.filename), sha256=entry.sha256)
+            for name, entry in entries.items()
+        }
+        body = orchestration.publication_receipt(
+            SimpleNamespace(approved=approved, candidates=candidates)
+        )
+        return PUBLISH + "\n\n" + body
+
     def prepare_dispatch(self):
         self.event.write_text(json.dumps({
             "ref": "main", "workflow": Path(WORKFLOW).name,
@@ -232,6 +255,29 @@ class MaintenanceTests(Scenario):
         self.assertEqual(result.requests["historical_downloads"], 0)
         self.assertNotIn("ticket=example", repr(result))
 
+    def test_receipt_bearing_publication_allows_verified_maintenance(self):
+        self.chain()
+        self.service.commits[oid(9)]["message"] = self.receipt_message("4-1")
+        result = self.run_pool()
+        self.assertEqual(result.outcome, "verified_completion")
+        self.assertEqual(result.predecessor, oid(8))
+        self.assertEqual(len(result.deleted), 2)
+        self.assertEqual({item["name"] for item in result.deleted}, {
+            "broot-1-1-x86_64.pkg.tar.zst", "broot-1-1-x86_64.pkg.tar.zst.sig",
+        })
+
+    def test_transition_recognizes_only_supported_message_formats(self):
+        receipt = self.receipt_message("4-1")
+        for message, expected in (
+            (PUBLISH, "Publish"), (RESTORE, "Restore"), (receipt, "Publish"),
+            (receipt + "\n", "Publish"), (PUBLISH + "\n\nnot JSON", None),
+            (PUBLISH + '\n\n{"schema":"unknown"}', None),
+            (PUBLISH + "\n\n[]", None), (RESTORE + "\n\n{}", None),
+            ("Unrelated commit\n\n" + receipt, None),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(transition(SimpleNamespace(message=message)), expected)
+
     def test_admission_refuses_untyped_inputs_wrong_context_and_legacy_override(self):
         for key, value in (("maintain", "true"), ("delete", "true"), ("legacy_enabled", False),
                            ("family", "broot-debug"), ("expected_current_head", "main")):
@@ -258,7 +304,8 @@ class MaintenanceTests(Scenario):
 
     def test_restoration_protects_preceding_distinct_state_and_preserves_newer_version(self):
         self.chain()
-        self.revision(10, "5-1", parent=9)
+        self.service.commits[oid(9)]["message"] = self.receipt_message("4-1")
+        self.revision(10, "5-1", parent=9, message=self.receipt_message("5-1"))
         self.service.add_revision(oid(11), self.service.files[oid(9)], (oid(10),), RESTORE)
         self.service.head = self.inputs["expected_current_head"] = oid(11)
         self.inputs["historical_revisions"] = [oid(10)]

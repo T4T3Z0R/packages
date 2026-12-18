@@ -1,5 +1,6 @@
 """Bounded metadata ancestry and local authentication for protected maintenance."""
 
+import json
 import re
 import tempfile
 from pathlib import Path
@@ -22,8 +23,21 @@ class EvidenceBlocked(PreparationError):
 
 
 def transition(revision):
-    match = TRANSITION.fullmatch(revision.message.rstrip("\n"))
-    return match[1] if match else None
+    headline, separator, body = revision.message.rstrip("\n").partition("\n\n")
+    match = TRANSITION.fullmatch(headline)
+    if not match:
+        return None
+    if not separator:
+        return match[1]
+    # The publisher appends a provenance receipt, not a new authorization source.
+    # Restorations and older publications retain their headline-only format.
+    if match[1] != "Publish":
+        return None
+    try:
+        receipt = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    return "Publish" if isinstance(receipt, dict) and receipt.get("schema") == "packages-publication-v1" else None
 
 
 class MetadataHistory:
