@@ -118,7 +118,7 @@ def recover_publication(*, root, inputs, environ=None, api=None, public=None):
                 verify = verification_keyring(root, revision, workspace / "verification-keyring")
                 entries = verify_metadata(directory, verify)
                 result.packages = {name: entry.version for name, entry in entries.items()}
-                api.require_recovery(rest_attempts=RESTORATION_READS + 1, mutation=True)
+                api.require_recovery(rest_attempts=RESTORATION_READS + 1)
                 inventory = read_inventory(api, recovery=True)
                 result.release_id = inventory.release_id
                 verify_retained(inventory, entries)

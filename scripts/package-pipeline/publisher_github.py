@@ -5,7 +5,6 @@ import http.client
 import json
 import os
 import re
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,16 +12,15 @@ from dataclasses import dataclass, field
 
 from release_approval_policy import REPOSITORY
 
-REST_LIMIT = 100
-OPERATOR_REST_LIMIT = 24
+REST_LIMIT = 99
+OPERATOR_REST_LIMIT = 23
 UPLOAD_LIMIT = 12
-SERVICE_LIMIT = 1_000
 INVENTORY_READS = 4
 COMMIT_READS = 4
 MAINTENANCE_REVISION_LIMIT = 8
 MAINTENANCE_NOMINATION_LIMIT = MAINTENANCE_REVISION_LIMIT - 1  # The current head cannot be nominated.
 MAINTENANCE_DELETE_LIMIT = 12
-MAINTENANCE_ADMISSION_READS = 4
+MAINTENANCE_ADMISSION_READS = 3
 MAINTENANCE_PLAN_READS = (1 + 2 * MAINTENANCE_REVISION_LIMIT
                           + MAINTENANCE_NOMINATION_LIMIT + INVENTORY_READS)
 MAINTENANCE_CHECK_READS = INVENTORY_READS + 2  # Inventory, main, metadata head.
@@ -33,9 +31,6 @@ MAINTENANCE_REST_LIMIT = (MAINTENANCE_ADMISSION_READS + MAINTENANCE_PLAN_READS
 CLEANUP_REST_ATTEMPTS = 2 + 2 * INVENTORY_READS + 2 * UPLOAD_LIMIT
 RESTORATION_READS = INVENTORY_READS + 1 + COMMIT_READS + 1
 REST_FAILURE_RESERVE = COMMIT_READS + RESTORATION_READS + CLEANUP_REST_ATTEMPTS
-# Provisional capacity allowance per fixed, connection-free GraphQL operation.
-# GitHub's reported point usage is recorded independently of this allowance.
-GRAPHQL_POINT_ALLOWANCE = 10
 HTTP_TIMEOUT = 30
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 API = "https://api.github.com"
@@ -145,38 +140,6 @@ class Response:
         return result
 
 
-@dataclass(frozen=True)
-class Capacity:
-    remaining: int
-    reset: int
-
-    @classmethod
-    def parse(cls, limit, remaining, used, reset):
-        if (
-            all(type(value) is int and value >= 0
-                for value in (limit, remaining, used, reset))
-            and limit > 0 and remaining + used <= limit and reset > 0
-        ):
-            return cls(max(0, min(remaining, min(limit, SERVICE_LIMIT) - used)),
-                       reset)
-        return None
-
-    def charge(self, amount):
-        return Capacity(max(0, self.remaining - amount), self.reset)
-
-
-def observe_capacity(previous, observed):
-    if observed is None or observed.reset <= time.time():
-        return None
-    if previous is not None:
-        if observed.reset < previous.reset:
-            return None
-        if observed.reset == previous.reset:
-            return Capacity(min(previous.remaining, observed.remaining),
-                            observed.reset)
-    return observed
-
-
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -211,9 +174,6 @@ class GitHub:
         self._upload_reconciliation_attempts = 0
         self._delete_attempts = set()
         self._mutations = set()
-        self._core = None
-        self._graphql = None
-        self._graphql_reported_used = None
 
     def report(self):
         """Return counts and the five quota fields for every attempt."""
@@ -224,9 +184,6 @@ class GitHub:
             "upload_reconciliation_rest_attempts": self._upload_reconciliation_attempts,
             "cleanup_delete_attempts": 0 if self._maintenance else len(self._delete_attempts),
             "graphql_mutation_attempts": len(self._mutations),
-            "graphql_reported_used": self._graphql_reported_used,
-            "graphql_effective_remaining": self._remaining(self._graphql),
-            "rest_effective_remaining": self._remaining(self._core),
             "attempts": [
                 {
                     "operation": attempt.operation,
@@ -242,50 +199,18 @@ class GitHub:
             result["rest_limit"] = self._rest_limit
         return result
 
-    @staticmethod
-    def _remaining(capacity):
-        if capacity is not None and capacity.reset > time.time():
-            return capacity.remaining
-        return None
-
     def _require_rest(self, attempts):
-        available = self._remaining(self._core)
-        if (self._rest_attempts + attempts > self._rest_limit
-                or available is None or available < attempts):
-            raise BudgetError("Insufficient REST capacity")
-
-    def _require_graphql(self, points):
-        available = self._remaining(self._graphql)
-        if available is None or available < points:
-            raise BudgetError("Insufficient GraphQL point capacity")
+        if self._rest_attempts + attempts > self._rest_limit:
+            raise BudgetError("Local REST attempt allocation exhausted")
 
     def admit_capacity(self):
-        self._admit_capacity(core_only=self._maintenance, rest_attempts=(
-            MAINTENANCE_PLAN_READS if self._maintenance else self._rest_limit - self._rest_attempts - 1
-        ))
+        """Open the operation-local allocation; no remote quota query."""
+        self._admit_capacity(rest_attempts=MAINTENANCE_PLAN_READS if self._maintenance else 0)
 
-    def _admit_capacity(self, *, core_only, rest_attempts):
-        if "quota" in self._admission_reads:
-            raise BudgetError("Admission quota snapshot already attempted")
-        self._admission_reads.add("quota")
-        response = self._request("rest", "GET", f"{API}/rate_limit")
-        resources = response.json_object().get("resources")
-        for name in ("core",) if core_only else ("core", "graphql"):
-            record = resources.get(name) if isinstance(resources, dict) else None
-            if not isinstance(record, dict):
-                raise MalformedResponse("Missing GitHub quota resource", response)
-            capacity = Capacity.parse(*(record.get(key) for key in (
-                "limit", "remaining", "used", "reset"
-            )))
-            if capacity is None:
-                raise MalformedResponse("Malformed GitHub quota resource", response)
-            attr = "_core" if name == "core" else "_graphql"
-            setattr(self, attr, observe_capacity(getattr(self, attr), capacity))
-            if name == "graphql":
-                self._graphql_reported_used = record["used"]
+    def _admit_capacity(self, *, rest_attempts):
+        if self._admitted:
+            raise BudgetError("Operation already admitted")
         self._require_rest(rest_attempts)
-        if not core_only:
-            self._require_graphql((1 if self._operator else 2) * GRAPHQL_POINT_ALLOWANCE)
         self._admitted = True
 
     def require_forward(self, *, rest_attempts=0):
@@ -297,7 +222,6 @@ class GitHub:
         if self._mutations:
             raise BudgetError("Successor mutation already attempted")
         self._require_rest(rest_attempts + REST_FAILURE_RESERVE)
-        self._require_graphql(2 * GRAPHQL_POINT_ALLOWANCE)
 
     def begin_upload_reconciliation(self):
         self.require_forward(rest_attempts=INVENTORY_READS)
@@ -308,16 +232,13 @@ class GitHub:
         if self._phase != "upload_reconciliation" or self._reconciliation_reads_left == INVENTORY_READS:
             raise BudgetError("No ambiguous upload to reconcile")
         self._require_rest(rest_attempts + REST_FAILURE_RESERVE)
-        self._require_graphql(2 * GRAPHQL_POINT_ALLOWANCE)
         self._phase = "forward"
 
-    def require_recovery(self, *, rest_attempts, mutation=False):
+    def require_recovery(self, *, rest_attempts):
         if self._maintenance or not self._admitted or (not self._operator
                 and self._recovery_attempts + rest_attempts > REST_FAILURE_RESERVE):
             raise BudgetError("Recovery REST allocation unavailable")
         self._require_rest(rest_attempts)
-        if mutation:
-            self._require_graphql(GRAPHQL_POINT_ALLOWANCE)
 
     def admission_get(self, endpoint):
         for kind, pattern in enumerate(ADMISSION_READS):
@@ -327,7 +248,7 @@ class GitHub:
             raise ValueError("Unauthorized admission endpoint")
         if self._maintenance and kind == 1:
             raise ValueError("Maintenance cannot read candidate artifacts")
-        if "quota" in self._admission_reads or kind in self._admission_reads:
+        if self._admitted or kind in self._admission_reads:
             raise BudgetError("Admission read already attempted or admission closed")
         self._admission_reads.add(kind)
         return self._request("rest", "GET", f"{API}/{endpoint}").json_object()
@@ -437,7 +358,7 @@ class GitHub:
         if operation != "successor":
             if not self._admitted or (operation == "restoration" and "successor" not in self._mutations):
                 raise BudgetError("Restoration requires a successor attempt")
-            self.require_recovery(rest_attempts=COMMIT_READS + 1, mutation=True)
+            self.require_recovery(rest_attempts=COMMIT_READS + 1)
         else:
             self.require_forward()
         if not isinstance(expected_head, str) or not OID.fullmatch(expected_head):
@@ -509,11 +430,8 @@ class GitHub:
             self._rest_attempts += 1
             if operation == "upload":
                 self._upload_attempts += 1
-            if self._core is not None:
-                self._core = self._core.charge(1)
         else:
             self._mutations.add(operation)
-            self._graphql = self._graphql.charge(GRAPHQL_POINT_ALLOWANCE)
 
         attempt = Attempt(operation)
         self._attempts.append(attempt)
@@ -530,7 +448,6 @@ class GitHub:
                 request_id = handle.headers.get("X-GitHub-Request-Id", "")
                 if re.fullmatch(r"[0-9A-Fa-f:]{1,80}", request_id):
                     attempt.request_id = request_id
-                self._observe_headers(attempt)
                 links = tuple(handle.headers.get_all("Link", ()))
                 body = handle.read(MAX_RESPONSE_BYTES + 1)
                 declared = handle.headers.get("Content-Length", "")
@@ -548,20 +465,6 @@ class GitHub:
         if len(body) > MAX_RESPONSE_BYTES:
             raise MalformedResponse("GitHub response exceeds byte limit", response)
         return response
-
-    def _observe_headers(self, attempt):
-        rate = attempt.rate_limit
-        is_rest = attempt.operation in ("rest", "upload")
-        resource = "core" if is_rest else "graphql"
-        observed = (Capacity.parse(*(rate[name] for name in RATE_HEADERS[:-1]))
-                    if rate["Resource"] == resource else None)
-        # Retain the response for outcome reconciliation even if it invalidates quota.
-        if is_rest:
-            self._core = observe_capacity(self._core, observed)
-        else:
-            self._graphql = observe_capacity(self._graphql, observed)
-            if rate["Resource"] == resource and type(rate["Used"]) is int:
-                self._graphql_reported_used = rate["Used"]
 
 
 def metadata_limit(path):

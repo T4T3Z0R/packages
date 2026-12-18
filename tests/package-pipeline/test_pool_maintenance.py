@@ -40,7 +40,6 @@ class Service(orchestration.Service):
         self.start()
         self.on_request = lambda request: None
         self.lose_on_delete = None
-        self.quota_used = 7
         self.inventory_reads = 0
         self.tighten_at_inventory = None
         self.admission_routes = {
@@ -68,9 +67,6 @@ class Service(orchestration.Service):
     def authenticated(self, request, timeout):
         self.on_request(request)
         url = request.full_url
-        if url == f"{API}/rate_limit":
-            core = admission.quota(rest_used=self.quota_used)["resources"]["core"]
-            return admission.response(url, {"resources": {"core": core}})
         if "/compare/" in url:
             left, right = url.split("/compare/")[1].split("?")[0].split("...")
             cursor = right
@@ -231,7 +227,7 @@ class MaintenanceTests(Scenario):
         self.assertEqual(result.plan["unresolved"], [])
         self.assertEqual(result.plan["protection_sources"]["predecessor"], oid(8))
         self.assertEqual(result.requests["graphql_mutation_attempts"], 0)
-        self.assertEqual(result.requests["rest_attempts"], 31)
+        self.assertEqual(result.requests["rest_attempts"], 30)
         self.assertEqual(result.requests["immutable_downloads"], 16)
         self.assertEqual(result.requests["historical_downloads"], 0)
         self.assertNotIn("ticket=example", repr(result))
@@ -483,22 +479,22 @@ class MaintenanceTests(Scenario):
         self.assertEqual(result.requests["historical_allocated_bytes"], entry.size + len(entry.signature))
         self.assertEqual([item["name"] for item in result.deleted], [entry.filename, entry.filename + ".sig"])
 
-    def test_api_capacity_refusals_preserve_release(self):
+    def test_local_budget_refusal_preserves_release(self):
         self.chain()
-        self.service.quota_used = 990
+        self.service.api._rest_limit = 10
         result = self.run_pool()
         self.assertEqual(result.reason, "api_budget_exhausted")
-        self.assertEqual(result.requests["rest_attempts"], 4)
+        self.assertEqual(result.requests["rest_attempts"], 3)
         self.assertFalse(result.verified)
         self.assertEqual(self.service.attempted_deletes, [])
 
-    def test_quota_drop_after_plan_reserves_safe_termination_before_delete(self):
+    def test_lower_reported_quota_does_not_invalidate_local_maintenance_budget(self):
         self.chain()
         self.service.tighten_at_inventory = 3
         result = self.run_pool()
-        self.assertEqual(result.reason, "api_budget_exhausted")
+        self.assertEqual(result.outcome, "verified_completion")
         self.assertTrue(result.plan["batch"])
-        self.assertEqual(self.service.attempted_deletes, [])
+        self.assertEqual(len(self.service.attempted_deletes), 2)
 
     def test_invalid_delete_quota_preserves_confirmed_or_uncertain_identity(self):
         for delete_ok in (True, False):
@@ -507,10 +503,8 @@ class MaintenanceTests(Scenario):
                     self.setUp()
                     self.chain()
                     self.service.deletion_fails = not delete_ok
-                    requests = []
 
                     def reply(request, timeout):
-                        requests.append(request)
                         handle = self.service.authenticated(request, timeout)
                         if request.get_method() == "DELETE":
                             admission.set_quota_header(handle, "Remaining", header)
@@ -518,19 +512,16 @@ class MaintenanceTests(Scenario):
 
                     self.service.api_opener.open = reply
                     result = self.run_pool()
-                    self.assertEqual(result.outcome, "partial_maintenance" if delete_ok else "blocked")
-                    self.assertTrue(result.owner_attention)
-                    self.assertEqual(result.requests["maintenance_delete_attempts"], 1)
-                    self.assertEqual(result.requests["rest_attempts"], len(requests))
-                    self.assertEqual(requests[-1].get_method(), "DELETE")
-                    self.assertIsNone(result.requests["rest_effective_remaining"])
-                    attempt = result.requests["attempts"][-1]
-                    self.assertEqual(attempt["status"], 204 if delete_ok else 503)
-                    self.assertEqual(attempt["request_id"], admission.headers()["X-GitHub-Request-Id"])
-                    identity, = self.service.attempted_deletes
-                    self.assertEqual([item["id"] for item in result.deleted], [identity] if delete_ok else [])
+                    self.assertEqual(result.outcome, "verified_completion" if delete_ok else "blocked")
+                    self.assertEqual(result.requests["maintenance_delete_attempts"], 2 if delete_ok else 1)
+                    deletes = [a for a in result.requests["attempts"] if a["status"] == (204 if delete_ok else 503)]
+                    self.assertEqual(deletes[0]["rate_limit"]["Remaining"],
+                                     "missing" if header is None else "malformed")
+                    identity = self.service.attempted_deletes[0]
+                    self.assertEqual([item["id"] for item in result.deleted],
+                                     self.service.attempted_deletes if delete_ok else [])
                     self.assertEqual([item["id"] for item in result.uncertain], [] if delete_ok else [identity])
-                    self.assertEqual(len(result.remaining), 1 if delete_ok else 2)
+                    self.assertEqual(len(result.remaining), 0 if delete_ok else 2)
                     self.assertEqual(any(asset["id"] == identity for asset in self.service.assets.values()),
                                      not delete_ok)
 
@@ -641,8 +632,8 @@ class MaintenanceTests(Scenario):
         self.assertEqual(result.outcome, "verified_completion", result.reason)
         self.assertEqual(len(result.deleted), 12)
         self.assertEqual(result.capacity["free"], 12)
-        self.assertEqual(MAINTENANCE_REST_LIMIT, 116)
-        self.assertEqual(result.requests["rest_attempts"], 116)
+        self.assertEqual(MAINTENANCE_REST_LIMIT, 115)
+        self.assertEqual(result.requests["rest_attempts"], 115)
         self.assertEqual(result.requests["maintenance_delete_attempts"], 12)
         self.assertEqual(result.requests["graphql_mutation_attempts"], 0)
         self.assertEqual(result.requests["immutable_downloads"], 32)
@@ -664,7 +655,7 @@ class TransportTests(unittest.TestCase):
         ):
             with self.assertRaises((BudgetError, ValueError)):
                 action()
-        self.assertEqual(service.api.report()["rest_attempts"], 1)
+        self.assertEqual(service.api.report()["rest_attempts"], 0)
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("vercmp", "bsdtar", "gpg", "zstd")),

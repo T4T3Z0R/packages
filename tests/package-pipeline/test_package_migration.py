@@ -357,11 +357,11 @@ class PortableMigration(Scenario):
         inspection = self.execute(copy=False)
         self.assertEqual(inspection["outcome"], "inspection")
         self.assertEqual(len(inspection["plan"]["sources"]), 20)
-        self.assertEqual(inspection["requests"]["rest_attempts"], 54)
+        self.assertEqual(inspection["requests"]["rest_attempts"], 53)
         self.assertFalse(self.service.attempted_uploads)
         result = self.execute(digest=inspection["plan"]["inventory_sha256"])
         self.assertEqual(result["outcome"], "verified_completion")
-        self.assertEqual(result["requests"]["rest_attempts"], 245)
+        self.assertEqual(result["requests"]["rest_attempts"], 244)
         self.assertEqual(result["requests"]["public_attempts"], 126)
         self.assertEqual(result["requests"]["original_transfers"], 30)
         self.assertEqual(len(result["confirmed_copies"]), 10)
@@ -593,25 +593,23 @@ class PortableMigration(Scenario):
                 self.assertIsNotNone(result["unresolved"])
                 self.assertFalse(self.service.attempted_uploads)
 
-    def test_invalid_quota_stops_subsequent_authenticated_calls(self):
+    def test_missing_upload_quota_does_not_block_migration(self):
         self.baseline()
         self.service.bad_upload_quota = True
         result = self.execute()
-        self.assertEqual(result["outcome"], "partial_migration")
-        self.assertEqual(result["reason"], "verified_rest_capacity_unavailable")
-        self.assertEqual(len(result["confirmed_copies"]), 1)
-        self.assertIsNone(result["requests"]["rest_effective_remaining"])
-        self.assertEqual(self.service.request_log[-1][0], "POST")
+        self.assertEqual(result["outcome"], "verified_completion")
+        self.assertEqual(len(result["confirmed_copies"]), 10)
+        uploads = [a for a in result["requests"]["attempts"] if a["operation"] == "upload"]
+        self.assertTrue(all(a["rate_limit"]["Reset"] == "missing" for a in uploads))
 
-    def test_terminal_verification_rejects_invalid_quota_on_the_last_read(self):
+    def test_terminal_verification_accepts_valid_response_with_wrong_quota_resource(self):
         self.baseline()
         self.service.bad_final_quota = True
         result = self.execute()
-        self.assertEqual(result["outcome"], "partial_migration")
-        self.assertEqual(result["reason"], "verified_rest_capacity_unavailable")
+        self.assertEqual(result["outcome"], "verified_completion")
         self.assertEqual(len(result["confirmed_copies"]), 10)
-        self.assertIsNone(result["requests"]["rest_effective_remaining"])
         self.assertEqual(self.service.request_log[-1], ("GET", f"{API}/{METADATA_REFS}"))
+        self.assertEqual(result["requests"]["attempts"][-1]["rate_limit"]["Resource"], "graphql")
 
     def test_copy_transport_disallows_other_operation_profiles(self):
         with patch.dict(os.environ, GITHUB_TOKEN=admission.TOKEN):
@@ -629,7 +627,7 @@ class PortableMigration(Scenario):
         ):
             with self.assertRaises((ValueError, BudgetError)):
                 call()
-        self.assertEqual(len(self.service.request_log), 1)
+        self.assertEqual(len(self.service.request_log), 0)
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("gpg", "gpgconf", "bsdtar", "zstd")),

@@ -351,7 +351,7 @@ def publish_prepared(api, public, prepared, result):
         result.cleanup = "preserved"
         result.recovery = "failed"
         try:
-            api.require_recovery(rest_attempts=RESTORATION_READS, mutation=True)
+            api.require_recovery(rest_attempts=RESTORATION_READS)
             # Preparation already authenticated the immutable bytes and decoded
             # entries. Check that the corresponding release assets still exist.
             verify_retained(fixed_inventory(api, inventory_id, recovery=True), prepared.predecessor_entries)

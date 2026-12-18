@@ -31,7 +31,7 @@ INITIAL_READS = SOURCE_READS + INVENTORY_READS + 2
 FULL_READS = SOURCE_READS + INVENTORY_READS + TRANSITION_READS
 COPY_READS = 2 + INVENTORY_READS + TRANSITION_READS + 1
 RECONCILE_READS = INVENTORY_READS
-REST_LIMIT = 4 + INITIAL_READS + 2 * FULL_READS + UPLOAD_LIMIT * COPY_READS + RECONCILE_READS
+REST_LIMIT = 3 + INITIAL_READS + 2 * FULL_READS + UPLOAD_LIMIT * COPY_READS + RECONCILE_READS
 
 
 class MigrationGitHub(GitHub):
@@ -52,7 +52,7 @@ class MigrationGitHub(GitHub):
         return result
 
     def admit_capacity(self, *, copy):
-        self._admit_capacity(core_only=True, rest_attempts=INITIAL_READS)
+        self._admit_capacity(rest_attempts=INITIAL_READS)
         self._copy_allowed = copy is True
 
     def require_forward(self, **kwargs):

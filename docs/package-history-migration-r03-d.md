@@ -48,15 +48,15 @@ Release discovery allows one complete 100-entry page and accepts fewer than 100 
 
 | Authenticated REST path | Observed-shape copy | Ceiling |
 | --- | ---: | ---: |
-| Admission attempt, jobs, main and quota | 4 | 4 |
+| Admission attempt, jobs, main | 3 | 3 |
 | Initial discovery, 20 source pages, destination, main and ref | 25 | 27 |
 | Preflight, including writer and active run checks | 33 | 35 |
 | Per copy, source tag and assets, destination, ten transition reads, POST | 15 | 17 |
 | One ambiguous response reconciliation | 0 | 4 |
 | Final verification, including writer and active run checks | 33 | 35 |
-| Total | **245** with ten uploads | **309** with twelve uploads and a lost final reply |
+| Total | **244** with ten uploads | **308** with twelve uploads and a lost final reply |
 
-The observed-shape inspection with no destination copies uses 54 REST calls. An already-migrated run with the same one-page destination uses 62. The longest unambiguous batch uses 305. Budgeting reserves up to 35 terminal reads and four reconciliation reads before any upload. The transport charges attempted requests, caps usable capacity at the assumed shared 1,000 REST requests per hour, and applies the reviewed F06 handling of missing, malformed, wrong-resource, expired or regressing quota observations, including the last terminal read. A successful upload response remains available as evidence if its quota headers stop further REST use. Transport losses without response headers consume a request from the last verified allocation. GraphQL consumption is **zero**. REST follows zero redirects, uses a 30-second socket inactivity timeout, and reads at most 4 MiB plus one overflow-detection byte per response, at most 1,296,040,245 such bytes over 309 attempts.
+The observed-shape inspection with no destination copies uses 53 REST calls. An already-migrated run with the same one-page destination uses 61. The longest unambiguous batch uses 304. Budgeting reserves up to 35 terminal reads and four reconciliation reads before any upload. The transport charges attempted requests against the local operation ceiling. No dedicated quota query or remote capacity model is used. The quota headers remain diagnostic evidence, including on upload receipts and terminal reads. Actual service errors or transport losses follow existing bounded reconciliation, preserving confirmed copies and uncertain state. GraphQL consumption is **zero**. REST follows zero redirects, uses a 30-second socket inactivity timeout, and reads at most 4 MiB plus one overflow-detection byte per response, at most 1,291,845,940 such bytes over 308 attempts.
 
 The observed-shape copy uses 42 public transfers, including ten source downloads, ten destination deliveries, ten final deliveries and twelve legacy metadata reads. It reads 230,206,341 original bytes plus three sets of legacy metadata. The longest path uses 48 transfers, 144 public requests and 96 followed redirects, with up to two approved delivery-host redirects per transfer. The 256 MiB source aggregate also bounds any individual original archive and the upload body aggregate. Each signature is capped at 16 KiB. Each legacy metadata archive is capped at 16 MiB. Public transfers read at most 906,067,968 allocated body bytes plus up to 48 overflow-detection bytes across source, destination, and three legacy reads. Public deadlines include redirects and are 180 seconds for each original archive and 15 seconds for each signature or legacy metadata asset.
 
@@ -69,7 +69,7 @@ Package bodies stream with 1 MiB chunks. Staged payload disk usage peaks at 256 
 3. Verify clients are using the new signed metadata and succeeding through normal package updates before separately authorizing any support or historical cleanup. Protect every still-required signed rollback snapshot and its referenced package pairs.
 4. Repository-level restoration uses the R02 protected metadata recovery operation. The chosen source must be a signed ancestor with every referenced package and signature still available. Individual family rollback installs the exact original compatible archive set explicitly with one `pacman -U` transaction under the existing trusted signature policy. Keep the original detached signatures alongside the files. Include all required split packages at the same exact version, including WezTerm Debug. Account for installed optional members, including dependencies, and use matching historical versions where available or arrange a deliberate removal if necessary. Confirm the explicit downgrade and account for later upgrades from current sync metadata. [pacman](https://man.archlinux.org/man/core/pacman/pacman.8.en) · [pacman signature policy](https://man.archlinux.org/man/core/pacman/pacman.conf.5.en)
 
-GitHub list pages, refs, workflow state and uploads are separate observations. Shared serialization covers participating writers. An independent writer can race the final check and upload, public delivery may lag, quota may fall, and runner termination can leave an uncertain asset. The isolated service qualification still needs to verify request and header behavior, GitHub's release and run pagination, protected job integration, public delivery and lost-response reconciliation. R03-D registers its fixture tests in the existing Arch qualification workflow. Consolidated Arch CI and service qualification remain pending.
+GitHub list pages, refs, workflow state and uploads are separate observations. Shared serialization covers participating writers. An independent writer can race the final check and upload, public delivery may lag, actual rate limits may interrupt requests, and runner termination can leave an uncertain asset. The isolated service qualification still needs to verify request and service-error behavior, GitHub's release and run pagination, protected job integration, public delivery and lost-response reconciliation. R03-D registers its fixture tests in the existing Arch qualification workflow. Consolidated Arch CI and service qualification remain pending.
 
 ## Implementation review evidence
 
@@ -80,7 +80,7 @@ The starting and final checkout were `/home/t4t3z0r/repos/packages` on `surfaceh
 | D-R01–D-R02 | Compared the production archive, R02 publisher and C2 maintainer. Added bounded complete discovery, inventory approval, pre-bootstrap admission, active workflow binding and writer checks. Production enablement belongs to R04. |
 | D-R03–D-R04 | Implemented streamed authentication, full version and split-family checks, a fixed copy plan, exact collision handling and legacy protection. |
 | D-R05–D-R06 | Implemented copy-only execution, bounded ambiguity reconciliation, independent final verification and fresh restart using actual inventories. |
-| D-R07 | Exercised the 309-REST, 144-public-request ceiling with twelve uploads, three destination pages and a lost final reply. The operation uses no GraphQL. |
+| D-R07 | Exercised the 308-REST, 144-public-request ceiling with twelve uploads, three destination pages and a lost final reply. The operation uses no GraphQL. |
 | D-R08 | Documented the R04 transition, legacy compatibility and existing rollback paths. |
 | D-R09–D-R10 | Registered tests in the existing Arch workflow, ran the focused local suites and verified the unstaged checkout identities. |
 

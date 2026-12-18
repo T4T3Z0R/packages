@@ -262,7 +262,6 @@ class Migration:
         self.source_snapshot(compare=True)
         self.check_inventory(RELEASE_TAG, DESTINATION_ID, self.expected, self.destination().assets)
         self.transition(writer_checks=writer_checks)
-        self.api.require_budget(0)
 
     def copy_one(self, tag, source, path):
         self.api.require_budget(COPY_READS + RECONCILE_READS + FULL_READS)
@@ -418,7 +417,7 @@ def run_migration(*, root, inputs, output=None, plan_output=None, inventory_outp
         if isinstance(error, KeyboardInterrupt):
             result.reason = "execution_interrupted"
         elif isinstance(error, BudgetError):
-            result.reason = "verified_rest_capacity_unavailable"
+            result.reason = "local_rest_budget_exhausted"
         if upload_pending and result.unresolved is not None:
             result.outcome = "uncertain"
         elif result.confirmed_copies:

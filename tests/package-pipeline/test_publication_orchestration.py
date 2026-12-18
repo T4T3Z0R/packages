@@ -120,8 +120,6 @@ class Service:
         assert request.get_header("Authorization") == f"Bearer {TOKEN}"
         if url in self.admission_routes:
             return admission.response(url, self.admission_routes[url])
-        if url == API + "/rate_limit":
-            return admission.response(url, admission.quota())
         if url == f"{API}/{MAIN_REF}":
             self.main_reads += 1
             revision = self.revision if self.main_reads != self.main_moves_at else COMPETITOR
@@ -396,15 +394,13 @@ class OrchestrationTests(preparation.ScratchTests):
         self.assertEqual(len(self.service.attempted_uploads), 2)
         self.assertEqual(result.requests["upload_reconciliation_rest_attempts"], 2)
 
-    def test_invalid_upload_quota_stops_followup_and_preserves_attempt(self):
+    def test_invalid_upload_quota_does_not_block_publication_or_reconciliation(self):
         for effect, header in (("ok", None), ("malformed", "invalid")):
             with self.subTest(effect=effect, header=header):
                 self.setUp()
                 self.service.upload_effects = [effect]
-                requests = []
 
                 def reply(request, timeout):
-                    requests.append(request)
                     handle = self.service.authenticated(request, timeout)
                     if request.full_url.startswith("https://uploads.github.com/"):
                         admission.set_quota_header(handle, "Remaining", header)
@@ -412,31 +408,59 @@ class OrchestrationTests(preparation.ScratchTests):
 
                 self.service.api_opener.open = reply
                 result = self.publish()
-                self.assertEqual(result.outcome, "unresolved")
-                self.assertEqual(self.service.attempted_uploads, [preparation.PKG])
-                self.assertFalse(self.service.attempted_deletes or self.service.attempted_commits)
-                self.assertTrue(requests[-1].full_url.startswith("https://uploads.github.com/"))
-                self.assertEqual(result.requests["upload_attempts"], 1)
-                self.assertEqual(result.requests["upload_reconciliation_rest_attempts"], 0)
-                self.assertIsNone(result.requests["rest_effective_remaining"])
-                attempt = result.requests["attempts"][-1]
-                self.assertEqual((attempt["operation"], attempt["status"]), ("upload", 201))
-                self.assertEqual(attempt["request_id"], admission.headers()["X-GitHub-Request-Id"])
-                if effect == "ok":
-                    self.assertEqual(result.confirmed_assets,
-                                     {preparation.PKG: self.service.assets[preparation.PKG]["id"]})
-                else:
-                    self.assertEqual(result.reason, "upload_unresolved")
-                    self.assertEqual(result.confirmed_assets, {})
+                self.assertEqual(result.outcome, "published")
+                self.assertEqual(len(self.service.attempted_uploads), 2)
+                self.assertFalse(self.service.attempted_deletes)
+                self.assertEqual(result.requests["upload_attempts"], 2)
+                self.assertEqual(result.requests["upload_reconciliation_rest_attempts"],
+                                 0 if effect == "ok" else 2)
+                self.assertEqual(len(result.confirmed_assets), 2)
+                uploads = [a for a in result.requests["attempts"] if a["operation"] == "upload"]
+                self.assertEqual(uploads[0]["rate_limit"]["Remaining"],
+                                 "missing" if header is None else "malformed")
 
-    def test_ambiguous_upload_cannot_resume_when_capacity_falls(self):
+    def test_ambiguous_upload_reconciles_despite_lower_reported_quota(self):
         self.service.upload_effects = ["lost", "ok"]
         self.service.quota_tightens_after_upload = True
         result = self.publish()
-        self.assertEqual(result.outcome, "staging_failed_predecessor_preserved")
-        self.assertEqual(len(self.service.attempted_uploads), 1)
-        self.assertFalse(self.service.attempted_commits)
-        self.assertEqual(result.cleanup, "verified")
+        self.assertEqual(result.outcome, "published")
+        self.assertEqual(len(self.service.attempted_uploads), 2)
+        self.assertEqual(len(self.service.attempted_commits), 1)
+        self.assertEqual(result.cleanup, "not_needed")
+
+    def test_actual_rate_limit_stops_forward_publication_without_upload_retry(self):
+        for recovery_available in (True, False):
+            with self.subTest(recovery_available=recovery_available):
+                self.setUp()
+                rejected = []
+
+                def reply(request, timeout):
+                    if (request.full_url.startswith("https://uploads.github.com/")
+                            and self.service.attempted_uploads):
+                        rejected.append(request.full_url)
+                        return admission.response(request.full_url, status=429,
+                                                  fields=admission.headers(used=5000))
+                    if rejected and not recovery_available:
+                        return admission.response(request.full_url, status=429,
+                                                  fields=admission.headers(used=5000))
+                    return self.service.authenticated(request, timeout)
+
+                self.service.api_opener.open = reply
+                result = self.publish()
+                self.assertEqual(len(rejected), 1)
+                self.assertEqual(result.requests["upload_attempts"], 2)
+                self.assertEqual(self.service.head, BASE)
+                self.assertFalse(self.service.attempted_commits)
+                if recovery_available:
+                    self.assertEqual(result.outcome, "staging_failed_predecessor_preserved")
+                    self.assertEqual(result.cleanup, "verified")
+                    self.assertNotIn(preparation.PKG, self.service.assets)
+                else:
+                    self.assertEqual(result.outcome, "unresolved")
+                    self.assertEqual(result.cleanup, "preserved")
+                    self.assertTrue(result.owner_attention)
+                    self.assertIn(preparation.PKG, self.service.assets)
+                    self.assertFalse(self.service.attempted_deletes)
 
     def test_unresolved_upload_preserves_all_assets(self):
         self.service.upload_effects = ["ok", "foreign"]
@@ -862,10 +886,10 @@ class OperatorRecoveryTests(preparation.ScratchTests):
         self.assertEqual(result["run_attempt"], admission.ATTEMPT)
         self.assertEqual(self.service.attempted_commits, [(SUCCESSOR, self.exact)])
         self.assertEqual(result["requests"]["graphql_mutation_attempts"], 1)
-        self.assertEqual(result["requests"]["rest_attempts"], 21)
+        self.assertEqual(result["requests"]["rest_attempts"], 20)
         self.assertEqual(result["requests"]["recovery_rest_attempts"], 17)
-        self.assertEqual(OPERATOR_REST_LIMIT, 24)
-        for _ in range(OPERATOR_REST_LIMIT - 21):
+        self.assertEqual(OPERATOR_REST_LIMIT, 23)
+        for _ in range(OPERATOR_REST_LIMIT - 20):
             self.service.api.get(METADATA_REF, recovery=True)
         with self.assertRaises(BudgetError):
             self.service.api.get(METADATA_REF, recovery=True)
@@ -883,9 +907,8 @@ class OperatorRecoveryTests(preparation.ScratchTests):
         result = self.recover()
         self.assertEqual(result.outcome, "predecessor_restored")
         self.assertEqual(result.restored, RESTORED)
-        self.assertIsNone(result.requests["graphql_effective_remaining"])
         self.assertEqual(result.requests["graphql_mutation_attempts"], 1)
-        self.assertEqual(result.requests["rest_attempts"], 19)
+        self.assertEqual(result.requests["rest_attempts"], 18)
         self.assertEqual(self.service.attempted_commits, [(SUCCESSOR, self.exact)])
 
     def test_operator_rejects_wrong_runner_identity_and_dispatch_inputs(self):
