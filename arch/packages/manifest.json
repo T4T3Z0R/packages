@@ -48,7 +48,7 @@
     },
     "noctalia-custom": {
       "upstream": "T4T3Z0R/noctalia",
-      "source_ref": "23080f658aa845feeda54cf72cb842700c8bad8e",
+      "source_ref": "848ea2dd8f6a07fcd9b84a389f03218da74739d1",
       "version_base": "5.6.0",
       "version_base_commit": "a5444b9a2c2bc7c1aed5c59298a268e45de14055",
       "release_policy": "reviewed-commit",
