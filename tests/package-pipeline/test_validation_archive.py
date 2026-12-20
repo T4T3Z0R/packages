@@ -283,6 +283,10 @@ class GameShellBoundaryTests(unittest.TestCase):
                     self.assertEqual(args, ["docker", "build", "--load", "--quiet", "-"])
                     self.assertTrue(kwargs["input"].startswith(
                         f"FROM {gameshell.current_image(ROOT)}\n".encode()))
+                    self.assertIn(
+                        b"--needed bash gawk gettext diffutils",
+                        kwargs["input"],
+                    )
                     self.assertNotIn(b"COPY", kwargs["input"])
                     return SimpleNamespace(stdout=(image + "\n").encode())
                 self.assertEqual(args, [
@@ -300,6 +304,11 @@ class GameShellBoundaryTests(unittest.TestCase):
             self.assertLess(gameshell.SMOKE.index("sha256sum"), gameshell.SMOKE.index("pacman -U"))
             for command in ("gameshell -V", "gameshell -h", "test -x", "cmp -s"):
                 self.assertIn(command, gameshell.SMOKE)
+
+    def test_recipe_declares_launcher_runtime_dependency(self):
+        recipe = (ROOT / "arch/gameshell/PKGBUILD.in").read_text()
+        dependencies = recipe.split("depends=(\n", 1)[1].split(")", 1)[0]
+        self.assertIn("'diffutils'", dependencies)
 
     def test_root_inspection_is_rejected(self):
         with patch.object(gameshell.os, "geteuid", return_value=0):
@@ -385,7 +394,7 @@ class GameShellBoundaryTests(unittest.TestCase):
                 "pkgname = gameshell\npkgbase = gameshell\npkgver = 0.6.0-1\n"
                 "pkgdesc = Native isolation fixture\nurl = https://example.invalid\n"
                 "builddate = 1\npackager = Test Fixture\nsize = 1024\n"
-                "arch = any\nlicense = GPL-3.0-only\ndepend = bash\n"
+                "arch = any\nlicense = GPL-3.0-only\ndepend = bash\ndepend = diffutils\n"
             ).encode()
             archive = archive_with([
                 (".PKGINFO", tarfile.REGTYPE, 0o644, metadata),

@@ -75,7 +75,7 @@ def smoke(candidate, expected_digest, log):
     # Dockerfile is stdin; no checkout or candidate is sent as build context.
     dockerfile = (
         f"FROM {current_image(ROOT)}\n"
-        "RUN pacman -Syu --noconfirm --needed bash gawk gettext && useradd -m builduser\n"
+        "RUN pacman -Syu --noconfirm --needed bash gawk gettext diffutils && useradd -m builduser\n"
     )
     with log.open("xb") as output:
         image = run(
