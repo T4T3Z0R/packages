@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from textwrap import dedent
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -33,6 +34,9 @@ sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 from package_release_contract import CONTRACTS
 from publisher_candidate import COMMON_EVIDENCE, EXTRA_EVIDENCE, GENERATED_EVIDENCE
 from review_arch_image import current_image
+import validate_noctalia_candidate as noctalia_validation
+from validate_noctalia_candidate import reports_for
+from validate_gameshell_candidate import REPORTS as GAMESHELL_REPORTS
 
 ARCH_IMAGE = current_image(ROOT)
 
@@ -194,16 +198,21 @@ class WorkflowParityTests(unittest.TestCase):
         affected = {
             "gameshell": (
                 {"Checkout package infrastructure", "Checkout exact upstream source",
-                 "Build unsigned package", "Generate package sources", "Candidate summary"},
+                 "Build unsigned package", "Generate package sources", "Candidate summary",
+                 "Install validation dependencies"},
                 {"Verify mutable upstream tag has not moved"}, {diagnostics},
             ),
             "noctalia-custom": (
                 {"Checkout package infrastructure", "Checkout Noctalia source",
-                 "Resolve source metadata", "Generate package source", "Candidate summary"},
+                 "Resolve source metadata", "Generate package source", "Candidate summary",
+                 "Install validation dependencies", "Create build user",
+                 "Preflight package metadata"},
                 set(), {diagnostics},
             ),
             "noctalia-greeter-t4t3z0r": (
-                {"Checkout package infrastructure", "Checkout upstream greeter"},
+                {"Checkout package infrastructure", "Checkout upstream greeter",
+                 "Install validation dependencies", "Create package source",
+                 "Build unsigned package"},
                 {"Verify upstream tag and security baseline"}, {diagnostics},
             ),
         }
@@ -228,23 +237,51 @@ class WorkflowParityTests(unittest.TestCase):
                                  original_upload.rstrip())
                 changed, removed, added = affected.get(family, (set(), set(), set()))
                 expected = {upload, source} | changed
-                if family in affected:
-                    inspection = "Inspect and smoke-test candidate" if family == "gameshell" else "Inspect candidate package"
-                    previous = re.sub(r"          namcap .*?(?=          (?:pacman -U|package_sha256=))",
-                                      "", original[inspection], flags=re.S)
-                    actual = re.sub(r"          python3 scripts/package-pipeline/validate_noctalia_namcap.py.*?"
-                                    r"(?=          (?:pacman -U|package_sha256=))",
-                                    "", current[inspection], flags=re.S)
-                    actual = actual.replace("diagnostics/package-root", "evidence/package-root")
-                    if family == "gameshell":
-                        actual = actual.replace("mkdir -p candidate\n", "mkdir -p candidate evidence/package-root\n")
-                    self.assertEqual(actual, previous)
-                    self.assertIn("--run build/", current[inspection])
-                    self.assertEqual("--allow-pam-helper" in current[inspection], family == "noctalia-custom")
+                if family.startswith("noctalia-"):
+                    inspection = "Inspect candidate package"
+                    self.assertIn("validate_noctalia_candidate.py validate", current[inspection])
+                    self.assertIn(family, current[inspection])
+                    self.assertNotIn("ldd ", current[inspection])
+                    self.assertNotIn("bsdtar -xf", current[inspection])
+                    expected.add(inspection)
+                elif family == "gameshell":
+                    inspection = "Inspect and smoke-test candidate"
+                    self.assertIn("validate_gameshell_candidate.py validate", current[inspection])
+                    self.assertIn('build/gameshell "$EXPECTED_PACKAGE" "$SOURCE_SHA"', current[inspection])
+                    self.assertNotIn("pacman -U", current[inspection])
+                    self.assertIn("guard builduser", current["Generate package sources"])
+                    self.assertIn("validation-input/PKGBUILD", current["Build unsigned package"])
+                    self.assertIn("docker docker-buildx", current["Install validation dependencies"])
                     expected.add(inspection)
                 self.assertEqual(current.keys() - original.keys(), added)
                 self.assertEqual(original.keys() - current.keys(), removed)
                 self.assertEqual(differences, expected)
+
+    def noctalia_preflight_evidence(self):
+        # Exercise the real evidence writer without requiring native makepkg.
+        srcinfo = b"pkgbase = noctalia-custom\n\tdepends = bash\n\tmakedepends = meson\n"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+
+            def generate(user, *args, **kwargs):
+                if args == ("makepkg", "--printsrcinfo"):
+                    kwargs["stdout"].write(srcinfo)
+
+            with (
+                patch.object(noctalia_validation, "EVIDENCE", output),
+                patch.object(noctalia_validation, "as_user", side_effect=generate) as as_user,
+                patch.object(noctalia_validation, "run") as run,
+            ):
+                noctalia_validation.preflight(output)
+
+            self.assertEqual((output / "rendered-SRCINFO").read_bytes(), srcinfo)
+            self.assertEqual(as_user.call_count, 2)
+            as_user.assert_any_call("builduser", "bash", "-n", output / "PKGBUILD")
+            user, *args = as_user.call_args.args
+            self.assertEqual((user, *args), ("builduser", "makepkg", "--printsrcinfo"))
+            self.assertEqual(as_user.call_args.kwargs["cwd"], output)
+            run.assert_called_once_with(["pacman", "-T", "--", "bash", "meson"])
+            return {item.name for item in output.iterdir()}
 
     def test_candidate_layouts_and_noctalia_failure_evidence(self):
         for family, contract in CONTRACTS.items():
@@ -265,15 +302,27 @@ class WorkflowParityTests(unittest.TestCase):
                     for member in contract.required + contract.optional:
                         self.assertIn(member, inspection)
                 else:
+                    if family.startswith("noctalia-"):
+                        evidence |= reports_for(family) | {"package-SHA256SUMS"}
+                    elif family == "gameshell":
+                        evidence |= GAMESHELL_REPORTS | {"package-SHA256SUMS"}
+                    if family == "noctalia-custom":
+                        self.assertIn("validate_noctalia_candidate.py preflight",
+                                      current["Preflight package metadata"])
+                        evidence.update(self.noctalia_preflight_evidence())
                     self.assertEqual(evidence, COMMON_EVIDENCE | GENERATED_EVIDENCE | EXTRA_EVIDENCE[family])
                 if family.startswith("noctalia-"):
-                    self.assertIn("diagnostics/package-root", validation)
+                    self.assertNotIn("diagnostics/package-root", validation)
+                    self.assertIn("validate_noctalia_candidate.py validate", validation)
                     diagnostics = current["Upload unsigned build diagnostics"]
                     self.assertIn("if: always()", diagnostics)
                     self.assertIn("continue-on-error: true", diagnostics)
                     self.assertIn("            diagnostics/\n            evidence/\n", diagnostics)
                 else:
                     self.assertNotIn("package-root", validation)
+                    if family == "gameshell":
+                        self.assertIn("            diagnostics/\n            evidence/\n",
+                                      current["Upload unsigned build diagnostics"])
                 if family == "noctalia-custom":
                     self.assertIn("if: always()", candidate)
                     self.assertIn("    if: inputs.publish == true\n", job(source, "approval-ready"))
@@ -505,6 +554,7 @@ class WorkflowParityTests(unittest.TestCase):
                 '#!/bin/bash\nset -eu\n'
                 'test "$FIXTURE_USER" = builduser\n'
                 'test -f "$GITHUB_WORKSPACE/build-user-created"\n'
+                'test -f "$GITHUB_WORKSPACE/build-guard-checked"\n'
                 'test "$1" = -N\n'
                 'printf \'#!/bin/bash\\nprintf "starter %%s\\\\n" "$1"\\n\' > "$2.sh"\n'
             )
@@ -517,6 +567,12 @@ class WorkflowParityTests(unittest.TestCase):
             bin_dir.mkdir()
             commands = {
                 "useradd": 'test "$*" = "-m builduser" && touch "$GITHUB_WORKSPACE/build-user-created"\n',
+                "python3": 'if [ "$*" = "-I scripts/package-pipeline/validate_noctalia_candidate.py guard builduser" ]; then\n'
+                           '  test -f "$GITHUB_WORKSPACE/build-user-created"\n'
+                           '  touch "$GITHUB_WORKSPACE/build-guard-checked"\n'
+                           'else\n'
+                           f'  exec "{sys.executable}" "$@"\n'
+                           'fi\n',
                 "chown": 'test "$*" = "-R builduser:builduser source/GameShell"\n',
                 "install": 'test "$*" = "-d -m700 -o builduser -g builduser build/gameshell-archive"\n'
                            'mkdir -p build/gameshell-archive\n',

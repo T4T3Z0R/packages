@@ -123,7 +123,9 @@ jobs:
         run: |
           set -euo pipefail
           pacman -Syu --noconfirm --needed \
-            base-devel bash gawk gettext git namcap python
+            base-devel bash gawk gettext git namcap python docker docker-buildx
+          test -S /var/run/docker.sock
+          docker version
 
       - name: Checkout package infrastructure
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -180,13 +182,15 @@ jobs:
             > build/gameshell/GameShell-source.tar.gz
 
           useradd -m builduser
+          python3 -I scripts/package-pipeline/validate_noctalia_candidate.py guard builduser
           chown -R builduser:builduser source/GameShell
           install -d -m700 -o builduser -g builduser build/gameshell-archive
           runuser -u builduser -- bash -euc '
             cd "$1"
             ./utils/gameshell_archive.sh -N "$2"
           ' _ "$GITHUB_WORKSPACE/source/GameShell" "$GITHUB_WORKSPACE/build/gameshell-archive/gameshell"
-          runuser -u builduser -- cat build/gameshell-archive/gameshell.sh > build/gameshell/gameshell.sh
+          runuser -u builduser -- python3 -I scripts/package-pipeline/validation_archive.py \
+            build/gameshell-archive/gameshell.sh > build/gameshell/gameshell.sh
 
           archive_sha256="$(
             sha256sum build/gameshell/gameshell.sh | awk '{print $1}'
@@ -229,6 +233,7 @@ jobs:
       - name: Build unsigned package
         run: |
           set -euo pipefail
+          install -m444 build/gameshell/PKGBUILD validation-input/PKGBUILD
           chown -R builduser:builduser build/gameshell
           su builduser -c "
             cd '$GITHUB_WORKSPACE/build/gameshell'
@@ -242,62 +247,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p candidate
-          pkg="build/gameshell/${EXPECTED_PACKAGE}"
-          test -f "$pkg"
-          cp "$pkg" candidate/
-
-          pacman -Qip "$pkg" | tee evidence/package-info.txt
-          bsdtar -tf "$pkg" \
-            | sed 's#^\./##' \
-            | tee evidence/package-files.txt
-          bsdtar -xOf "$pkg" .PKGINFO > evidence/PKGINFO
-
-          required_files=(
-            usr/bin/gameshell
-            usr/share/gameshell/gameshell.sh
-            "usr/share/gameshell/source/GameShell-${SOURCE_SHA}.tar.gz"
-            usr/share/licenses/gameshell/LICENSE
-            usr/share/doc/gameshell/README.packaging.md
-          )
-          for required in "${required_files[@]}"; do
-            grep -Fxq "$required" evidence/package-files.txt || {
-              echo "Required package file missing: $required" >&2
-              exit 1
-            }
-          done
-
-          grep -Fxq 'pkgname = gameshell' evidence/PKGINFO
-          grep -Fxq 'arch = any' evidence/PKGINFO
-          grep -Fxq 'license = GPL-3.0-only' evidence/PKGINFO
-
-          python3 scripts/package-pipeline/validate_noctalia_namcap.py \
-            --run build/gameshell/PKGBUILD "$pkg" \
-            evidence/namcap-PKGBUILD.txt evidence/namcap-package.txt
-
-          pacman -U --noconfirm "$pkg"
-          install -d -m700 -o builduser -g builduser \
-            /home/builduser/.local/share
-          su builduser -c '
-            set -e
-            export HOME=/home/builduser
-            export XDG_DATA_HOME=/home/builduser/.local/share
-            gameshell -V
-            gameshell -h >/dev/null
-            test -x "$XDG_DATA_HOME/gameshell/gameshell.sh"
-            cmp -s /usr/share/gameshell/gameshell.sh \
-              "$XDG_DATA_HOME/gameshell/gameshell.sh"
-          '
-
-          package_sha256="$(sha256sum "$pkg" | awk '{print $1}')"
-          printf '%s  %s\n' \
-            "$package_sha256" "$EXPECTED_PACKAGE" \
-            > evidence/package-SHA256SUMS
-
-          {
-            echo "PACKAGE_FILE=$EXPECTED_PACKAGE"
-            echo "PACKAGE_SHA256=$package_sha256"
-          } >> "$GITHUB_ENV"
+          python3 -I scripts/package-pipeline/validate_gameshell_candidate.py validate \
+            build/gameshell "$EXPECTED_PACKAGE" "$SOURCE_SHA"
 
       - name: Candidate summary
         env:
@@ -330,7 +281,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gameshell-${{ github.run_id }}-${{ github.run_attempt }}-diagnostics
-          path: evidence/
+          path: |
+            diagnostics/
+            evidence/
           if-no-files-found: ignore
           retention-days: 7
 

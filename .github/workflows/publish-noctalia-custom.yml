@@ -46,7 +46,7 @@ jobs:
           set -euo pipefail
 
           pacman -Syu --noconfirm --needed \
-            base-devel git namcap python \
+            base-devel git namcap python pax-utils zstd \
             meson ninja pkgconf \
             wayland wayland-protocols \
             libglvnd freetype2 fontconfig noto-fonts \
@@ -115,21 +115,7 @@ jobs:
           useradd -m builduser
 
           mkdir -p build/noctalia-custom
-          chown -R builduser:builduser source build
-
-      - name: Check formatting
-        run: |
-          set -euo pipefail
-
-          su builduser -c "
-            cd '$GITHUB_WORKSPACE/source/noctalia'
-
-            mapfile -d '' files < <(
-              find src lib \( -name '*.cpp' -o -name '*.h' \) -print0
-            )
-
-            clang-format --dry-run -Werror \"\${files[@]}\"
-          "
+          python3 scripts/package-pipeline/validate_noctalia_candidate.py guard builduser
 
       - name: Generate package source
         run: |
@@ -181,47 +167,32 @@ jobs:
 
           echo "SOURCE_SHA256=${source_sha256}" >> "$GITHUB_ENV"
 
-          chown -R builduser:builduser build/noctalia-custom
+          python3 scripts/package-pipeline/validate_noctalia_candidate.py snapshot noctalia-custom \
+            build/noctalia-custom "$SOURCE_SHA"
+
+          chown -R builduser:builduser \
+            source/noctalia build/noctalia-custom
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+
+          su builduser -c "
+            cd '$GITHUB_WORKSPACE/source/noctalia'
+
+            mapfile -d '' files < <(
+              find src lib \( -name '*.cpp' -o -name '*.h' \) -print0
+            )
+
+            clang-format --dry-run -Werror \"\${files[@]}\"
+          "
 
       - name: Preflight package metadata
         run: |
           set -euo pipefail
 
-          pkgbuild="$GITHUB_WORKSPACE/build/noctalia-custom/PKGBUILD"
-
-          # Catch shell/PKGBUILD syntax damage before compiling anything.
-          bash -n "$pkgbuild"
-
-          # Ensure makepkg can parse the rendered metadata.
-          su builduser -c "
-            cd '$GITHUB_WORKSPACE/build/noctalia-custom'
-            makepkg --printsrcinfo > .SRCINFO
-          "
-
-          cp \
-            build/noctalia-custom/.SRCINFO \
-            evidence/rendered-SRCINFO
-
-          # Verify every declared runtime/build dependency is actually
-          # present in the CI image before makepkg spends time compiling.
-          mapfile -t declared_deps < <(
-            bash -c '
-              source "$1"
-              printf "%s\n" \
-                "${depends[@]}" \
-                "${makedepends[@]}"
-            ' _ "$pkgbuild"
-          )
-
-          missing="$(
-            pacman -T "${declared_deps[@]}" || true
-          )"
-
-          if [[ -n "$missing" ]]; then
-            echo "CI image is missing declared PKGBUILD dependencies:" >&2
-            printf '%s\n' "$missing" >&2
-            exit 1
-          fi
+          python3 scripts/package-pipeline/validate_noctalia_candidate.py preflight \
+            build/noctalia-custom
 
       - name: Build Pacman package
         run: |
@@ -236,118 +207,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p candidate diagnostics/package-root
-
-          pkg="$(
-            find build/noctalia-custom \
-              -maxdepth 1 \
-              -type f \
-              -name 'noctalia-custom-*.pkg.tar.zst' \
-              -print -quit
-          )"
-
-          test -n "$pkg"
-
-          package_file="$(basename "$pkg")"
-          cp "$pkg" candidate/
-
-          pacman -Qip "$pkg" \
-            | tee evidence/package-info.txt
-
-          pacman -Qlp "$pkg" \
-            > evidence/pacman-package-files.txt
-
-          bsdtar -tf "$pkg" \
-            | sed 's#^\./##' \
-            | tee evidence/package-files.txt
-
-          bsdtar -xOf "$pkg" .PKGINFO \
-            > evidence/PKGINFO
-
-          if ! grep -Fxq \
-            'license = MIT AND Apache-2.0' \
-            evidence/PKGINFO
-          then
-            echo "Package license metadata is incomplete or unexpected" >&2
-            cat evidence/PKGINFO >&2
-            exit 1
-          fi
-
-          required_files=(
-            usr/bin/noctalia
-            usr/share/licenses/noctalia-custom/LICENSE
-            usr/share/licenses/noctalia-custom/fzy-LICENSE
-            usr/share/licenses/noctalia-custom/Luau-LICENSE
-            usr/share/licenses/noctalia-custom/Lua-LICENSE
-            usr/share/licenses/noctalia-custom/Material-Color-Utilities-LICENSE
-            usr/share/licenses/noctalia-custom/Wuffs-LICENSE-APACHE
-            usr/share/licenses/noctalia-custom/Wuffs-LICENSE-MIT
-            usr/share/licenses/noctalia-custom/Tabler-Icons-LICENSE
-            usr/share/doc/noctalia-custom/CREDITS.md
-          )
-
-          for required in "${required_files[@]}"; do
-            if ! grep -Fxq "$required" evidence/package-files.txt; then
-              echo "Required package file missing: $required" >&2
-              exit 1
-            fi
-          done
-
-          bsdtar -xf "$pkg" \
-            -C diagnostics/package-root
-
-          file diagnostics/package-root/usr/bin/noctalia \
-            > evidence/noctalia-file.txt
-
-          if grep -q 'ELF' evidence/noctalia-file.txt; then
-            ldd diagnostics/package-root/usr/bin/noctalia \
-              > evidence/ldd.txt
-
-            if grep -q 'not found' evidence/ldd.txt; then
-              echo "Unresolved runtime linkage detected" >&2
-              cat evidence/ldd.txt >&2
-              exit 1
-            fi
-          fi
-
-          notice_pairs=(
-            "LICENSE|usr/share/licenses/noctalia-custom/LICENSE"
-            "third_party/fzy/LICENSE|usr/share/licenses/noctalia-custom/fzy-LICENSE"
-            "third_party/luau/LICENSE.txt|usr/share/licenses/noctalia-custom/Luau-LICENSE"
-            "third_party/luau/lua_LICENSE.txt|usr/share/licenses/noctalia-custom/Lua-LICENSE"
-            "third_party/material_color_utilities/LICENSE|usr/share/licenses/noctalia-custom/Material-Color-Utilities-LICENSE"
-            "lib/third_party/wuffs/LICENSE-APACHE|usr/share/licenses/noctalia-custom/Wuffs-LICENSE-APACHE"
-            "lib/third_party/wuffs/LICENSE-MIT|usr/share/licenses/noctalia-custom/Wuffs-LICENSE-MIT"
-            "lib/assets/fonts/tabler-icons-license.txt|usr/share/licenses/noctalia-custom/Tabler-Icons-LICENSE"
-            "CREDITS.md|usr/share/doc/noctalia-custom/CREDITS.md"
-          )
-
-          for pair in "${notice_pairs[@]}"; do
-            IFS='|' read -r source_notice packaged_notice <<< "$pair"
-
-            cmp \
-              "source/noctalia/$source_notice" \
-              "diagnostics/package-root/$packaged_notice"
-          done
-
-          python3 scripts/package-pipeline/validate_noctalia_namcap.py --allow-pam-helper \
-            --run build/noctalia-custom/PKGBUILD "$pkg" \
-            evidence/namcap-PKGBUILD.txt evidence/namcap-package.txt
-
-          package_sha256="$(
-            sha256sum "$pkg" \
-              | awk '{print $1}'
-          )"
-
-          printf '%s  %s\n' \
-            "$package_sha256" \
-            "$package_file" \
-            > evidence/package-SHA256SUMS
-
-          {
-            echo "PACKAGE_FILE=$package_file"
-            echo "PACKAGE_SHA256=$package_sha256"
-          } >> "$GITHUB_ENV"
+          python3 scripts/package-pipeline/validate_noctalia_candidate.py validate \
+            noctalia-custom build/noctalia-custom "$PKGVER"
 
       - name: Build, test, and lint source
         run: |
