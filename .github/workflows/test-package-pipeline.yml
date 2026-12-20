@@ -482,4 +482,10 @@ jobs:
         run: |
           set -euo pipefail
           actionlint -version
-          actionlint -color .github/workflows/publish-noctalia-custom.yml .github/workflows/review-package-candidate-approval.yml
+          # Actionlint 1.7.12 lacks documented concurrency.queue support.
+          # https://github.com/rhysd/actionlint/issues/657
+          # Preserve queue:max and its existing native policy regressions.
+          actionlint -color \
+            -ignore '^unexpected key "queue" for "concurrency" section[.] expected one of "cancel-in-progress", "group"$' \
+            .github/workflows/publish-noctalia-custom.yml \
+            .github/workflows/review-package-candidate-approval.yml
