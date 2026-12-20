@@ -1,6 +1,6 @@
 pkgname=gameshell
 pkgver=@PKGVER@
-pkgrel=1
+pkgrel=2
 pkgdesc='A game to teach the Unix shell'
 arch=('any')
 url='https://github.com/phyver/GameShell'
