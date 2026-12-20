@@ -112,10 +112,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          useradd -m builduser
-
           mkdir -p build/noctalia-custom
-          python3 scripts/package-pipeline/validate_noctalia_candidate.py guard builduser
+          python3 -I scripts/package-pipeline/validate_noctalia_candidate.py prepare
 
       - name: Generate package source
         run: |

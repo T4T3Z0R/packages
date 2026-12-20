@@ -181,8 +181,7 @@ jobs:
             "$SOURCE_SHA" \
             > build/gameshell/GameShell-source.tar.gz
 
-          useradd -m builduser
-          python3 -I scripts/package-pipeline/validate_noctalia_candidate.py guard builduser
+          python3 -I scripts/package-pipeline/validate_noctalia_candidate.py prepare
           chown -R builduser:builduser source/GameShell
           install -d -m700 -o builduser -g builduser build/gameshell-archive
           runuser -u builduser -- bash -euc '

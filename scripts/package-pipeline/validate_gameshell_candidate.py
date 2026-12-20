@@ -103,7 +103,6 @@ def validate(build, filename, source):
     copy_as("builduser", build / filename, candidate, PACKAGE_LIMIT)
     candidate.chmod(0o444)
     before = digest(candidate)
-    run(["useradd", "-m", "inspectuser"])
     guard("inspectuser")
     account = pwd.getpwnam("inspectuser")
     with tempfile.TemporaryDirectory(prefix="gameshell-inspection-", dir="/tmp") as directory:

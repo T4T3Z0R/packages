@@ -267,6 +267,48 @@ class InspectionEvidenceTests(unittest.TestCase):
                     path.unlink()
 
 
+class AccountBoundaryTests(unittest.TestCase):
+    def test_prepare_creates_both_accounts_before_checking_access(self):
+        events = []
+        with (
+            patch.object(validation.os, "geteuid", return_value=0),
+            patch.object(validation, "run", side_effect=lambda args: events.append(args)),
+            patch.object(validation, "guard", side_effect=lambda user: events.append(user)),
+        ):
+            validation.prepare()
+        self.assertEqual(events, [
+            ["groupadd", "-g", "20001", "builduser"],
+            ["useradd", "-m", "-u", "20001", "-g", "20001", "builduser"],
+            ["groupadd", "-g", "20002", "inspectuser"],
+            ["useradd", "-m", "-u", "20002", "-g", "20002", "inspectuser"],
+            "builduser", "inspectuser",
+        ])
+
+    @unittest.skipUnless(os.environ.get("GAMESHELL_NATIVE_ISOLATION") == "1",
+                         "requires explicitly enabled native account fixture")
+    def test_native_accounts_guard_workspace_and_reject_writable_fixture(self):
+        # Use the actual hosted checkout, not a mock of runuser or test -w.
+        validation.prepare()
+        for user, number in (("builduser", 20001), ("inspectuser", 20002)):
+            account = validation.pwd.getpwnam(user)
+            self.assertEqual((account.pw_uid, account.pw_gid), (number, number))
+            validation.as_user(user, "test", "-r", Path(validation.__file__))
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            parent.chmod(0o755)
+            workspace = parent / "workspace"
+            workspace.mkdir(mode=0o755)
+            os.chown(workspace, 20002, 20002)
+            with (
+                patch.object(validation, "ROOT", workspace),
+                patch.object(validation, "INPUTS", workspace / "validation-input"),
+                patch.object(validation, "EVIDENCE", workspace / "evidence"),
+            ):
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    validation.guard("inspectuser")
+                self.assertEqual(caught.exception.cmd[-1], str(workspace))
+
+
 class GameShellBoundaryTests(unittest.TestCase):
     def test_smoke_passes_only_exact_candidate_bytes(self):
         with tempfile.TemporaryDirectory() as directory:

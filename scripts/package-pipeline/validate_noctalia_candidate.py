@@ -110,6 +110,19 @@ def root_directory(path):
         raise ValueError(f"Untrusted directory: {path}")
 
 
+def prepare():
+    """Create separate identities before any untrusted source execution."""
+    if os.geteuid() != 0:
+        raise ValueError("Trusted validation setup requires root")
+    # Avoid the low UIDs/GIDs used by the runner on bind-mounted paths.
+    # Occupied account names or IDs fail closed; never reuse an account.
+    for user, number in (("builduser", "20001"), ("inspectuser", "20002")):
+        run(["groupadd", "-g", number, user])
+        run(["useradd", "-m", "-u", number, "-g", number, user])
+    for user in ("builduser", "inspectuser"):
+        guard(user)
+
+
 def guard(user):
     if os.geteuid() != 0:
         raise ValueError("Trusted validation setup requires root")
@@ -122,7 +135,14 @@ def guard(user):
     ):
         root_directory(path)
 
+    account = pwd.getpwnam(user)
+    workspace = ROOT.stat()
+    print(f"Guard {user}: uid={account.pw_uid} gid={account.pw_gid}; "
+          f"workspace uid={workspace.st_uid} gid={workspace.st_gid} "
+          f"mode={stat.S_IMODE(workspace.st_mode):04o}", flush=True)
+
     paths = [
+        ROOT.parent,
         ROOT,
         ROOT / ".git",
         ROOT / "scripts",
@@ -439,7 +459,6 @@ def validate(family, build, version):
 
     before = digest()
 
-    run(["useradd", "-m", "inspectuser"])
     guard("inspectuser")
 
     account = pwd.getpwnam("inspectuser")
@@ -472,13 +491,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "mode",
-        choices=("guard", "snapshot", "preflight", "inspect", "validate"),
+        choices=("prepare", "guard", "snapshot", "preflight", "inspect", "validate"),
     )
-    parser.add_argument("args", nargs="+")
+    parser.add_argument("args", nargs="*")
     options = parser.parse_args()
     args = options.args
 
-    if options.mode == "guard":
+    if options.mode == "prepare":
+        if args:
+            parser.error("prepare takes no arguments")
+        prepare()
+
+    elif options.mode == "guard":
         guard(args[0])
 
     elif options.mode == "snapshot":

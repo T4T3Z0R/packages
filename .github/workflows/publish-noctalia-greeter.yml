@@ -183,8 +183,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          useradd -m builduser
-          python3 scripts/package-pipeline/validate_noctalia_candidate.py guard builduser
+          python3 -I scripts/package-pipeline/validate_noctalia_candidate.py prepare
 
           chown -R builduser:builduser \
             source/noctalia-greeter \

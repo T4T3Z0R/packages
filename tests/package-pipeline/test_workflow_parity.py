@@ -241,6 +241,8 @@ class WorkflowParityTests(unittest.TestCase):
                     inspection = "Inspect candidate package"
                     self.assertIn("validate_noctalia_candidate.py validate", current[inspection])
                     self.assertIn(family, current[inspection])
+                    setup = "Create build user" if family == "noctalia-custom" else "Build unsigned package"
+                    self.assertIn("validate_noctalia_candidate.py prepare", current[setup])
                     self.assertNotIn("ldd ", current[inspection])
                     self.assertNotIn("bsdtar -xf", current[inspection])
                     expected.add(inspection)
@@ -249,7 +251,7 @@ class WorkflowParityTests(unittest.TestCase):
                     self.assertIn("validate_gameshell_candidate.py validate", current[inspection])
                     self.assertIn('build/gameshell "$EXPECTED_PACKAGE" "$SOURCE_SHA"', current[inspection])
                     self.assertNotIn("pacman -U", current[inspection])
-                    self.assertIn("guard builduser", current["Generate package sources"])
+                    self.assertIn("validate_noctalia_candidate.py prepare", current["Generate package sources"])
                     self.assertIn("validation-input/PKGBUILD", current["Build unsigned package"])
                     self.assertIn("docker docker-buildx", current["Install validation dependencies"])
                     expected.add(inspection)
@@ -566,9 +568,8 @@ class WorkflowParityTests(unittest.TestCase):
             bin_dir = scratch / "bin"
             bin_dir.mkdir()
             commands = {
-                "useradd": 'test "$*" = "-m builduser" && touch "$GITHUB_WORKSPACE/build-user-created"\n',
-                "python3": 'if [ "$*" = "-I scripts/package-pipeline/validate_noctalia_candidate.py guard builduser" ]; then\n'
-                           '  test -f "$GITHUB_WORKSPACE/build-user-created"\n'
+                "python3": 'if [ "$*" = "-I scripts/package-pipeline/validate_noctalia_candidate.py prepare" ]; then\n'
+                           '  touch "$GITHUB_WORKSPACE/build-user-created"\n'
                            '  touch "$GITHUB_WORKSPACE/build-guard-checked"\n'
                            'else\n'
                            f'  exec "{sys.executable}" "$@"\n'
