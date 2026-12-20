@@ -5,6 +5,7 @@ from verify_validation_source import SOURCE_METADATA
 
 MODEL_PATH = "scripts/package-pipeline/validation_inputs.py"
 MANIFEST_PATH = "arch/packages/manifest.json"
+ISOLATION_INPUTS_VERSION = 1
 
 FIXED_SCRIPTS = (
     "verify_source_contract.py",
@@ -26,9 +27,13 @@ def manifest_inputs(package, config):
     return {key: config[key] for key in fields if key in config}
 
 
-def input_paths(package):
+def input_paths(package, *, include_isolation=True):
     """Use the recipe tree, workflow file and actual unsigned-job modules."""
     scripts = GENERATED_SCRIPTS if package in TEMPLATE_PACKAGES else FIXED_SCRIPTS
+    if include_isolation and package in TEMPLATE_PACKAGES:
+        scripts += ("validation_archive.py", "validate_noctalia_candidate.py")
+        if package == "gameshell":
+            scripts += ("validate_gameshell_candidate.py", "review_arch_image.py")
     return (
         f"arch/{package}/",
         f".github/workflows/{workflow_file(package)}",

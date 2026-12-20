@@ -51,7 +51,12 @@ def fingerprint(root, revision, package):
 
     if git(root, "ls-tree", revision, "--", MODEL_PATH):
         # Include modes as well as object IDs (e.g. file versus symlink).
-        paths = input_paths(package)
+        # Historical schema-3 revisions used the original input inventory.
+        # Read the marker as data; never execute a historical Git blob.
+        model = git(root, "show", f"{revision}:{MODEL_PATH}")
+        paths = input_paths(package, include_isolation=(
+            "ISOLATION_INPUTS_VERSION = 1" in model.splitlines()
+        ))
         entries = git(root, "ls-tree", revision, "--", *(path.rstrip("/") for path in paths))
         if len(entries.splitlines()) != len(paths):
             raise ValueError("Missing unsigned validation input")

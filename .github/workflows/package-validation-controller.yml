@@ -22,6 +22,10 @@ on:
       - 'scripts/package-pipeline/verify_validation_source.py'
       - 'scripts/package-pipeline/package_release_contract.py'
       - 'scripts/package-pipeline/validate_noctalia_namcap.py'
+      - 'scripts/package-pipeline/validation_archive.py'
+      - 'scripts/package-pipeline/validate_noctalia_candidate.py'
+      - 'scripts/package-pipeline/validate_gameshell_candidate.py'
+      - 'scripts/package-pipeline/review_arch_image.py'
 
 permissions:
   contents: read

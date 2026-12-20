@@ -76,6 +76,10 @@ class SelectionTests(unittest.TestCase):
             ("mate_source.py", set(selector.SUPPORTED) - selector.TEMPLATE_PACKAGES),
             ("validate_noctalia_namcap.py", selector.TEMPLATE_PACKAGES),
             ("validation_inputs.py", set(selector.SUPPORTED)),
+            ("validation_archive.py", selector.TEMPLATE_PACKAGES),
+            ("validate_noctalia_candidate.py", selector.TEMPLATE_PACKAGES),
+            ("validate_gameshell_candidate.py", {"gameshell"}),
+            ("review_arch_image.py", {"gameshell"}),
         ):
             with self.subTest(script=filename):
                 self.assertEqual(

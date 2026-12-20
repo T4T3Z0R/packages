@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
 from package_fingerprint import fingerprint
 from select_package_validation import select_revisions
-from validation_inputs import input_paths
+from validation_inputs import input_paths, manifest_inputs, MODEL_PATH
 
 
 class FingerprintTests(unittest.TestCase):
@@ -194,6 +194,64 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(fingerprint(self.root, self.legacy, "ghostty"), hashlib.sha256(old_bytes).hexdigest())
         self.assertNotEqual(fingerprint(self.root, self.legacy, "ghostty"), fingerprint(self.root, self.base, "ghostty"))
         self.assertEqual(select_revisions(self.root, self.legacy, self.base), ["ghostty"])
+
+    def test_isolation_inputs_preserve_history_and_bind_exact_consumers(self):
+        names = ("gameshell", "noctalia-custom", "noctalia-greeter-t4t3z0r")
+        manifest = json.loads((ROOT / "arch/packages/manifest.json").read_text())
+        configs = {name: manifest["packages"][name] for name in names}
+        configs["ghostty"] = self.config
+        self.manifest_path.write_text(json.dumps({"packages": configs}))
+        for name in names:
+            paths = input_paths(name, include_isolation=False)
+            recipe = self.root / configs[name]["recipe"]
+            recipe.parent.mkdir(parents=True, exist_ok=True)
+            recipe.write_text("pkgrel=1\n")
+            for relative in paths[1:]:
+                path = self.root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"# historical {relative}\n")
+        historical = self.commit("original generated schema 3")
+        previous = {}
+        for name in names:
+            entries = self.git("ls-tree", historical, "--", *(
+                path.rstrip("/") for path in input_paths(name, include_isolation=False)
+            ))
+            old = {"schema": 3, "package": name,
+                   "manifest": manifest_inputs(name, configs[name]), "inputs": entries}
+            expected = hashlib.sha256(json.dumps(old, sort_keys=True,
+                                       separators=(",", ":")).encode()).hexdigest()
+            previous[name] = expected
+            self.assertEqual(fingerprint(self.root, historical, name), expected)
+        (self.root / MODEL_PATH).write_bytes((ROOT / MODEL_PATH).read_bytes())
+        for name in names:
+            for relative in input_paths(name)[3:]:
+                path = self.root / relative
+                if not path.exists():
+                    path.write_text(f"# {relative}\n")
+        baseline = self.commit("isolation input model")
+        for name in names:
+            self.assertEqual(fingerprint(self.root, historical, name), previous[name])
+            self.assertNotEqual(fingerprint(self.root, baseline, name), previous[name])
+        for script, consumers in (
+            ("validation_archive.py", set(names)),
+            ("validate_noctalia_candidate.py", set(names)),
+            ("validate_gameshell_candidate.py", {"gameshell"}),
+            ("review_arch_image.py", {"gameshell"}),
+        ):
+            path = self.pipeline_path.with_name(script)
+            path.write_text(path.read_text() + "# changed\n")
+            revision = self.commit(script)
+            affected = set(select_revisions(self.root, baseline, revision))
+            self.assertEqual(affected, consumers)
+            for name in configs:
+                self.assertEqual(fingerprint(self.root, baseline, name) !=
+                                 fingerprint(self.root, revision, name), name in consumers)
+            baseline = revision
+        self.pipeline_path.with_name("validation_archive.py").unlink()
+        missing = self.commit("missing archive helper")
+        for name in names:
+            with self.assertRaisesRegex(ValueError, "Missing unsigned validation input"):
+                fingerprint(self.root, missing, name)
 
     def test_native_parity_scopes_byte_checks_and_keeps_full_dispatch(self):
         manifest = json.loads((ROOT / "arch/packages/manifest.json").read_text())
