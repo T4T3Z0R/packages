@@ -1,7 +1,7 @@
 """Version 3 unsigned validation inputs shared by selection and fingerprints."""
 
 from package_release_contract import TEMPLATE_PACKAGES, workflow_file
-from verify_validation_source import SOURCE_METADATA
+from verify_validation_source import metadata_fields
 
 MODEL_PATH = "scripts/package-pipeline/validation_inputs.py"
 MANIFEST_PATH = "arch/packages/manifest.json"
@@ -23,7 +23,7 @@ def manifest_inputs(package, config):
     fields = ("status", "auto_publish", "recipe", "source_ref", "release_policy")
     if package not in TEMPLATE_PACKAGES:
         fields += ("upstream",)
-    fields += SOURCE_METADATA.get(package, ())
+    fields += metadata_fields(package)
     return {key: config[key] for key in fields if key in config}
 
 

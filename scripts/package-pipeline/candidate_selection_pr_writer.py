@@ -17,7 +17,10 @@ from resolve_candidate import (
 from select_package_validation import TEMPLATE_PACKAGES
 from fixed_recipe_selection import FIXED_PACKAGES, render_recipe
 from resolve_candidate import compare_versions
-from verify_validation_source import GREETER, TAG_FIELDS, selection
+from verify_validation_source import (
+    GREETER, NOCTALIA, TAG_FIELDS, metadata_fields, noctalia_version,
+    selection, validate_noctalia_transition,
+)
 
 
 def require(condition, message):
@@ -157,6 +160,18 @@ def render(
             f'- Source commit: `{proposed["source_commit"]}`',
         ]
 
+    if package == NOCTALIA:
+        proposed.update({field: decision.get(field) for field in metadata_fields(package)})
+        selection(changed, package, candidate)
+        validate_noctalia_transition(config, proposed)
+        require(compare(noctalia_version(config), noctalia_version(proposed)) == -1,
+                "Noctalia package version does not increase")
+        source_details = [
+            f'- Upstream version: `{proposed["version_base"]}`',
+            f'- Upstream base commit: `{proposed["version_base_commit"]}`',
+            f'- Package version: `{noctalia_version(proposed)}`',
+        ]
+
     text = json.dumps(changed, indent=2) + "\n"
 
     body = "\n".join((
@@ -174,7 +189,7 @@ def render(
         "## Safety",
         "",
         (
-            "- Only the manifest source selection changes."
+            "- Only the manifest source selection and its reviewed metadata change."
             if generated else
             "- Coordinated manifest and fixed recipe update."
         ),

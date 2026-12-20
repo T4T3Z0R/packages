@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
 from candidate_selection_pr_writer import render
+from verify_validation_source import next_noctalia_sequence, noctalia_version
 
 MANIFEST = json.loads(
     (ROOT / "arch/packages/manifest.json").read_text()
@@ -18,7 +19,13 @@ ORIGINAL = json.dumps(MANIFEST, indent=2) + "\n"
 def fixture(package, candidate):
     selected = MANIFEST["packages"][package]["source_ref"]
     number = 42
+    config = MANIFEST["packages"][package]
+    version_metadata = ({"version_base": config["version_base"],
+                         "version_base_commit": config["version_base_commit"],
+                         "version_sequence": next_noctalia_sequence(config)}
+                        if package == "noctalia-custom" else {})
     return {
+        **version_metadata,
         "status": "template_pr_ready",
         "package": package,
         "selected": selected,
@@ -49,7 +56,7 @@ class SourceSelectionWriterTests(unittest.TestCase):
                 plan = fixture(package, candidate)
                 if package == "noctalia-greeter-t4t3z0r":
                     plan.update(source_tag_object="7" * 40, source_commit="8" * 40)
-                updated, body = render(ORIGINAL, plan)
+                updated, body = render(ORIGINAL, plan, compare=lambda old, new: -1)
 
                 expected = copy.deepcopy(MANIFEST)
                 expected["packages"][package]["source_ref"] = candidate
@@ -60,10 +67,26 @@ class SourceSelectionWriterTests(unittest.TestCase):
                     self.assertIn("8" * 40, body)
                     with self.assertRaises(ValueError):
                         render(ORIGINAL, plan | {"source_tag_object": None})
+                if package == "noctalia-custom":
+                    expected["packages"][package]["version_sequence"] = plan["version_sequence"]
+                    self.assertIn(noctalia_version(expected["packages"][package]), body)
                 self.assertEqual(json.loads(updated), expected)
                 self.assertIn(plan["pr_marker"], body)
                 self.assertIn("After human review, use **Create a merge commit**", body)
                 self.assertIn("No signing or publication", body)
+
+    def test_noctalia_render_requires_metadata_and_monotonic_native_comparison(self):
+        plan = fixture("noctalia-custom", "0" * 40)
+        higher = str(int(plan["version_base"].split(".")[0]) + 1) + ".0.0"
+        plan.update(version_base=higher, version_base_commit="e" * 40)
+        updated, _ = render(ORIGINAL, plan, compare=lambda old, new: -1)
+        self.assertEqual(json.loads(updated)["packages"]["noctalia-custom"]["version_base"], higher)
+        for mutation in ({"version_sequence": None}, {"version_sequence": plan["version_sequence"] + 1},
+                         {"version_base": "0.0.0"}, {"version_base_commit": None}):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                render(ORIGINAL, plan | mutation, compare=lambda old, new: -1)
+        with self.assertRaisesRegex(ValueError, "does not increase"):
+            render(ORIGINAL, plan, compare=lambda old, new: 0)
 
     def test_fixed_recipe_packages_rejected(self):
         for package in ("ghostty", "keepassxc", "syncthing", "wezterm"):

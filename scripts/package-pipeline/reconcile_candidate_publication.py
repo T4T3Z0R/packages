@@ -22,7 +22,7 @@ from merged_selection_validation import (
 )
 from package_release_contract import SUPPORTED
 from validation_ledger import classify as classify_run
-from verify_validation_source import SOURCE_METADATA
+from verify_validation_source import metadata_fields
 
 REPO = "T4T3Z0R/packages"
 OWNER = "T4T3Z0R"
@@ -124,7 +124,7 @@ def publication_evidence(
     """Find successful publication descended from the approved merge."""
 
     selected = manifest(root, selection)["packages"][package]
-    pinned = {field: selected[field] for field in SOURCE_METADATA.get(package, ()) if field in selected}
+    pinned = {field: selected[field] for field in metadata_fields(package) if field in selected}
     matches = []
 
     for run in validation_runs(api, REPO, package):

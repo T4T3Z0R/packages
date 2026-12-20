@@ -154,6 +154,7 @@ class PublicationTests(unittest.TestCase):
                         for tree in (before, after):
                             for field in SOURCE_METADATA[package]:
                                 del tree["packages"][package][field]
+                            tree["packages"][package].pop("version_sequence", None)
                     previous = "8" * 40
                     pr["merge_commit_sha"] = SELECTION
                     trees = {previous: before, SELECTION: after, REVISION: after}
@@ -310,6 +311,13 @@ class PublicationTests(unittest.TestCase):
         self.jobs = self.jobs_for(self.package)
         self.selection_config = self.config | {"source_tag_object": "1" * 40, "source_commit": "2" * 40}
         self.config = self.selection_config | {"source_commit": "3" * 40}
+        self.assertIsNone(self.check())
+
+    def test_publication_must_keep_approved_noctalia_version_sequence(self):
+        self.package = "noctalia-custom"
+        self.jobs = self.jobs_for(self.package)
+        self.selection_config = self.config | {"version_sequence": 100_000_000}
+        self.config = self.selection_config | {"version_sequence": 100_000_001}
         self.assertIsNone(self.check())
 
     def test_failed_run_not_accepted(self):

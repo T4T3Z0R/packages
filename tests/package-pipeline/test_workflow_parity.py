@@ -206,7 +206,7 @@ class WorkflowParityTests(unittest.TestCase):
                 {"Checkout package infrastructure", "Checkout Noctalia source",
                  "Resolve source metadata", "Generate package source", "Candidate summary",
                  "Install validation dependencies", "Create build user",
-                 "Preflight package metadata"},
+                 "Preflight package metadata", "Check formatting"},
                 set(), {diagnostics},
             ),
             "noctalia-greeter-t4t3z0r": (
@@ -515,13 +515,16 @@ class WorkflowParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             upstream = scratch / "source/noctalia"
-            base = fixture_repo(upstream)
+            wrong_base = fixture_repo(upstream)
             (upstream / "VERSION").write_text("5.6.0\n")
             git(upstream, "add", "VERSION")
-            git(upstream, "commit", "-qm", "Approved Noctalia")
+            git(upstream, "commit", "-qm", "Upstream Noctalia 5.6.0")
+            base = git(upstream, "rev-parse", "HEAD")
+            git(upstream, "commit", "--allow-empty", "-qm", "Approved Noctalia")
             source = git(upstream, "rev-parse", "HEAD")
             env = self.validation_checkout(scratch, "noctalia-custom", source_ref=source,
-                                           version_base_commit=base, version_base="5.6.0")
+                                           version_base_commit=base, version_base="5.6.0",
+                                           version_sequence=100_000_000)
             env["REQUESTED_SOURCE"] = source
             for tag in (None, "v999.1.1", "v991.2.3"):
                 if tag:
@@ -530,9 +533,12 @@ class WorkflowParityTests(unittest.TestCase):
                 result = run_validation_step(validation["Resolve source metadata"], scratch, env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 metadata = dict(line.split("=", 1) for line in (scratch / "env").read_text().splitlines())
-                self.assertEqual(metadata["PKGVER"], f"5.6.0.custom.{source[:8]}")
+                self.assertEqual(metadata["PKGVER"], f"5.6.0.custom.100000000.g{source[:8]}")
                 result = run_validation_step(validation["Verify selected manifest source"], scratch, env | metadata)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                bad = run_validation_step(validation["Verify selected manifest source"], scratch,
+                                          env | metadata | {"BASE_SHA": wrong_base})
+                self.assertNotEqual(bad.returncode, 0)
             manifest_path = scratch / "arch/packages/manifest.json"
             manifest = json.loads(manifest_path.read_text())
             manifest["packages"]["noctalia-custom"]["version_base"] = "5.6.0\nPKGVER=unsafe"
@@ -717,6 +723,23 @@ class WorkflowParityTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("-f publish=true", path.read_text())
 
+
+    def test_noctalia_source_validation_contract(self):
+        workflow = (WORKFLOWS / "publish-noctalia-custom.yml").read_text()
+        validation = steps(job(workflow, "validate"))
+        install = validation["Install validation dependencies"]
+        for tool in ("clang-format", "clang-tidy"):
+            self.assertIn(tool + " --version | grep -E 'version 23[.]'", install)
+        self.assertIn("pacman -Q", install)
+        fmt = validation["Check formatting"]
+        self.assertIn("find src lib tests -type f", fmt)
+        self.assertIn("clang-format --dry-run -Werror", fmt)
+        self.assertIn("su builduser -c", fmt)
+        self.assertIn("set -euo pipefail", fmt)
+        self.assertIn("makepkg --noconfirm --clean --cleanbuild", validation["Build Pacman package"])
+        self.assertIn("validate_noctalia_candidate.py validate", validation["Inspect candidate package"])
+        for command in ("just build", "just test debug --print-errorlogs", "just lint"):
+            self.assertIn(command, validation["Build, test, and lint source"])
 
     def test_noctalia_source_ref_shell_safety(self):
         source = (

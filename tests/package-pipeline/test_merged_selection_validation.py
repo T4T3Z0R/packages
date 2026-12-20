@@ -36,6 +36,8 @@ def fixture(package="noctalia-custom", old="c" * 40, new="d" * 40):
     old_manifest = {"schema_version": 1, "packages": {package: old_config}}
     new_manifest = copy.deepcopy(old_manifest)
     new_manifest["packages"][package]["source_ref"] = new
+    if package == "noctalia-custom":
+        new_manifest["packages"][package]["version_sequence"] = 100_000_000
     if package == "noctalia-greeter-t4t3z0r":
         new_manifest["packages"][package].update(source_tag_object="6" * 40, source_commit="7" * 40)
 
@@ -80,6 +82,7 @@ class MergedSelectionTests(unittest.TestCase):
                 for tree in legacy[1:3]:
                     for field in SOURCE_METADATA[package]:
                         del tree["packages"][package][field]
+                    tree["packages"][package].pop("version_sequence", None)
 
                 with self.assertRaisesRegex(ValueError, "invalid"):
                     plan(*legacy)
@@ -114,11 +117,12 @@ class MergedSelectionTests(unittest.TestCase):
                 before = json.loads(ORIGINAL)
                 previous = before["packages"][package]["source_ref"]
                 candidate = "d" * 40
-                draft, _ = render(ORIGINAL, draft_fixture(package, candidate))
+                draft, _ = render(ORIGINAL, draft_fixture(package, candidate), compare=lambda old, new: -1)
                 args = fixture(package, previous, candidate)
                 args[1:3] = [before, json.loads(draft)]
                 args[2]["packages"][package].update(
-                    version_base="2.0.0", version_base_commit="e" * 40)
+                    version_base=str(int(before["packages"][package]["version_base"].split(".")[0])+1)+".0.0",
+                    version_base_commit="e" * 40)
                 approval = plan(*args)
                 guarded = request(approval, args[2], {"arch/packages/manifest.json"}, "needs_validation")
                 self.assertEqual(guarded["request"]["inputs"]["source_ref"], candidate)
@@ -129,6 +133,28 @@ class MergedSelectionTests(unittest.TestCase):
                     plan(*args)
                 with self.assertRaisesRegex(ValueError, "invalid version_base"):
                     request(approval, args[2], {"arch/packages/manifest.json"}, "needs_validation")
+
+    def test_noctalia_merge_requires_next_sequence_and_no_backward_base(self):
+        for mutation in ({"version_sequence": 100_000_001}, {"version_sequence": None},
+                         {"version_base": "1.2.2"}, {"version_base_commit": "e" * 40}):
+            args = fixture()
+            args[2]["packages"]["noctalia-custom"].update(mutation)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                plan(*args)
+        args = fixture()
+        del args[2]["packages"]["noctalia-custom"]["version_sequence"]
+        with self.assertRaisesRegex(ValueError, "version_sequence"):
+            plan(*args)
+        self.assertEqual(plan(*args, reconciling=True)["decision"], "reconcile_selection")
+        args[1]["packages"]["noctalia-custom"]["version_sequence"] = 100_000_000
+        with self.assertRaisesRegex(ValueError, "version_sequence"):
+            plan(*args, reconciling=True)
+        args[2]["packages"]["noctalia-custom"]["version_sequence"] = 100_000_001
+        self.assertEqual(plan(*args)["decision"], "review_validation")
+        after = copy.deepcopy(args[1])
+        after["packages"]["noctalia-custom"]["version_sequence"] += 1
+        with self.assertRaisesRegex(ValueError, "new source"):
+            changed_source(args[1], after)
 
     def test_eight_packages_use_only_unsigned_dispatch_inputs(self):
         for package, old, new, expected_workflow, inputs in (

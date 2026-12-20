@@ -59,6 +59,9 @@ jobs:
             md4c tomlplusplus libical \
             nlohmann-json stb \
             jemalloc just clang
+          pacman -Q
+          clang-format --version | grep -E 'version 23[.]'
+          clang-tidy --version | grep -E 'version 23[.]'
 
       - name: Checkout package infrastructure
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -105,6 +108,7 @@ jobs:
           set -euo pipefail
           test "$(git -C source/noctalia rev-parse HEAD)" = "$SOURCE_SHA"
           git -C source/noctalia merge-base --is-ancestor "$BASE_SHA" "$SOURCE_SHA"
+          test "$(git -C source/noctalia show "${BASE_SHA}:VERSION")" = "$BASE_VERSION"
           test "$(git -C source/noctalia show "${SOURCE_SHA}:VERSION")" = "$BASE_VERSION"
           printf 'selected_source=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
@@ -176,13 +180,10 @@ jobs:
           set -euo pipefail
 
           su builduser -c "
+            set -euo pipefail
             cd '$GITHUB_WORKSPACE/source/noctalia'
-
-            mapfile -d '' files < <(
-              find src lib \( -name '*.cpp' -o -name '*.h' \) -print0
-            )
-
-            clang-format --dry-run -Werror \"\${files[@]}\"
+            find src lib tests -type f \( -name '*.cpp' -o -name '*.h' \) -print0 |
+              xargs -0 -r clang-format --dry-run -Werror
           "
 
       - name: Preflight package metadata

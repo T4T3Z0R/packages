@@ -6,7 +6,7 @@ from pathlib import Path
 
 import xfce_source
 import mate_source
-from verify_validation_source import GREETER, GREETER_TAG, SOURCE_METADATA, validate_metadata
+from verify_validation_source import GREETER, GREETER_TAG, metadata_fields, validate_metadata
 
 ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = ROOT / "arch/packages/manifest.json"
@@ -52,7 +52,7 @@ def validate():
         if (
             type(config) is not dict
             or not REQUIRED_FIELDS <= set(config)
-            or set(config) - REQUIRED_FIELDS - {"tracking_ref"} - set(SOURCE_METADATA.get(name, ()))
+            or set(config) - REQUIRED_FIELDS - {"tracking_ref"} - set(metadata_fields(name))
         ):
             raise ValueError(f"{name}: unexpected or missing fields")
 

@@ -597,13 +597,10 @@ class SigningTests(SigningFixture):
 
 @unittest.skipUnless(shutil.which("vercmp"), "requires native Arch vercmp")
 class NativeVersionTests(ScratchTests):
-    def test_native_noctalia_version_matches_current_publication(self):
-        name = "noctalia-custom"
-        manifest = json.loads((ROOT / "arch/packages/manifest.json").read_text())
-        template = (ROOT / "arch/noctalia-custom/PKGBUILD.in").read_text()
-        pkgrel = next(line.removeprefix("pkgrel=") for line in template.splitlines()
-                      if line.startswith("pkgrel="))
-        version = recipe_version(template, noctalia_version(manifest["packages"][name]), pkgrel)
+    def test_native_noctalia_version_matches_historical_publication(self):
+        config = {"version_base": "5.6.0",
+                  "source_ref": "23080f658aa845feeda54cf72cb842700c8bad8e"}
+        version = recipe_version("pkgrel=2\n", noctalia_version(config), "2")
         published = "5.6.0.custom.23080f65-2"
         self.assertEqual(vercmp(version, published), 0)
         self.assertEqual(vercmp(version, "5.6.0.custom.0a0dd757-2"), 1)

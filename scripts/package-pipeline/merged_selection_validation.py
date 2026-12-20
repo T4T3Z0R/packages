@@ -12,7 +12,10 @@ from pathlib import Path
 
 from candidate_issue_state import classify
 from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
-from verify_validation_source import GREETER, SOURCE_METADATA, selection, validate_metadata
+from verify_validation_source import (
+    GREETER, NOCTALIA, SOURCE_METADATA, VERSION_SEQUENCE, metadata_fields,
+    noctalia_source_metadata, selection, validate_metadata, validate_noctalia_transition,
+)
 
 REPO = "T4T3Z0R/packages"
 OWNER = "T4T3Z0R"
@@ -268,7 +271,7 @@ def changed_source(before, after, *, reconciling=False):
                 and b.get("auto_publish") is False,
                 "Automatic publishing must remain disabled")
         fields = SOURCE_METADATA.get(package, ())
-        allowed = {"source_ref", *fields}
+        allowed = {"source_ref", *metadata_fields(package)}
         require({k: v for k, v in a.items() if k not in allowed} ==
                 {k: v for k, v in b.items() if k not in allowed},
                 "Other manifest fields changed")
@@ -282,10 +285,16 @@ def changed_source(before, after, *, reconciling=False):
         if package in TEMPLATE_PACKAGES and not legacy:
             selection(after, package, b["source_ref"])
         if a["source_ref"] == b["source_ref"]:
+            require(package != NOCTALIA or VERSION_SEQUENCE not in b,
+                    "Noctalia version sequence requires a new source")
             require(fields and not any(field in a for field in fields),
                     "Invalid source selection")
             metadata_added = True
             continue
+        if package == NOCTALIA and not (
+            reconciling and VERSION_SEQUENCE not in a and VERSION_SEQUENCE not in b
+        ):
+            validate_noctalia_transition(a, b)
         if package == GREETER and not legacy:
             require(a.get("source_tag_object") != b["source_tag_object"],
                     "Greeter release label changed without a new tag object")
@@ -495,6 +504,15 @@ def main():
         issue = cli_api(f"repos/{REPO}/issues/{number}")
         history = collection(cli_api, f"repos/{REPO}/issues/{number}/events")
         result = plan(event, original, selected, [full], issue, history)
+        if result.get("package") == NOCTALIA:
+            config = selected["packages"][NOCTALIA]
+            require(config.get("upstream") == "T4T3Z0R/noctalia", "Unexpected Noctalia repository")
+            # Re-resolve the exact source and base independently of the draft.
+            metadata = noctalia_source_metadata(
+                config["source_ref"], lambda url: cli_api(url.removeprefix("https://api.github.com/"))
+            )
+            require(all(config.get(key) == value for key, value in metadata.items()),
+                    "Noctalia merged source metadata differs from exact upstream base")
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

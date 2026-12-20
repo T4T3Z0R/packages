@@ -15,7 +15,10 @@ from github_validation_history import github_api
 from report_upstream import report
 from select_package_validation import TEMPLATE_PACKAGES
 from fixed_recipe_selection import FIXED_PACKAGES
-from verify_validation_source import GREETER
+from verify_validation_source import (
+    GREETER, NOCTALIA, VERSION_SEQUENCE, next_noctalia_sequence,
+    noctalia_source_metadata, validate_noctalia_transition,
+)
 
 REPOSITORY_ID = 1345506543
 MAX_PAGES = 100
@@ -243,6 +246,11 @@ def plan(event, live_issue, upstream, pulls, manifest, *, fetch=fetch_json):
     tag_identity = (
         greeter_tag_identity(config["upstream"], candidate, fetch) if package == GREETER else {}
     )
+    if package == NOCTALIA:
+        require(config.get("upstream") == "T4T3Z0R/noctalia", "Unexpected Noctalia repository")
+        tag_identity = noctalia_source_metadata(candidate, fetch)
+        tag_identity[VERSION_SEQUENCE] = next_noctalia_sequence(config)
+        validate_noctalia_transition(config, {**config, **tag_identity, "source_ref": candidate})
     return {
         **result,
         **tag_identity,

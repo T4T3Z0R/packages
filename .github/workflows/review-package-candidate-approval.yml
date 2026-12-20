@@ -303,11 +303,14 @@ jobs:
             <(printf '%s\n' "${paths[@]}" | LC_ALL=C sort) \
             <(git diff --name-only | LC_ALL=C sort)
 
-          # Greeter also replaces the annotated tag object and, when changed, its commit.
+          # Generated selections may also update their reviewed source metadata.
           manifest_diff="$(git diff --numstat -- arch/packages/manifest.json)"
           if [[ "$package" == noctalia-greeter-t4t3z0r ]]; then
             [[ "$manifest_diff" == "$(printf '2\t2\tarch/packages/manifest.json')" ||
                "$manifest_diff" == "$(printf '3\t3\tarch/packages/manifest.json')" ]]
+          elif [[ "$package" == noctalia-custom ]]; then
+            # Source + sequence, optionally new version and upstream base commit.
+            [[ "$manifest_diff" =~ ^[2-4]$'\t'[1-4]$'\t'arch/packages/manifest\.json$ ]]
           else
             test "$manifest_diff" = "$(printf '1\t1\tarch/packages/manifest.json')"
           fi
