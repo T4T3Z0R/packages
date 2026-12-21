@@ -248,6 +248,14 @@ class PublicationTests(unittest.TestCase):
 
         self.assertIsNone(self.check())
 
+    def test_independent_notification_failure_does_not_prevent_reconciliation(self):
+        self.run["conclusion"] = "failure"
+        self.jobs[1]["conclusion"] = "failure"
+        self.jobs[0]["steps"].append({"name": "Require exact unsigned candidate artifact identity", "conclusion": "success"})
+        self.assertEqual(self.check()["run_id"], 123)
+        self.jobs[2]["conclusion"] = "failure"
+        self.assertIsNone(self.check())
+
     def test_failed_publication_not_accepted(self):
         self.jobs[2]["conclusion"] = "failure"
 

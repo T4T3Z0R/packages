@@ -4,10 +4,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
+from dataclasses import replace
 from io import StringIO
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -17,7 +19,10 @@ import test_publication_preparation as preparation
 import test_validation_ledger as ledger
 import verify_source_contract
 from package_release_contract import CONTRACTS
-from publication_orchestration import attempt_commit, publication_receipt, publish, run_publisher
+from publication_orchestration import (
+    attempt_commit, publication_receipt, publish, publish_prepared, restoration_receipt,
+    restore_metadata, run_publisher,
+)
 from publication_admission import ApprovedSource
 from pathlib import Path
 from types import SimpleNamespace
@@ -184,6 +189,8 @@ class Service:
         record = self.add_asset(name, len(data), "sha256:" + preparation.sha(data),
                                 label="someone-else" if effect == "foreign" else label,
                                 data=data[::-1] if effect == "mismatch" else data)
+        if effect == "interrupted":
+            raise SystemExit("simulated runner loss after acceptance")
         if effect in {"lost", "foreign"}:
             raise TimeoutError()
         if effect == "malformed":
@@ -594,6 +601,10 @@ class OrchestrationTests(preparation.ScratchTests):
         self.assertIn("Recovery verified", result["notification"]["message"])
         self.assertEqual(self.service.attempted_commits[1], (SUCCESSOR, self.predecessor_files))
         self.assertEqual(self.service.files[RESTORED], self.predecessor_files)
+        self.assertEqual(json.loads(self.service.commits[RESTORED]["message"].split("\n\n", 1)[1]), {
+            "schema": "packages-restoration-v1", "source": BASE,
+            "metadata": {path: preparation.sha(data) for path, data in self.predecessor_files.items()},
+        })
         self.assertEqual(result["cleanup"], "verified")
         self.assertEqual(len(self.service.attempted_deletes), 2)
 
@@ -639,7 +650,151 @@ class OrchestrationTests(preparation.ScratchTests):
         self.assertEqual(result.requests["graphql_mutation_attempts"], 2)
 
 
+class UploadIntentTests(unittest.TestCase):
+    """Exercise real orchestration and HTTP request construction without Arch tools."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.service = Service()
+        path = Path(directory.name) / preparation.PKG
+        payload, sig = b"prepared package", b"prepared signature"
+        path.write_bytes(payload)
+        signature_path(path).write_bytes(sig)
+        candidate = Candidate("broot", "2-1", "x86_64", path, preparation.sha(payload), len(payload))
+        entry = preparation.entry("broot", "2-1", payload=payload, sig=sig)
+        old = dict.fromkeys(METADATA_PATHS, b"old metadata")
+        new = dict.fromkeys(METADATA_PATHS, b"new metadata")
+        self.service.add_revision(BASE, old)
+        self.service.add_asset("unrelated", 3, "sha256:" + "f" * 64, identity=999)
+        inventory = Inventory(RELEASE_ID, dict(map(parse_asset, self.service.assets.values())))
+        approved = ApprovedSource("broot", self.service.revision, self.service.revision,
+                                  7, 2, 9, "sha256:" + "b" * 64, 100, "2-1")
+        self.prepared = PreparedPublication(approved, inventory, {"broot": candidate},
+            MetadataRevision(BASE, (), "Seed metadata", tree_for(old)), old, new, {}, {"broot": entry})
+        self.log = StringIO()
+
+    def intents(self):
+        return [json.loads(line.split("=", 1)[1]) for line in self.log.getvalue().splitlines()
+                if line.startswith("publication_upload_intent=")]
+
+    def publish(self, attempt=2, *, stream=None):
+        # A fresh runner has no prior in-memory mutation or request-budget state.
+        with patch.dict(os.environ, GITHUB_TOKEN=TOKEN):
+            api = GitHub(opener=self.service.api_opener)
+        api.admit_capacity()
+        public = PublicMetadata(opener=self.service.public_opener, monotonic=self.service.clock.read,
+                                sleep=self.service.clock.advance)
+        result = PublicationResult()
+        prepared = replace(self.prepared, approved=replace(self.prepared.approved, run_attempt=attempt))
+        with redirect_stderr(self.log if stream is None else stream):
+            publish_prepared(api, public, prepared, result)
+        return result
+
+    def test_intent_is_visible_before_each_post_and_binds_exact_bytes(self):
+        original = self.service.upload
+        def inspect(request):
+            params = parse_qs(urlsplit(request.full_url).query)
+            intent = self.intents()[-1]
+            self.assertEqual(intent["label"], params["label"][0])
+            self.assertEqual(intent["name"], params["name"][0])
+            self.assertEqual(intent["occupied_asset_ids"], sorted(a["id"] for a in self.service.assets.values()))
+            self.assertEqual(intent["expected_head"], BASE)
+            self.assertEqual(intent["release_id"], RELEASE_ID)
+            self.assertEqual(intent["artifact_id"], 9)
+            self.assertEqual(intent["artifact_digest"], "sha256:" + "b" * 64)
+            self.assertEqual(intent["infrastructure_revision"], self.service.revision)
+            self.assertEqual((intent["run_id"], intent["run_attempt"]), (7, 2))
+            self.assertEqual(intent["schema"], "packages-upload-intent-v1")
+            self.assertRegex(intent["label"], r"^packages-r02-7-2-[0-9a-f]{32}$")
+            return original(request)
+        self.service.upload = inspect
+        result = self.publish()
+        self.assertEqual(result.outcome, "published")
+        self.assertEqual(len(self.intents()), 2)
+        self.assertEqual(len({i["label"] for i in self.intents()}), 2)
+        for intent in self.intents():
+            asset = self.service.assets[intent["name"]]
+            self.assertEqual(asset["digest"], "sha256:" + intent["sha256"])
+            self.assertEqual(asset["size"], intent["size"])
+            self.assertNotIn(asset["id"], intent["occupied_asset_ids"])
+        self.assertNotIn(TOKEN, self.log.getvalue())
+        self.assertFalse(self.service.attempted_deletes)
+
+    def test_interrupted_acceptance_blocks_retry_until_separate_cleanup(self):
+        self.service.upload_effects = ["interrupted"]
+        with self.assertRaises(SystemExit):
+            self.publish()
+        intent, = self.intents()
+        asset = self.service.assets[preparation.PKG]
+        self.assertEqual(asset["label"], intent["label"])
+        self.assertEqual(asset["digest"], "sha256:" + intent["sha256"])
+        self.assertEqual(asset["size"], intent["size"])
+        self.assertNotIn(asset["id"], intent["occupied_asset_ids"])
+        self.assertEqual(self.service.head, BASE)
+        self.assertEqual(self.publish(attempt=3).reason, "filename_collision")
+        self.assertEqual(len(self.intents()), 1)
+        self.assertEqual(len(self.service.attempted_uploads), 1)
+        self.assertFalse(self.service.attempted_deletes or self.service.attempted_commits)
+        # Model separate owner-authorized cleanup under a writer hold. No new
+        # production removal API is introduced, and the other asset survives.
+        del self.service.assets[preparation.PKG]
+        result = self.publish(attempt=4)
+        self.assertEqual(result.outcome, "published")
+        self.assertTrue(all(i["run_attempt"] == 4 for i in self.intents()[1:]))
+        self.assertIn("unrelated", self.service.assets)
+
+    def test_lost_response_and_foreign_same_name_are_not_confused(self):
+        self.service.upload_effects = ["lost", "foreign"]
+        result = self.publish()
+        self.assertEqual((result.reason, result.cleanup), ("upload_unresolved", "preserved"))
+        first, second = self.intents()
+        self.assertEqual(self.service.assets[first["name"]]["label"], first["label"])
+        foreign = self.service.assets[second["name"]]
+        self.assertEqual(foreign["digest"], "sha256:" + second["sha256"])
+        self.assertNotEqual(foreign["label"], second["label"])
+        self.assertEqual(self.service.head, BASE)
+        self.assertFalse(self.service.attempted_deletes or self.service.attempted_commits)
+
+    def test_evidence_flush_failure_stops_before_upload(self):
+        class BrokenLog(StringIO):
+            def flush(self):
+                raise OSError("simulated log failure")
+        result = self.publish(stream=BrokenLog())
+        self.assertEqual((result.reason, result.cleanup), ("upload_evidence_unavailable", "preserved"))
+        self.assertTrue(result.owner_attention)
+        self.assertFalse(self.service.attempted_uploads or self.service.attempted_deletes
+                         or self.service.attempted_commits)
+
+    def test_transport_rejects_unbound_or_malformed_labels_before_request(self):
+        self.service.api.admit_capacity()
+        for label in ("packages-r02-" + "f" * 32, "packages-r02-0-2-" + "f" * 32,
+                      "packages-r02-7-02-" + "f" * 32, "packages-r02-7-2-" + "f" * 31):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.service.api.upload_asset(RELEASE_ID, preparation.PKG, b"bytes", label=label)
+        self.assertFalse(self.service.attempted_uploads)
+
+
 class ExecutionTests(unittest.TestCase):
+    def test_restoration_receipt_requires_exact_admitted_source(self):
+        files = dict.fromkeys(METADATA_PATHS, b"old")
+        source = MetadataRevision(BASE, (), "Seed metadata", tree_for(files))
+        base = MetadataRevision(SUCCESSOR, (BASE,), "Superseded", tree_for(files))
+        expected = {"schema": "packages-restoration-v1", "source": BASE,
+                    "metadata": {path: preparation.sha(data) for path, data in files.items()}}
+        self.assertEqual(json.loads(restoration_receipt(source, files)), expected)
+        for candidate, payload, predecessor in (
+            (source, files | {next(iter(files)): b"changed"}, BASE),
+            (source, files, COMPETITOR), (base, files, SUCCESSOR),
+        ):
+            with self.subTest(candidate=candidate.oid, predecessor=predecessor):
+                result = PublicationResult(predecessor=predecessor)
+                api, public = Mock(), Mock()
+                self.assertFalse(restore_metadata(api, public, result, base, candidate, payload))
+                self.assertEqual(result.reason, "restoration_source_unverified")
+                self.assertTrue(result.owner_attention)
+                self.assertFalse(api.mock_calls or public.mock_calls)
+
     def test_publication_receipt_and_readback_survive_lost_response(self):
         approved = ApprovedSource("noctalia-greeter-t4t3z0r", "a" * 40, "v1.7.3",
                                   7, 2, 9, "sha256:" + "b" * 64, 100, "1.7.3-1",
@@ -885,6 +1040,10 @@ class OperatorRecoveryTests(preparation.ScratchTests):
         self.assertEqual(result["run_id"], admission.RUN_ID)
         self.assertEqual(result["run_attempt"], admission.ATTEMPT)
         self.assertEqual(self.service.attempted_commits, [(SUCCESSOR, self.exact)])
+        self.assertEqual(json.loads(self.service.commits[RESTORED]["message"].split("\n\n", 1)[1]), {
+            "schema": "packages-restoration-v1", "source": BASE,
+            "metadata": {path: preparation.sha(data) for path, data in self.exact.items()},
+        })
         self.assertEqual(result["requests"]["graphql_mutation_attempts"], 1)
         self.assertEqual(result["requests"]["rest_attempts"], 20)
         self.assertEqual(result["requests"]["recovery_rest_attempts"], 17)

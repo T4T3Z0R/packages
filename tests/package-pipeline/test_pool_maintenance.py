@@ -13,13 +13,13 @@ import test_publication_preparation as fixtures
 from package_release_contract import CONTRACTS
 from pool_maintenance import maintain_pool, run_maintenance
 from pool_maintenance_admission import JOB_ID, JOB_NAME, WORKFLOW
-from pool_maintenance_evidence import SUPPORT_ASSETS, transition
+from pool_maintenance_evidence import EvidenceBlocked, MetadataHistory, SUPPORT_ASSETS, transition
 from publication_preparation import metadata_bytes, signature_path
 from publisher_candidate import PreparationError
 from publisher_github import (
-    API, MAINTENANCE_REST_LIMIT, METADATA_REF, REPO_PATH, BudgetError, GitHub,
+    API, MAINTENANCE_REST_LIMIT, METADATA_PATHS, METADATA_REF, REPO_PATH, BudgetError, GitHub, PublisherAPIError,
 )
-from publisher_metadata import DATABASES, git_blob
+from publisher_metadata import DATABASES, MetadataRevision, git_blob
 from publisher_public import PublicDeliveryError, PublicMetadata
 from test_pool_retention import fixture_compare
 
@@ -89,6 +89,96 @@ class Service(orchestration.Service):
                 handle.headers.replace_header("X-RateLimit-Used", "998")
                 handle.headers.replace_header("X-RateLimit-Remaining", "4002")
         return handle
+
+
+def restoration_message(source, files):
+    # Use the real producer, not a duplicated receipt schema.
+    revision = MetadataRevision(source, (), PUBLISH, orchestration.tree_for(files))
+    return RESTORE + "\n\n" + orchestration.restoration_receipt(revision, files)
+
+
+class RestorationReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.service = Service()
+        self.service.api.admit_capacity()
+        self.files = dict.fromkeys(METADATA_PATHS, b"restored bytes")
+        self.service.add_revision(oid(1), dict.fromkeys(METADATA_PATHS, b"previous"), (), PUBLISH)
+        self.service.add_revision(oid(2), self.files, (oid(1),), PUBLISH)
+        for n in range(3, 14):
+            self.service.add_revision(oid(n), dict.fromkeys(METADATA_PATHS, str(n).encode()),
+                                      (oid(n - 1),), PUBLISH)
+        self.message = restoration_message(oid(2), self.files)
+        self.service.add_revision(oid(14), self.files, (oid(13),), self.message)
+        self.history = MetadataHistory(self.service.api, self.service.public, None, None)
+
+    def predecessor(self):
+        return self.history.predecessor(self.history.revision(oid(14)), self.files)
+
+    def test_distant_source_and_shared_comparison_budget(self):
+        previous, source = self.predecessor()
+        self.assertEqual((previous.oid, source), (oid(1), oid(2)))
+        self.assertEqual(set(self.history.revisions), {oid(n) for n in (1, 2, 13, 14)})
+        self.assertEqual(self.service.api.report()["rest_attempts"], 9)
+        # Explicit overlapping nominations reuse the independently verified
+        # receipt comparison, but still go through snapshot authentication.
+        with patch.object(self.history, "snapshot", return_value=("authenticated", None)) as snapshot:
+            for n in (1, 2, 9, 10, 11, 12, 13):
+                self.assertEqual(self.history.approved_history(oid(n), oid(14)), "authenticated")
+            self.assertEqual(snapshot.call_count, 7)
+        self.assertEqual(len(self.history.revisions), 8)
+        self.assertEqual(self.service.api.report()["rest_attempts"], 23)
+
+    def test_malformed_or_contradictory_receipts_fail_without_legacy_fallback(self):
+        body = json.loads(self.message.split("\n\n", 1)[1])
+        self.service.add_revision(oid(99), self.files, (), PUBLISH)
+        cases = [body | {"source": oid(n)} for n in (3, 13, 14, 99)]
+        cases += [body | {"metadata": {}}, body | {"schema": "unknown"},
+                  body | {"metadata": dict.fromkeys(METADATA_PATHS, "0" * 64)}]
+        messages = [RESTORE + "\n\n" + json.dumps(case) for case in cases]
+        messages += [RESTORE + "\n\n{",
+                     self.message.replace('"source":', '"source":"' + oid(99) + '","source":')]
+        for message in messages:
+            with self.subTest(message=message):
+                self.service.start()
+                self.service.api.admit_capacity()
+                self.service.commits[oid(14)]["message"] = message
+                self.history = MetadataHistory(self.service.api, self.service.public, None, None)
+                with self.assertRaises((PreparationError, admission.AdmissionError)):
+                    self.predecessor()
+                self.assertFalse(self.service.attempted_deletes)
+
+    def test_unrelated_tree_and_failed_comparison_block(self):
+        tree = self.service.trees[self.service.commits[oid(2)]["tree"]["sha"]]["tree"]
+        unrelated = next(entry for entry in tree if entry["path"] == "README.md")
+        unrelated["sha"] = "b" * 40
+        with self.assertRaisesRegex(EvidenceBlocked, "restoration_source_unestablished"):
+            self.predecessor()
+        unrelated["sha"] = "a" * 40
+        self.service.start()
+        self.service.api.admit_capacity()
+        self.history = MetadataHistory(self.service.api, self.service.public, None, None)
+
+        def fail(request):
+            if "/compare/" in request.full_url:
+                raise TimeoutError()
+
+        self.service.on_request = fail
+        with self.assertRaises(PublisherAPIError):
+            self.predecessor()
+        self.assertFalse(self.service.attempted_deletes)
+
+    def test_legacy_fallback_remains_bounded(self):
+        self.service.commits[oid(14)]["message"] = RESTORE
+        with self.assertRaisesRegex(EvidenceBlocked, "metadata_revision_limit"):
+            self.predecessor()
+
+    def test_nested_restoration_receipts(self):
+        # A later restoration can restore an earlier restoration, not just a publication.
+        self.service.add_revision(oid(15), dict.fromkeys(METADATA_PATHS, b"superseded"), (oid(14),), PUBLISH)
+        self.service.add_revision(oid(16), self.files, (oid(15),), restoration_message(oid(14), self.files))
+        previous, source = self.history.predecessor(self.history.revision(oid(16)), self.files)
+        self.assertEqual((previous.oid, source), (oid(1), oid(2)))
+        self.assertEqual(len(self.history.revisions), 6)
 
 
 class Scenario(fixtures.ScratchTests):
@@ -316,6 +406,24 @@ class MaintenanceTests(Scenario):
         self.assertIn(("5-1", "newer_than_active"),
                       [(item["version"], item["status"]) for item in result.plan["generations"]])
         self.assertTrue(any(name.startswith("broot-5-1-") for name in self.service.assets))
+
+    def test_distant_receipt_protects_exact_signed_predecessor(self):
+        self.chain()
+        for n in range(10, 19):
+            self.revision(n, f"{n}-1", parent=n - 1, add=False)
+        files = self.service.files[oid(9)]
+        self.service.add_revision(oid(19), files, (oid(18),), restoration_message(oid(9), files))
+        self.service.head = self.inputs["expected_current_head"] = oid(19)
+        self.inputs["historical_revisions"] = [oid(9)]
+        result = self.run_pool()
+        self.assertEqual(result.outcome, "verified_completion", result.reason)
+        self.assertEqual(result.predecessor, oid(8))
+        self.assertEqual(result.restoration_source, oid(9))
+        self.assertEqual(result.historical_revisions, [oid(9), oid(7), oid(6)])
+        self.assertTrue(any(name.startswith("broot-3-1-") for name in self.service.assets))
+        self.assertEqual({item["name"] for item in result.deleted}, {
+            "broot-1-1-x86_64.pkg.tar.zst", "broot-1-1-x86_64.pkg.tar.zst.sig",
+        })
 
     def test_restoration_does_not_exceed_ancestry_bound_or_skip_unavailable_intermediate(self):
         self.chain()

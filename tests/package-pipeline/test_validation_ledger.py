@@ -200,6 +200,34 @@ class LedgerTests(unittest.TestCase):
             self.classify(run, jobs, artifacts), "manual_review"
         )
 
+    def test_independent_notification_does_not_invalidate_publication(self):
+        for notification, conclusion in (("failure", "failure"), ("cancelled", "cancelled"),
+                                         ("timed_out", "timed_out"), ("skipped", "success")):
+            with self.subTest(notification=notification):
+                run, jobs, _ = evidence()
+                jobs[0]["steps"].append({
+                    "name": "Require exact unsigned candidate artifact identity", "conclusion": "success"})
+                jobs[1]["conclusion"] = "success"
+                jobs[2]["conclusion"] = notification
+                run["conclusion"] = conclusion
+                self.assertEqual(self.classify(run, jobs, []), "published")
+                # Neither failed validation nor unrelated failure nor failed publication is excused.
+                jobs.append({"name": "Other required job", "conclusion": "failure"})
+                self.assertEqual(self.classify(run, jobs, []), "manual_review")
+                jobs.pop()
+                jobs[0]["steps"][-1]["conclusion"] = "failure"
+                self.assertEqual(self.classify(run, jobs, []), "manual_review")
+                jobs[0]["steps"][-1]["conclusion"] = "success"
+                jobs[1]["conclusion"] = "failure"
+                self.assertEqual(self.classify(run, jobs, []), "manual_review")
+
+    def test_legacy_notification_failure_is_not_new_publication_evidence(self):
+        run, jobs, _ = evidence()
+        run["conclusion"] = "failure"
+        jobs[1]["conclusion"] = "success"
+        jobs[2]["conclusion"] = "failure"
+        self.assertEqual(self.classify(run, jobs, []), "manual_review")
+
     def test_failed_publication_requires_review(self):
         run, jobs, artifacts = evidence()
         run["conclusion"] = "failure"

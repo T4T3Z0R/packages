@@ -6,6 +6,7 @@ import os
 import secrets
 import stat
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from publication_preparation import prepare_publication
 from publication_result import PublicationResult
 from publisher_candidate import PreparationError, require
 from publisher_github import (
-    INVENTORY_READS, MAX_ASSET_BYTES, MAX_SIGNATURE, RESTORATION_READS,
+    INVENTORY_READS, MAX_ASSET_BYTES, MAX_SIGNATURE, OID, RESTORATION_READS,
     UPLOAD_LIMIT, BudgetError, GitHub, GraphQLApplicationError, HTTPError, PublisherAPIError,
 )
 from publisher_metadata import CompetingHead, expect_head, metadata_head, read_revision
@@ -67,9 +68,9 @@ def fixed_inventory(api, release_id, *, recovery=False):
     return inventory
 
 
-def attempt_upload(api, public, release_id, item, occupied, staged, verified, remaining):
+def attempt_upload(api, public, release_id, item, occupied, staged, result, remaining):
     name = item.path.name
-    label = "packages-r02-" + secrets.token_hex(16)
+    label = f"packages-r02-{result.run_id}-{result.run_attempt}-{secrets.token_hex(16)}"
     require(0 < item.size <= (MAX_SIGNATURE if name.endswith(".sig") else MAX_ASSET_BYTES),
             "Candidate asset exceeds upload byte limit")
     upload_error = None
@@ -80,6 +81,22 @@ def attempt_upload(api, public, release_id, item, occupied, staged, verified, re
                 and hashlib.file_digest(stream, "sha256").hexdigest() == item.digest,
                 "Prepared asset bytes changed before staging")
         stream.seek(0)
+        # Emit before transmission, independently of the final result file.
+        # An interrupted runner may leave only this record and the asset label.
+        evidence = {
+            "schema": "packages-upload-intent-v1",
+            "run_id": result.run_id, "run_attempt": result.run_attempt,
+            "infrastructure_revision": result.approved_revision,
+            "artifact_id": result.artifact_id, "artifact_digest": result.artifact_digest,
+            "release_id": release_id, "expected_head": result.expected_head,
+            "name": name, "size": item.size, "sha256": item.digest,
+            "label": label, "occupied_asset_ids": sorted(occupied),
+        }
+        try:
+            print("publication_upload_intent=" + json.dumps(evidence, sort_keys=True,
+                  separators=(",", ":")), file=sys.stderr, flush=True)
+        except OSError:
+            raise StagingError("upload_evidence_unavailable", preserve=True) from None
         try:
             record = api.upload_asset(release_id, name, stream, size=item.size, label=label)
             returned_name, asset = parse_asset(record)
@@ -115,7 +132,7 @@ def attempt_upload(api, public, release_id, item, occupied, staged, verified, re
         public.verify_asset(asset.public_url, name, item.size, item.digest)
     except PublicDeliveryError as error:
         raise StagingError(f"asset_delivery_{error.kind}") from None
-    verified.append(name)
+    result.public_verified_assets.append(name)
     if upload_error is not None:
         api.resume_after_verified_upload(rest_attempts=remaining + FINAL_FORWARD_READS)
 
@@ -246,9 +263,27 @@ def cleanup_staging(api, result, head, release_id, staged, referenced):
         result.owner_attention = True
 
 
-def restore_metadata(api, public, result, base, files, *, operator=False):
+def restoration_receipt(source, files):
+    require(OID.fullmatch(source.oid) and source.matches(files),
+            "Restoration receipt requires exact source metadata")
+    return json.dumps({
+        "schema": "packages-restoration-v1",
+        "source": source.oid,
+        "metadata": {path: hashlib.sha256(content).hexdigest() for path, content in files.items()},
+    }, sort_keys=True, separators=(",", ":"))
+
+
+def restore_metadata(api, public, result, base, source, files, *, operator=False):
     operation = "operator_restoration" if operator else "restoration"
-    state, head, revision = attempt_commit(api, operation, base, files)
+    try:
+        require(source.oid == result.predecessor and source.oid != base.oid,
+                "Restoration source differs from admitted predecessor")
+        provenance = restoration_receipt(source, files)
+    except OPERATION_ERRORS:
+        result.outcome, result.recovery = "restoration_failed", "failed"
+        result.reason, result.owner_attention = "restoration_source_unverified", True
+        return False
+    state, head, revision = attempt_commit(api, operation, base, files, provenance=provenance)
     result.observed_head = head
     if state == "verified":
         result.restored = revision.oid
@@ -294,7 +329,7 @@ def publish_prepared(api, public, prepared, result):
         recheck_approved_source(api, prepared.approved)
         for index, item in enumerate(files):
             attempt_upload(api, public, inventory_id, item, occupied, staged,
-                           result.public_verified_assets, len(files) - index - 1)
+                           result, len(files) - index - 1)
         inventory = fixed_inventory(api, inventory_id)
         verify_retained(inventory, prepared.predecessor_entries)
         require(all(inventory.assets.get(name) == asset for name, asset in staged.items()),
@@ -364,7 +399,7 @@ def publish_prepared(api, public, prepared, result):
             result.outcome, result.reason = "restoration_failed", "restoration_precondition"
             result.owner_attention = True
             return
-        if restore_metadata(api, public, result, revision, prepared.predecessor_files):
+        if restore_metadata(api, public, result, revision, prepared.base, prepared.predecessor_files):
             cleanup_staging(api, result, result.restored, inventory_id, staged, referenced)
         return
     if state == "verified":

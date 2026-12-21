@@ -287,7 +287,8 @@ class GitHub:
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name)
                 or not (isinstance(data, bytes) and 0 < len(data) <= MAX_ASSET_BYTES if size is None else
                         type(size) is int and 0 < size <= MAX_ASSET_BYTES and hasattr(data, "read"))
-                or label is not None and not re.fullmatch(r"packages-r02-[0-9a-f]{32}", label)):
+                or label is not None and not re.fullmatch(
+                    r"packages-r02-[1-9][0-9]{0,19}-[1-9][0-9]{0,19}-[0-9a-f]{32}", label)):
             raise ValueError("Invalid release asset upload")
         if self._upload_attempts >= UPLOAD_LIMIT:
             raise BudgetError("Release upload attempt limit reached")

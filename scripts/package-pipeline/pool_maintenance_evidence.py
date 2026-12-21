@@ -1,5 +1,6 @@
 """Bounded metadata ancestry and local authentication for protected maintenance."""
 
+import hashlib
 import json
 import re
 import tempfile
@@ -8,7 +9,7 @@ from pathlib import Path
 from pool_history import authenticate_pair, read_signed_metadata
 from publication_recovery import require_ancestor
 from publisher_candidate import PreparationError
-from publisher_github import MAINTENANCE_REVISION_LIMIT, METADATA_PATHS, metadata_limit
+from publisher_github import MAINTENANCE_REVISION_LIMIT, METADATA_PATHS, OID, metadata_limit
 from publisher_metadata import read_revision, save_revision
 from publisher_public import LEGACY_METADATA, MAINTENANCE_PAIR_BYTES, MAINTENANCE_PAIRS
 
@@ -29,15 +30,42 @@ def transition(revision):
         return None
     if not separator:
         return match[1]
-    # The publisher appends a provenance receipt, not a new authorization source.
-    # Restorations and older publications retain their headline-only format.
-    if match[1] != "Publish":
-        return None
+    # Receipts identify evidence, not authorization. A malformed restoration
+    # receipt must not be treated as a legacy headline-only restoration.
+    if match[1] == "Restore":
+        return "Restore" if restoration_source(revision) is not None else None
     try:
         receipt = json.loads(body)
     except (ValueError, RecursionError):
         return None
     return "Publish" if isinstance(receipt, dict) and receipt.get("schema") == "packages-publication-v1" else None
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate restoration receipt field")
+    return result
+
+
+def restoration_source(revision):
+    _, separator, body = revision.message.rstrip("\n").partition("\n\n")
+    if not separator:
+        return None
+    try:
+        receipt = json.loads(body, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(receipt, dict) or receipt.keys() != {"schema", "source", "metadata"}:
+        return None
+    source, metadata = receipt["source"], receipt["metadata"]
+    if (receipt["schema"] != "packages-restoration-v1" or not isinstance(source, str)
+            or not OID.fullmatch(source) or not isinstance(metadata, dict)
+            or metadata.keys() != METADATA_PATHS.keys() or not all(
+                isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                for digest in metadata.values())):
+        return None
+    return receipt
 
 
 class MetadataHistory:
@@ -48,6 +76,10 @@ class MetadataHistory:
         self.workspace = workspace
         self.revisions = {}
         self.snapshots = {}
+        # Each receipt comparison proves one distinct ancestor of this head.
+        # Reuse that proof for overlapping explicit nominations, so the existing
+        # comparison allocation (revision limit minus one) remains sufficient.
+        self.receipt_ancestry = set()
 
     def revision(self, oid):
         if oid not in self.revisions:
@@ -74,12 +106,29 @@ class MetadataHistory:
             if superseded.oid in seen:
                 raise EvidenceBlocked("recovery_predecessor_unestablished")
             seen.add(superseded.oid)
-            cursor = self.parent(superseded)
-            while cursor.oid not in seen and not cursor.matches(files):
-                if transition(cursor) is None:
+            receipt = restoration_source(cursor)
+            if receipt is not None:
+                source = receipt["source"]
+                if source in seen or receipt["metadata"] != {
+                    path: hashlib.sha256(content).hexdigest() for path, content in files.items()
+                }:
                     raise EvidenceBlocked("restoration_source_unestablished")
-                seen.add(cursor.oid)
-                cursor = self.parent(cursor)
+                candidate = self.revision(source)
+                if (not candidate.matches(files)
+                        or candidate.unrelated_tree() != superseded.unrelated_tree()):
+                    raise EvidenceBlocked("restoration_source_unestablished")
+                # The superseded commit is the independently checked parent.
+                # A strict ancestor comparison avoids walking intermediate commits.
+                require_ancestor(self.api, source, superseded.oid, recovery=False)
+                self.receipt_ancestry.add((source, current.oid))
+                cursor = candidate
+            else:
+                cursor = self.parent(superseded)
+                while cursor.oid not in seen and not cursor.matches(files):
+                    if transition(cursor) is None:
+                        raise EvidenceBlocked("restoration_source_unestablished")
+                    seen.add(cursor.oid)
+                    cursor = self.parent(cursor)
             if cursor.oid in seen:
                 raise EvidenceBlocked("restoration_source_unestablished")
             seen.add(cursor.oid)
@@ -101,7 +150,8 @@ class MetadataHistory:
         return verified, files if keep_files else None
 
     def approved_history(self, oid, head):
-        require_ancestor(self.api, oid, head, recovery=False)
+        if (oid, head) not in self.receipt_ancestry:
+            require_ancestor(self.api, oid, head, recovery=False)
         return self.snapshot(self.revision(oid))[0]
 
 

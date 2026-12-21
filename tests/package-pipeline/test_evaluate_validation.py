@@ -691,6 +691,14 @@ class EvaluationTests(unittest.TestCase):
             )
 
 
+    def test_publication_survives_independent_notification_failure(self):
+        attempt, jobs = attempt_fixture(1, conclusion="failure", notification="failure", publication="success")
+        jobs[0]["steps"].append({"name": "Require exact unsigned candidate artifact identity", "conclusion": "success"})
+        result = evaluate(api_with_attempts((attempt, jobs)), REPO, "wezterm", FP, lambda sha, name: FP)
+        self.assertEqual(result["decision"], "published")
+        self.assertEqual(result["published_runs"], [123])
+        self.assertEqual(result["manual_review_runs"], [])
+
     def test_published_attempt_survives_failed_rerun(self):
         first = attempt_fixture(
             1, notification="success", publication="success"

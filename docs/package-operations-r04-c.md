@@ -51,6 +51,27 @@ release inventory and the existing run/result evidence. Do not blindly rerun a
 protected publication. Preserve verified successors awaiting public convergence;
 staleness alone does not justify restoration.
 
+Each staging write now emits a `publication_upload_intent=` JSON record in the
+protected publisher job log before sending the upload. Its label is
+`packages-r02-<run ID>-<attempt>-<32 hexadecimal nonce characters>`. The
+record identifies the exact run, attempt, infrastructure revision, unsigned
+artifact ID and digest, release ID, expected metadata head, filename, expected
+byte length and SHA-256, and all asset IDs already observed before the write.
+The candidate filenames were checked for absence in the admitted pre-staging
+inventory; this is not an atomic reservation of those names.
+
+For a lost runner, retrieve the log for that exact run and attempt, not the
+latest rerun. Match the intent to the independently observed release ID, exact
+asset name, label, size, digest and newly observed asset ID (absent from the
+intent's occupied IDs). Compare the expected head and independently authenticate
+the current signed metadata and its references. A starter or mismatched byte
+record requires separate evidence and owner review; never infer ownership from
+a filename or run number alone. The label and flushed log are correlation
+records, not authenticated deletion authority. Logs can be delayed, lost or
+expired; absent or conflicting intent evidence requires preservation. Retain the
+exact-ID and reference checks, writer hold and separately approved cleanup
+procedure below. No new automatic cleanup or retry path is introduced.
+
 If the head requires restoration, use the protected restoration dispatch with
 `restore=true`, the exact approved infrastructure revision, the current metadata
 head and the verified signed ancestor; follow the existing admission and public
@@ -64,6 +85,21 @@ owner review rather than guessing. Once the repository is consistent and the
 approved source is still current, deliberately dispatch a fresh validation and
 publication if required. Do not automatically delete candidate branches, prune
 orphan assets, restore metadata or redispatch workflows.
+
+Restoration commits now retain a `packages-restoration-v1` JSON receipt with
+the exact authenticated source commit and SHA-256 digests of the four restored
+metadata files. Both automatic and operator restoration use the same receipt.
+The existing conditional commit and readback verify the exact message and bytes.
+Maintenance checks the current signed metadata, receipt digests, the source
+tree's exact blobs and sizes, its strict ancestry of the superseded head,
+and unchanged unrelated tree entries at the checked endpoints. It then
+authenticates the preceding distinct signed generation and verifies retained
+assets as before. It need not fetch every intermediate revision. Receipts are
+evidence pointers, not signatures or additional rollback authority. A malformed
+or contradictory receipt blocks maintenance; old headline-only restoration
+commits retain the bounded history walk. Receipt ancestry comparisons share
+the existing revision/comparison budget with explicit historical nominations.
+No new maintenance delete authority or publication request allocation is added.
 
 ## Migration approval evidence
 
@@ -102,3 +138,17 @@ R04-D removes superseded executable infrastructure from the final candidate. Con
 - Identify and verify the required legacy dependency closure at the exact staged revision. Measure whether adding a new default-branch dispatch, replacing definitions on reused paths, or later retiring the maintenance definition changes registered IDs or manually disabled state. Verify actual disablement and draining across all five status queries, including pagination, before qualifying the R07 staged sequence.
 - Exercise the authenticated and public transport bounds with service responses, including inconsistent quota telemetry and actual rate-limit responses, public convergence, lost responses and interruption. Confirm exact-ID maintenance and copy-only upload behavior. Exercise the migration signal deadline, including recovery of partial evidence during the post-operation window.
 - Account for traffic, wall time and storage outside callable budgets, including runner/container and package setup, checkout, approval/run overhead, Pushover, artifact upload and download, and max-size plan/result logs, step outputs and summaries. Verify a downloaded inspection artifact reproduces the approved SHA-256 and that reporting, notification or artifact upload failure leaves the callable result independent. Confirm the 120-minute migration budget on actual hosted runners.
+
+## Approval notification independence (R06)
+
+The exact unsigned candidate artifact ID is checked in the required validation
+job before the protected publisher is eligible. The optional readiness alert
+runs only for a main-branch publication request and does not authorize or gate
+signing. A delivery failure remains visible in its job and can make the overall
+Actions run fail even when the protected publication succeeds. The ledger uses
+exact completed-attempt evidence, the successful mandatory artifact-ID step,
+and the successful protected publication job to recognize that outcome; other
+failed required jobs or ambiguous publication results still require review.
+Historical workflows retain their original classification rules. The owner must
+review the Actions evidence and approve the protected environment regardless of
+notification delivery. Do not retry publication merely to resend an alert.

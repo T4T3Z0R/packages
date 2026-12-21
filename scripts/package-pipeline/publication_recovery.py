@@ -124,7 +124,7 @@ def recover_publication(*, root, inputs, environ=None, api=None, public=None):
                 verify_retained(inventory, entries)
                 expect_head(api, current, recovery=True)
                 check_main(lambda endpoint: api.get(endpoint, recovery=True), revision)
-                restore_metadata(api, public, result, base, files, operator=True)
+                restore_metadata(api, public, result, base, predecessor, files, operator=True)
         except CompetingHead as error:
             result.outcome, result.observed_head = "unexpected_competing_state", error.observed
             result.reason, result.owner_attention = "restoration_head_changed", True

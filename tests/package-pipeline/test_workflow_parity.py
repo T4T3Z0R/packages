@@ -137,7 +137,10 @@ class WorkflowParityTests(unittest.TestCase):
                     header = header.replace("        required: true\n", "        required: true\n        default: latest\n", 1)
                 self.assertEqual(header, original.split("\npermissions:")[0])
                 self.assertIn(f"    name: {contract.validation_job}\n", job(current, "validate"))
-                approval = job(current, "approval-ready").replace(
+                alert = job(current, "approval-ready")
+                self.assertIn("    if: >-\n      github.event_name == 'workflow_dispatch' &&\n"
+                              "      github.ref == 'refs/heads/main' &&\n      inputs.publish == true\n", alert)
+                approval = alert.replace(
                     "          CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}\n", "")
                 approval = re.sub(r"\n          if \[\[ ! \"\$CANDIDATE_ARTIFACT_ID\".*?\n          fi\n",
                                   "", approval, count=1, flags=re.S)
@@ -148,9 +151,14 @@ class WorkflowParityTests(unittest.TestCase):
                 old_approval = job(original, "approval-ready")
                 if family == "gameshell":
                     old_approval = old_approval.replace("      needs.detect.outputs.update == 'true' &&\n", "")
-                self.assertEqual(approval, old_approval)
+                self.assertEqual(re.sub(r"(?ms)^    if: .*?(?=^    runs-on:)", "", approval),
+                                 re.sub(r"(?ms)^    if: .*?(?=^    runs-on:)", "", old_approval))
                 protected = job(current, "publish")
-                self.assertEqual(protected.split("    if:")[0], job(original, "publish").split("    if:")[0])
+                old_dependencies = job(original, "publish").split("    if:")[0]
+                old_dependencies = old_dependencies.replace("[validate, approval-ready]", "validate")
+                old_dependencies = old_dependencies.replace("      - approval-ready\n", "")
+                self.assertEqual(protected.split("    if:")[0], old_dependencies)
+                self.assertNotIn("approval-ready", protected)
                 for declaration in (
                     "github.event_name == 'workflow_dispatch' &&",
                     "github.ref == 'refs/heads/main' &&",
@@ -255,7 +263,7 @@ class WorkflowParityTests(unittest.TestCase):
                     self.assertIn("validation-input/PKGBUILD", current["Build unsigned package"])
                     self.assertIn("docker docker-buildx", current["Install validation dependencies"])
                     expected.add(inspection)
-                self.assertEqual(current.keys() - original.keys(), added)
+                self.assertEqual(current.keys() - original.keys(), added | {"Require exact unsigned candidate artifact identity"})
                 self.assertEqual(original.keys() - current.keys(), removed)
                 self.assertEqual(differences, expected)
 
@@ -327,7 +335,6 @@ class WorkflowParityTests(unittest.TestCase):
                                       current["Upload unsigned build diagnostics"])
                 if family == "noctalia-custom":
                     self.assertIn("if: always()", candidate)
-                    self.assertIn("    if: inputs.publish == true\n", job(source, "approval-ready"))
 
     def test_missing_required_artifact_id_fails_approval_before_the_alert(self):
         for family, contract in CONTRACTS.items():
@@ -337,6 +344,17 @@ class WorkflowParityTests(unittest.TestCase):
                 step = steps(approval)["Send Pushover approval notification"]
                 self.assertNotIn("needs.validate.outputs.artifact_id", approval.split("    steps:", 1)[0])
                 self.assertIn("CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}", step)
+                validation = steps(job((WORKFLOWS / contract.workflow).read_text(), "validate"))
+                gate = validation["Require exact unsigned candidate artifact identity"]
+                self.assertIn("CANDIDATE_ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}", gate)
+                self.assertNotIn("continue-on-error", gate)
+                self.assertNotIn("if:", gate.split("        run:")[0])
+                self.assertLess(list(validation).index("Upload unsigned candidate and evidence"),
+                                list(validation).index("Require exact unsigned candidate artifact identity"))
+                for identity in ("", "0", "malformed", "1" * 21, "123"):
+                    checked = run_step(gate, scratch, fixture_curl(scratch) | {"CANDIDATE_ARTIFACT_ID": identity})
+                    self.assertEqual(checked.returncode, 0 if identity == "123" else 1)
+                    self.assertFalse((scratch / "calls").exists())
                 self.assertNotIn("continue-on-error", step)
                 env = fixture_curl(scratch) | {"SOURCE_REF": "latest", "SOURCE_TAG": "v1.2.3",
                                               "PKGVER": "1.2.3", "PKGREL": "1"}
@@ -352,6 +370,11 @@ class WorkflowParityTests(unittest.TestCase):
                             args = (scratch / "calls").read_text().splitlines()
                             self.assertEqual(args[:2], ["--max-time", "15"])
                             self.assertIn("title=Package approval required", args)
+                for missing in ("PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY"):
+                    (scratch / "calls").unlink(missing_ok=True)
+                    failed = run_step(step, scratch, env | {"CANDIDATE_ARTIFACT_ID": "123", missing: ""})
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertFalse((scratch / "calls").exists())
                 for curl_exit in (22, 28):
                     with self.subTest(curl_exit=curl_exit):
                         failed = run_step(step, scratch, env | {"CANDIDATE_ARTIFACT_ID": "123",

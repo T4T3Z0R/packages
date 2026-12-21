@@ -29,6 +29,10 @@ def unsigned_validation_steps(validation, package):
     ]
     if len(uploads) != 1 or uploads[0].get("conclusion") != "success":
         return "manual_review"
+    identities = [step for step in steps
+                  if step.get("name") == "Require exact unsigned candidate artifact identity"]
+    if identities and (len(identities) != 1 or identities[0].get("conclusion") != "success"):
+        return "manual_review"
     return "validated"
 
 
@@ -64,31 +68,17 @@ def classify(run, jobs, artifacts, *, package, target, fingerprint):
     if status != "completed":
         raise ValueError("Unrecognized workflow status")
 
-    if run.get("conclusion") != "success":
-        matches = [
-            job for job in jobs
-            if job.get("name") == VALIDATION_JOBS[package]
-        ]
-        if len(matches) != 1:
-            return "manual_review"
-        if matches[0].get("conclusion") == "success":
-            return "manual_review"
-        return "retry"
-
-    matches = [
-        job for job in jobs
-        if job.get("name") == VALIDATION_JOBS[package]
-    ]
+    matches = [job for job in jobs if job.get("name") == VALIDATION_JOBS[package]]
     if len(matches) != 1:
         return "manual_review"
-
     validation = matches[0]
+    conclusion = run.get("conclusion")
     if validation.get("conclusion") != "success":
-        return "manual_review"
+        return "manual_review" if conclusion == "success" else "retry"
 
     steps_result = unsigned_validation_steps(validation, package)
     if steps_result != "validated":
-        return steps_result
+        return steps_result if conclusion == "success" else "manual_review"
 
     protected = [
         job for job in jobs
@@ -115,10 +105,22 @@ def classify(run, jobs, artifacts, *, package, target, fingerprint):
         notifications[0].get("conclusion"),
         publications[0].get("conclusion"),
     )
-    if states not in (
-        ("skipped", "skipped"),
-        ("success", "success"),
-    ):
+    # The mandatory identity step identifies the revised workflow contract.
+    # Historical runs keep the original paired-job semantics.
+    identity_steps = [step for step in validation.get("steps", [])
+                      if step.get("name") == "Require exact unsigned candidate artifact identity"]
+    independent = len(identity_steps) == 1 and identity_steps[0].get("conclusion") == "success"
+    optional = notifications[0]
+    notification_state, publication_state = states
+    published = conclusion == "success" and states == ("success", "success")
+    if independent and publication_state == "success":
+        published = (
+            notification_state in ("success", "failure", "cancelled", "timed_out", "skipped")
+            and conclusion in ("success", "failure", "cancelled", "timed_out")
+            and (conclusion == "success" or notification_state in ("failure", "cancelled", "timed_out"))
+            and all(job is optional or job.get("conclusion") in ("success", "skipped") for job in jobs)
+        )
+    if not published and (conclusion != "success" or states != ("skipped", "skipped")):
         return "manual_review"
 
     run_id = run.get("id")
@@ -130,7 +132,7 @@ def classify(run, jobs, artifacts, *, package, target, fingerprint):
 
     # A successful protected publishing job proves completion.
     # Its temporary unsigned artifact may expire afterward.
-    if states == ("success", "success"):
+    if published:
         return "published"
 
     expected = f"{package}-{run_id}-{attempt}-candidate"
