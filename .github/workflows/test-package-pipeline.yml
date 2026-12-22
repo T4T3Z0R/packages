@@ -132,7 +132,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd jq docker docker-buildx
+        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd jq docker docker-buildx actionlint
 
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -475,3 +475,16 @@ jobs:
           python -m unittest discover -s tests/package-pipeline -p "test_pool_retention.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_pool_maintenance.py" -v
           python -m unittest discover -s tests/package-pipeline -p "test_package_migration.py" -v
+
+      - name: Qualify Batch F workflow syntax
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actionlint -version
+          actionlint -color \
+            -ignore '^unexpected key "queue" for "concurrency" section[.] expected one of "cancel-in-progress", "group"$' \
+            .github/workflows/maintain-package-pool.yml \
+            .github/workflows/migrate-package-history.yml \
+            .github/workflows/recover-package-publication.yml \
+            .github/workflows/publish-wezterm.yml
