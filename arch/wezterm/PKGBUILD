@@ -66,15 +66,15 @@ prepare() {
   local actual_commit generated
   actual_commit="$(git -C "$pkgname" rev-parse HEAD)" || return 1
   if [[ "$actual_commit" != "$_commit" ]]; then
-    printf 'FAIL: WezTerm source commit mismatch\\n' >&2
+    printf 'FAIL: WezTerm source commit mismatch\n' >&2
     return 1
   fi
   generated="$(pkgver)" || return 1
   if [[ "$generated" != "$pkgver" ]]; then
-    printf 'FAIL: WezTerm version mismatch: expected %s, generated %s\\n' "$pkgver" "$generated" >&2
+    printf 'FAIL: WezTerm version mismatch: expected %s, generated %s\n' "$pkgver" "$generated" >&2
     return 1
   fi
-  printf 'PASS: WezTerm build source version verified\\n'
+  printf 'PASS: WezTerm build source version verified\n'
   cd "$pkgname"
   git submodule init
 

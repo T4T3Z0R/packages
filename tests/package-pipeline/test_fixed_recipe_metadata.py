@@ -112,6 +112,10 @@ class MetadataTests(unittest.TestCase):
             accepted = prepare(head, version)
             self.assertEqual(accepted.returncode, 42, accepted.stderr)
             self.assertIn("PREPARATION_REACHED", accepted.stdout)
+            self.assertEqual(accepted.stdout.splitlines(), [
+                "PASS: WezTerm build source version verified",
+                "PREPARATION_REACHED",
+            ])
 
             for identity, declared in ((head, "1.0"), ("f" * 40, version)):
                 rejected = prepare(identity, declared)
