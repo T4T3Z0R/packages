@@ -11,7 +11,10 @@ import test_publication_admission as admission
 import test_publication_orchestration as orchestration
 import test_publication_preparation as fixtures
 from package_release_contract import CONTRACTS
-from pool_maintenance import maintain_pool, run_maintenance
+from pool_maintenance import (CompetingInventory, MaintenanceResult, maintain_pool,
+                              run_maintenance, verify_target)
+from pool_history import asset_identity
+from publisher_pool import Inventory, parse_asset
 from pool_maintenance_admission import JOB_ID, JOB_NAME, WORKFLOW
 from pool_maintenance_evidence import EvidenceBlocked, MetadataHistory, SUPPORT_ASSETS, transition
 from publication_preparation import metadata_bytes, signature_path
@@ -68,6 +71,14 @@ class Service(orchestration.Service):
     def authenticated(self, request, timeout):
         self.on_request(request)
         url = request.full_url
+        if (request.get_method() == "GET"
+                and url.startswith(f"{API}/{REPO_PATH}/releases/assets/")):
+            identity = int(url.rsplit("/", 1)[1])
+            for record in self.assets.values():
+                if record["id"] == identity:
+                    return admission.response(url, record)
+            return admission.response(url, status=404)
+
         if "/compare/" in url:
             left, right = url.split("/compare/")[1].split("?")[0].split("...")
             cursor = right
@@ -340,7 +351,7 @@ class MaintenanceTests(Scenario):
         self.assertEqual(result.plan["unresolved"], [])
         self.assertEqual(result.plan["protection_sources"]["predecessor"], oid(8))
         self.assertEqual(result.requests["graphql_mutation_attempts"], 0)
-        self.assertEqual(result.requests["rest_attempts"], 30)
+        self.assertEqual(result.requests["rest_attempts"], 28)
         self.assertEqual(result.requests["immutable_downloads"], 16)
         self.assertEqual(result.requests["historical_downloads"], 0)
         self.assertNotIn("ticket=example", repr(result))
@@ -536,23 +547,38 @@ class MaintenanceTests(Scenario):
 
     def test_renamed_or_replaced_target_is_not_substituted(self):
         self.chain()
-        snapshots = 0
+        name = next(name for name in self.service.assets if name.startswith("broot-1-1-"))
+        identity = self.service.assets[name]["id"]
 
         def change(request):
-            nonlocal snapshots
-            if request.full_url.endswith("/releases/tags/arch-repo"):
-                snapshots += 1
-                if snapshots == 3:
-                    name = next(name for name in self.service.assets if name.startswith("broot-1-1-"))
-                    self.service.assets[name]["id"] += 1_000_000
-                    self.service.assets[name]["url"] = f"{API}/{REPO_PATH}/releases/assets/{self.service.assets[name]['id']}"
+            if (request.get_method() == "GET"
+                    and request.full_url.endswith(f"/releases/assets/{identity}")):
+                record = self.service.assets[name]
+                record["id"] += 1_000_000
+                record["url"] = f"{API}/{REPO_PATH}/releases/assets/{record['id']}"
 
         self.service.on_request = change
         result = self.run_pool()
         self.assertEqual(result.outcome, "unexpected_competing_state")
         self.assertEqual(len(result.conflicting), 1)
-        self.assertNotEqual(result.conflicting[0]["observed"]["id"], result.conflicting[0]["expected"]["id"])
+        self.assertEqual(result.conflicting[0]["expected"]["id"], identity)
+        self.assertIsNone(result.conflicting[0]["observed"])
         self.assertEqual(self.service.attempted_deletes, [])
+
+    def test_unrelated_change_is_detected_at_final_inventory(self):
+        self.chain()
+
+        def change(request):
+            if request.get_method() == "DELETE" and not self.service.attempted_deletes:
+                self.service.add_asset("foreign-extra", 1, None, identity=999999)
+
+        self.service.on_request = change
+        result = self.run_pool()
+        self.assertEqual(result.outcome, "unexpected_competing_state")
+        self.assertEqual(len(result.deleted), 2)
+        self.assertIn("foreign-extra", self.service.assets)
+        self.assertEqual([item["name"] for item in result.conflicting], ["foreign-extra"])
+        self.assertNotIn(999999, self.service.attempted_deletes)
 
     def test_ambiguous_delete_still_present_halts_without_retry(self):
         self.chain()
@@ -645,7 +671,7 @@ class MaintenanceTests(Scenario):
 
     def test_lower_reported_quota_does_not_invalidate_local_maintenance_budget(self):
         self.chain()
-        self.service.tighten_at_inventory = 3
+        self.service.tighten_at_inventory = 2
         result = self.run_pool()
         self.assertEqual(result.outcome, "verified_completion")
         self.assertTrue(result.plan["batch"])
@@ -787,8 +813,8 @@ class MaintenanceTests(Scenario):
         self.assertEqual(result.outcome, "verified_completion", result.reason)
         self.assertEqual(len(result.deleted), 12)
         self.assertEqual(result.capacity["free"], 12)
-        self.assertEqual(MAINTENANCE_REST_LIMIT, 115)
-        self.assertEqual(result.requests["rest_attempts"], 115)
+        self.assertEqual(MAINTENANCE_REST_LIMIT, 79)
+        self.assertEqual(result.requests["rest_attempts"], 79)
         self.assertEqual(result.requests["maintenance_delete_attempts"], 12)
         self.assertEqual(result.requests["graphql_mutation_attempts"], 0)
         self.assertEqual(result.requests["immutable_downloads"], 32)
@@ -796,6 +822,65 @@ class MaintenanceTests(Scenario):
 
 
 class TransportTests(unittest.TestCase):
+    def test_exact_read_requires_armed_next_target(self):
+        service = Service()
+        service.api.admit_capacity()
+        with self.assertRaises(BudgetError):
+            service.api.get_maintenance_target(101)
+
+        service.api.arm_maintenance((101, 102))
+        for identity in (102, 999, True):
+            with self.assertRaises(BudgetError):
+                service.api.get_maintenance_target(identity)
+
+        self.assertEqual(service.api.report()["rest_attempts"], 0)
+
+    def test_exact_target_read_uses_one_request(self):
+        service = Service()
+        service.api.admit_capacity()
+        record = service.add_asset("candidate", 10, "sha256:" + "a" * 64,
+                                   identity=101)
+        name, asset = parse_asset(record)
+        expected = Inventory(1, {name: asset})
+        service.api.arm_maintenance((101,))
+
+        verify_target(service.api, MaintenanceResult(),
+                      expected, asset_identity(name, asset))
+
+        self.assertEqual(service.api.report()["rest_attempts"], 1)
+        self.assertEqual(service.attempted_deletes, [])
+
+    def test_changed_target_identity_blocks_before_delete(self):
+        for effect in ("rename", "digest", "size", "label", "missing"):
+            with self.subTest(effect=effect):
+                service = Service()
+                service.api.admit_capacity()
+                record = service.add_asset("candidate", 10, "sha256:" + "a" * 64,
+                                           identity=101)
+                name, asset = parse_asset(record)
+                expected = Inventory(1, {name: asset})
+                service.api.arm_maintenance((101,))
+
+                if effect == "rename":
+                    record["name"] = "renamed"
+                elif effect == "digest":
+                    record["digest"] = "sha256:" + "b" * 64
+                elif effect == "size":
+                    record["size"] += 1
+                elif effect == "label":
+                    record["label"] = "changed"
+                else:
+                    del service.assets[name]
+
+                result = MaintenanceResult()
+                with self.assertRaises(CompetingInventory):
+                    verify_target(service.api, result,
+                                  expected, asset_identity(name, asset))
+
+                self.assertEqual(result.conflicting[0]["expected"]["id"], 101)
+                self.assertEqual(service.attempted_deletes, [])
+                self.assertEqual(service.api.report()["rest_attempts"], 1)
+
     def test_maintenance_transport_refuses_upload_commit_staged_delete_and_unplanned_id(self):
         service = Service()
         service.api.admit_capacity()

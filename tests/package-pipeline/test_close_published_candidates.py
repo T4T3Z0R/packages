@@ -47,6 +47,7 @@ class ClosureTests(unittest.TestCase):
         self.writes = []
         self.current = REV
         self.records = [copy.deepcopy(RECORD)]
+        self.planner_calls = []
 
     def api(self, endpoint):
         if endpoint == f"repos/{REPO}/branches/main":
@@ -60,11 +61,21 @@ class ClosureTests(unittest.TestCase):
 
         raise AssertionError(endpoint)
 
-    def planner(self, root, api, revision):
+    def planner(self, root, api, revision, *, issue=None):
+        self.planner_calls.append(None if issue is None else issue["number"])
+
         if self.issue["state"] == "closed":
             return []
 
-        return copy.deepcopy(self.records)
+        records = self.records
+
+        if issue is not None:
+            records = [
+                item for item in records
+                if item["issue_number"] == issue["number"]
+            ]
+
+        return copy.deepcopy(records)
 
     def mutate(self, endpoint, method, data):
         self.writes.append((endpoint, method, data))
@@ -205,6 +216,15 @@ class ClosureTests(unittest.TestCase):
         self.assertEqual(
             [method for _, method, _ in self.writes],
             ["POST"],
+        )
+
+
+    def test_only_initial_plan_uses_full_issue_inventory(self):
+        self.run_writer()
+        self.assertEqual(self.planner_calls, [None, 26, 26])
+        self.assertEqual(
+            [method for _, method, _ in self.writes],
+            ["POST", "PATCH"],
         )
 
 

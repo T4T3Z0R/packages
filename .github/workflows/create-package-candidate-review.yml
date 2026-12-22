@@ -90,7 +90,8 @@ jobs:
           REQUESTED_CANDIDATE: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
-          python3 scripts/package-pipeline/report_upstream.py |
+          python3 scripts/package-pipeline/report_upstream.py \
+            --package "$REQUESTED_PACKAGE" |
             tee upstream-report.json
           python3 scripts/package-pipeline/select_candidate_write.py \
             upstream-report.json \

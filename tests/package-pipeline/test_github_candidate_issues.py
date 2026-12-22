@@ -146,5 +146,13 @@ class GitHubCandidateIssueTests(unittest.TestCase):
         self.assertEqual(result[0]["action"], "create")
 
 
+    def test_duplicate_issue_number_with_different_ids_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate GitHub issue number"):
+            issue_history(lambda url: [
+                issue(1),
+                {**issue(1), "id": 9001},
+            ])
+
+
 if __name__ == "__main__":
     unittest.main()

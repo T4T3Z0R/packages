@@ -370,5 +370,77 @@ class PublicationTests(unittest.TestCase):
             self.check()
 
 
+    def test_same_family_census_reused_only_within_one_plan(self):
+        first = fixture("ghostty", "v1.4.0", "v1.5.0")
+        second = fixture("ghostty", "v1.5.0", "v1.6.0")
+
+        _, before1, after1, [pr1], issue1, history1 = first
+        _, before2, after2, [pr2], issue2, history2 = second
+
+        issue2["number"] = 43
+        pr2.update(id=23, number=124, body="Review issue: #43")
+
+        previous1, previous2 = "1" * 40, "2" * 40
+        selection1, selection2 = "3" * 40, "4" * 40
+
+        pr1["merge_commit_sha"] = selection1
+        pr2["merge_commit_sha"] = selection2
+
+        trees = {
+            previous1: before1,
+            previous2: before2,
+            selection1: after1,
+            selection2: after2,
+        }
+
+        routes = {
+            f"repos/{REPO}/pulls?state=closed": [pr1, pr2],
+            f"repos/{REPO}/pulls/123": pr1,
+            f"repos/{REPO}/pulls/124": pr2,
+            f"repos/{REPO}/issues/42/events": history1,
+            f"repos/{REPO}/issues/43/events": history2,
+        }
+
+        git_calls = {
+            ("rev-parse", "HEAD"): CURRENT,
+            ("show", "-s", "--format=%P", selection1):
+                f"{previous1} {'f' * 40}",
+            ("show", "-s", "--format=%P", selection2):
+                f"{previous2} {'f' * 40}",
+        }
+
+        with (
+            patch.object(module, "git",
+                         side_effect=lambda root, *args: git_calls[args]),
+            patch.object(module, "manifest",
+                         side_effect=lambda root, rev: trees[rev]),
+            patch.object(module, "ancestor", return_value=True),
+            patch.object(module, "issue_history",
+                         return_value=[issue1, issue2]) as census,
+            patch.object(module, "collection",
+                         side_effect=lambda api, endpoint: api(endpoint)),
+            patch.object(module, "validation_runs",
+                         return_value=[]) as runs,
+        ):
+            results = module.reconcile(ROOT, routes.__getitem__, CURRENT)
+            self.assertEqual(len(results), 2)
+            self.assertTrue(all(
+                item["decision"] == "awaiting_publication"
+                for item in results
+            ))
+            self.assertEqual(census.call_count, 1)
+            self.assertEqual(runs.call_count, 1)
+
+            # Each scoped recheck must retrieve fresh run history.
+            for _ in range(2):
+                scoped = module.reconcile(
+                    ROOT, routes.__getitem__, CURRENT, issue=issue1,
+                )
+                self.assertEqual(scoped, [results[0]])
+
+            self.assertEqual(census.call_count, 1)
+            self.assertEqual(runs.call_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

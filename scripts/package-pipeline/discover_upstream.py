@@ -155,12 +155,16 @@ def discover(name, config, fetch=fetch_json):
 
         if tracking is None:
             repository = fetch(base)
+            if not isinstance(repository, dict):
+                raise ValueError(f"{name}: invalid repository response")
             branch = repository.get("default_branch")
             if not isinstance(branch, str) or not branch:
                 raise ValueError(f"{name}: missing default branch")
             commit = fetch(
                 f"{base}/commits/{quote(branch, safe='')}"
             )
+            if not isinstance(commit, dict):
+                raise ValueError(f"{name}: invalid commit response")
             candidate = commit.get("sha")
             channel = "default-branch"
         else:

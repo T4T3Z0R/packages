@@ -94,10 +94,7 @@ def apply(root, api, mutate, revision, *, planner=reconcile):
                 "Candidate issue changed before closure",
             )
 
-            fresh = [
-                item for item in planner(root, api, revision)
-                if item["issue_number"] == number
-            ]
+            fresh = planner(root, api, revision, issue=current)
 
             require(
                 fresh == [record],

@@ -24,7 +24,7 @@ MAINTENANCE_ADMISSION_READS = 3
 MAINTENANCE_PLAN_READS = (1 + 2 * MAINTENANCE_REVISION_LIMIT
                           + MAINTENANCE_NOMINATION_LIMIT + INVENTORY_READS)
 MAINTENANCE_CHECK_READS = INVENTORY_READS + 2  # Inventory, main, metadata head.
-MAINTENANCE_PER_DELETE = INVENTORY_READS + 2  # Inventory, metadata head, DELETE.
+MAINTENANCE_PER_DELETE = 3  # Exact target, metadata head, DELETE.
 MAINTENANCE_REST_LIMIT = (MAINTENANCE_ADMISSION_READS + MAINTENANCE_PLAN_READS
                           + 2 * MAINTENANCE_CHECK_READS
                           + MAINTENANCE_PER_DELETE * MAINTENANCE_DELETE_LIMIT)
@@ -333,6 +333,19 @@ class GitHub:
             raise BudgetError("Invalid maintenance deletion batch")
         self.require_maintenance(MAINTENANCE_CHECK_READS + MAINTENANCE_PER_DELETE * len(targets))
         self._maintenance_targets = targets
+
+    def get_maintenance_target(self, identity):
+        """Read only the next exact asset in the authorized batch."""
+        position = len(self._delete_attempts)
+        if (not self._maintenance or self._maintenance_targets is None
+                or position >= len(self._maintenance_targets)
+                or type(identity) is not int
+                or identity != self._maintenance_targets[position]):
+            raise BudgetError("Asset is outside the authorized maintenance batch")
+        self.require_maintenance(1)
+        return self._request(
+            "rest", "GET", f"{API}/{REPO_PATH}/releases/assets/{identity}"
+        ).json_object()
 
     def delete_maintenance_asset(self, identity):
         position = len(self._delete_attempts)

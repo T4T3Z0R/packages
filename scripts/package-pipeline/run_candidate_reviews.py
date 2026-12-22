@@ -6,9 +6,10 @@ import json
 import os
 from pathlib import Path
 
+from candidate_issue_state import classify
 from candidate_review import plan
 from create_candidate_issue import create_if_missing
-from github_candidate_issues import evaluate_proposals
+from github_candidate_issues import evaluate_proposals, issue_history
 from github_candidate_writer import create_issue
 from github_validation_history import github_api
 
@@ -23,12 +24,22 @@ def run(report, api, *, creator=None, allow_create=False):
     if not callable(creator):
         raise ValueError("Issue creator required")
 
+    if not proposals:
+        return []
+
+    # The workflow holds the shared candidate-issue writer queue.
+    # Use a fresh census inside this operation, never the read-only
+    # discovery job's historical snapshot.
+    history = issue_history(api)
+
+    for proposal in proposals:
+        classify(proposal, history)
+
     results = []
 
     for proposal in proposals:
-        # Each write gets a fresh history check.
         result = create_if_missing(
-            proposal, api, creator
+            proposal, api, creator, history=history,
         )
         results.append({
             "package": proposal["package"],

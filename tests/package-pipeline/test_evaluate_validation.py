@@ -19,6 +19,8 @@ def run(run_id=123, status="completed", conclusion="success"):
         "run_attempt": 1,
         "event": "workflow_dispatch",
         "head_sha": SHA,
+        "head_branch": "main",
+        "head_repository": {"full_name": REPO},
         "status": status,
         "conclusion": conclusion,
     }
@@ -783,6 +785,116 @@ class EvaluationTests(unittest.TestCase):
 
         self.assertEqual(result["decision"], "published")
         self.assertEqual(result["published_runs"], [123])
+
+
+class ProductionScopeTests(unittest.TestCase):
+    def test_deleted_branch_history_never_resolves_git_objects(self):
+        obsolete = run(124)
+        obsolete.update(
+            head_branch="feature/deleted",
+            head_sha="f" * 40,
+        )
+
+        original = api_with_runs([run(), obsolete])
+        requests = []
+        identities = []
+
+        def api(endpoint):
+            requests.append(endpoint)
+            self.assertNotIn("/runs/124/", endpoint)
+            return original(endpoint)
+
+        def historical(sha, package):
+            identities.append(sha)
+            self.assertEqual(sha, SHA)
+            return FP
+
+        result = evaluate(api, REPO, "wezterm", FP, historical)
+
+        self.assertEqual(result["decision"], "validated")
+        self.assertEqual(result["validated_runs"], [123])
+        self.assertEqual(result["history_count"], 2)
+        self.assertEqual(identities, [SHA])
+
+        # One census, one artifact inventory, one exact attempt
+        # and one exact attempt jobs request. No extra reads for
+        # the obsolete development execution.
+        self.assertEqual(len(requests), 4)
+
+    def test_active_off_main_legacy_writer_blocks_without_git_lookup(self):
+        legacy = run(124, status="waiting", conclusion=None)
+        legacy.update(
+            head_branch="feature/legacy-writer",
+            head_sha="f" * 40,
+        )
+
+        original = api_with_runs([legacy])
+        requests = []
+
+        def api(endpoint):
+            requests.append(endpoint)
+            return original(endpoint)
+
+        result = evaluate(
+            api, REPO, "wezterm", FP,
+            lambda *args: self.fail("Unexpected Git lookup"),
+        )
+
+        self.assertEqual(result["decision"], "in_flight")
+        self.assertEqual(result["active_runs"], [124])
+        self.assertEqual(len(requests), 1)
+
+    def test_missing_branch_identity_fails_before_git_lookup(self):
+        record = run()
+        del record["head_branch"]
+
+        with self.assertRaisesRegex(ValueError, "branch identity"):
+            evaluate(
+                api_with_runs([record]), REPO, "wezterm", FP,
+                lambda *args: self.fail("Unexpected Git lookup"),
+            )
+
+    def test_foreign_main_repository_fails_before_git_lookup(self):
+        record = run()
+        record["head_repository"] = {"full_name": "foreign/packages"}
+
+        with self.assertRaisesRegex(ValueError, "repository"):
+            evaluate(
+                api_with_runs([record]), REPO, "wezterm", FP,
+                lambda *args: self.fail("Unexpected Git lookup"),
+            )
+
+    def test_missing_main_repository_fails_before_git_lookup(self):
+        record = run()
+        record["head_repository"] = None
+
+        with self.assertRaisesRegex(ValueError, "repository"):
+            evaluate(
+                api_with_runs([record]), REPO, "wezterm", FP,
+                lambda *args: self.fail("Unexpected Git lookup"),
+            )
+
+    def test_attempt_branch_and_repository_must_match_production(self):
+        for field, value in (
+            ("head_branch", "feature/other"),
+            ("head_repository", {"full_name": "foreign/packages"}),
+        ):
+            with self.subTest(field=field):
+                original = api_with_runs([run()])
+
+                def api(endpoint):
+                    response = original(endpoint)
+                    if endpoint.endswith("/attempts/1"):
+                        return {**response, field: value}
+                    return response
+
+                with self.assertRaisesRegex(
+                    ValueError, "branch|repository"
+                ):
+                    evaluate(
+                        api, REPO, "wezterm", FP,
+                        lambda sha, package: FP,
+                    )
 
 
 if __name__ == "__main__":

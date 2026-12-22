@@ -119,7 +119,7 @@ def approved_candidate(issue):
 
 
 def publication_evidence(
-    root, api, package, candidate, selection, current
+    root, api, package, candidate, selection, current, *, runs=None
 ):
     """Find successful publication descended from the approved merge."""
 
@@ -127,7 +127,10 @@ def publication_evidence(
     pinned = {field: selected[field] for field in metadata_fields(package) if field in selected}
     matches = []
 
-    for run in validation_runs(api, REPO, package):
+    if runs is None:
+        runs = validation_runs(api, REPO, package)
+
+    for run in runs:
         if run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main":
             continue
         status = run.get("status")
@@ -189,13 +192,15 @@ def publication_evidence(
     return max(matches, key=lambda item: (item["run_id"], item["attempt"]))
 
 
-def reconcile(root, api, current):
+def reconcile(root, api, current, *, issue=None):
     require(
         git(root, "rev-parse", "HEAD") == current,
         "Checkout does not match reconciliation revision",
     )
 
-    issues = issue_history(api, REPO)
+    # A closure recheck supplies the exact freshly read issue.
+    # The initial planner still requires complete issue history.
+    issues = issue_history(api, REPO) if issue is None else [issue]
 
     approved = [
         (issue, result)
@@ -211,6 +216,7 @@ def reconcile(root, api, current):
     )
 
     results = []
+    runs_by_package = {}
 
     for issue, (package, candidate) in approved:
         number = issue["number"]
@@ -300,9 +306,14 @@ def reconcile(root, api, current):
             "Original selection verification failed",
         )
 
+        # This census belongs only to this read-only planning pass.
+        # A subsequent mutation recheck constructs a fresh census.
+        if package not in runs_by_package:
+            runs_by_package[package] = validation_runs(api, REPO, package)
+
         evidence = publication_evidence(
             root, api, package, candidate,
-            selection, current,
+            selection, current, runs=runs_by_package[package],
         )
 
         results.append({

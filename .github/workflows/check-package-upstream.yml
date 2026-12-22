@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/package-pipeline/validate_manifest.py
-          python3 scripts/package-pipeline/report_upstream.py |
+          python3 scripts/package-pipeline/report_upstream.py --isolate-failures |
             tee upstream-report.json
 
       - name: Summarize discovery results
@@ -63,8 +63,8 @@ jobs:
           lines = [
               "## Upstream package discovery",
               "",
-              "| Package | Status | Selected | Candidate |",
-              "|---|---|---|---|",
+              "| Package | Status | Selected | Candidate | Reason |",
+              "|---|---|---|---|---|",
           ]
 
           for item in results:
@@ -72,7 +72,8 @@ jobs:
                   f"| {item['package']} "
                   f"| {item['status']} "
                   f"| `{item['selected']}` "
-                  f"| `{item['candidate']}` |"
+                  f"| `{item['candidate']}` "
+                  f"| {item['reason']} |"
               )
 
           lines.extend([
@@ -240,11 +241,14 @@ jobs:
               --jq .commit.sha
           )" = "$GITHUB_SHA"
 
-          python3 scripts/package-pipeline/report_upstream.py \
-            > fresh-upstream-report.json
-
           python3 scripts/package-pipeline/verify_scheduled_snapshot.py \
-            upstream-report.json fresh-upstream-report.json
+            revalidate upstream-report.json fresh-upstream-report.json \
+            revalidation-result.json
+
+          test "$(
+            gh api "repos/$GITHUB_REPOSITORY/branches/main" \
+              --jq .commit.sha
+          )" = "$GITHUB_SHA"
 
       - name: Create missing reviews with fresh history checks
         if: ${{ success() && needs.discover.result == 'success' }}
@@ -254,9 +258,12 @@ jobs:
         run: |
           set -euo pipefail
           test -s scheduled-input/candidate-review.json
-          cp scheduled-input/candidate-review.json prewrite-review.json
+          python3 scripts/package-pipeline/verify_scheduled_snapshot.py \
+            filter-prewrite upstream-report.json fresh-upstream-report.json \
+            scheduled-input/candidate-review.json prewrite-review.json
+
           python3 scripts/package-pipeline/run_candidate_reviews.py \
-            upstream-report.json --create |
+            fresh-upstream-report.json --create |
             tee issue-write-result.json
 
       - name: Verify every issue against current GitHub history
@@ -266,7 +273,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/package-pipeline/verify_candidate_batch.py \
-            upstream-report.json \
+            fresh-upstream-report.json \
             prewrite-review.json \
             issue-write-result.json \
             created-review-issues.json
@@ -333,6 +340,9 @@ jobs:
           name: scheduled-candidate-reviews-${{ github.run_id }}
           path: |
             upstream-report.json
+            fresh-upstream-report.json
+            revalidation-result.json
+            scheduled-input/candidate-review.json
             prewrite-review.json
             issue-write-result.json
             created-review-issues.json

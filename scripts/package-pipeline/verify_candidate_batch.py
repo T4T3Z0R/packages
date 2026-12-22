@@ -2,18 +2,24 @@
 """Verify candidate issue writes and identify newly created reviews.
 
 No GitHub writes, notifications, builds, signing, or publication.
-Reuses the existing bounded single-candidate consistency verifier.
+Shares identity checks with the bounded single-candidate verifier.
 """
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
 from candidate_review import plan
 from github_validation_history import github_api
 from run_candidate_reviews import run
-from verify_candidate_write import verify
+from verify_candidate_write import (
+    MAX_READS,
+    RETRY_DELAY_SECONDS,
+    check_observation,
+    validate_evidence,
+)
 
 
 def indexed(records, expected, label):
@@ -50,57 +56,80 @@ def indexed(records, expected, label):
 
 def verify_batch(report, before, writes, reader, *,
                  pause=time.sleep):
-    """Return notification identities only for verified new issues.
+    """Verify the complete batch against one fresh census per read round.
 
-    reader(report_item) returns one read-only candidate evaluation.
+    reader(report) evaluates every proposal against one complete issue
+    inventory. Only missing newly created issues permit another round.
     No notification or write is performed here.
     """
-    if not callable(reader):
+    if not callable(reader) or not callable(pause):
         raise ValueError("Missing read-only reader")
 
     proposals = plan(report)
+    keys = [
+        (p["package"], p["candidate"]) for p in proposals
+    ]
+    expected = set(keys)
 
-    expected = {
-        (p["package"], p["candidate"])
-        for p in proposals
-    }
-
-    if len(expected) != len(proposals):
+    if len(expected) != len(keys):
         raise ValueError("Duplicate proposal identity")
 
     previous = indexed(before, expected, "prewrite")
     written = indexed(writes, expected, "write")
 
-    reports = {
-        (item["package"], item["candidate"]): item
-        for item in report
-        if item["status"] == "update"
-    }
+    numbers = set()
 
-    created = []
-
-    for proposal in proposals:
-        key = (proposal["package"], proposal["candidate"])
-        old = previous[key]
+    for key in keys:
         write = written[key]
-        item = reports[key]
+        validate_evidence(previous[key], write)
 
-        def read(item=item):
-            return reader(item)
+        number = write["issue_number"]
+        if number in numbers:
+            raise ValueError("Duplicate write issue number")
+        numbers.add(number)
 
-        observed = verify(
-            old, write, read,
-            pause=pause,
+    if not keys:
+        return []
+
+    for attempt in range(1, MAX_READS + 1):
+        observed = indexed(reader(report), expected, "postwrite")
+        created = []
+        missing = []
+
+        # Recheck every candidate on every round. A contradictory
+        # identity or decision must abort even if another issue is
+        # temporarily absent. Never release a partial verified set.
+        for key in keys:
+            write = written[key]
+            after = check_observation(write, observed[key])
+
+            if after is None:
+                missing.append(write["issue_number"])
+            elif write["action"] == "created":
+                created.append({
+                    "package": key[0],
+                    "candidate": key[1],
+                    "issue_number": after["issue_number"],
+                })
+
+        if not missing:
+            return created
+
+        if attempt == MAX_READS:
+            raise RuntimeError(
+                f"Created issues {missing} absent after "
+                f"{MAX_READS} read-only history checks"
+            )
+
+        print(
+            f"Read-only history lag for issues {missing}; "
+            f"retrying ({attempt}/{MAX_READS - 1})",
+            file=sys.stderr,
+            flush=True,
         )
+        pause(RETRY_DELAY_SECONDS)
 
-        if write["action"] == "created":
-            created.append({
-                "package": key[0],
-                "candidate": key[1],
-                "issue_number": observed["issue_number"],
-            })
-
-    return created
+    raise AssertionError("Unreachable retry limit")
 
 
 def main():
@@ -119,7 +148,7 @@ def main():
         report,
         before,
         writes,
-        lambda item: run([item], github_api),
+        lambda items: run(items, github_api),
     )
 
     args.output.write_text(

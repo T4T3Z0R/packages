@@ -174,5 +174,30 @@ class ScheduledCandidateWorkflowTests(unittest.TestCase):
         )
 
 
+    def test_only_revalidated_proposals_reach_write_and_verification(self):
+        self.assertIn("--isolate-failures", self.source)
+
+        recheck = self.job.split(
+            "Revalidate upstream before candidate writes", 1
+        )[1].split("Create missing reviews with fresh history checks", 1)[0]
+
+        self.assertIn("revalidate upstream-report.json fresh-upstream-report.json", recheck)
+        self.assertNotIn("report_upstream.py", recheck)
+
+        writer = self.job.split(
+            "Create missing reviews with fresh history checks", 1
+        )[1].split("Verify every issue against current GitHub history", 1)[0]
+
+        self.assertIn("filter-prewrite upstream-report.json fresh-upstream-report.json", writer)
+        self.assertIn("fresh-upstream-report.json --create", writer)
+
+        verifier = self.job.split(
+            "Verify every issue against current GitHub history", 1
+        )[1].split("Notify verified pending candidate reviews", 1)[0]
+
+        self.assertIn("fresh-upstream-report.json", verifier)
+        self.assertIn("prewrite-review.json", verifier)
+
+
 if __name__ == "__main__":
     unittest.main()

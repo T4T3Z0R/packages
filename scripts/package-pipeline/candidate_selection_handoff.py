@@ -61,8 +61,8 @@ def pull_history(api):
     raise ValueError("PR history exceeds pagination limit")
 
 
-def plan(event, live_issue, upstream, pulls, manifest, *, fetch=fetch_json):
-    """Return a decision requiring no GitHub writes."""
+def _admit_review(event, live_issue, manifest):
+    """Validate the live approval before upstream or PR history reads."""
     require(isinstance(event, dict), "Malformed event")
     require(event.get("action") == "labeled", "Unexpected event")
     require(
@@ -141,13 +141,28 @@ def plan(event, live_issue, upstream, pulls, manifest, *, fetch=fetch_json):
 
     # This also handles approved legacy issues whose source was selected
     # before the v1 issue marker was introduced, including issue #16.
+    if selected != candidate:
+        fresh_event = dict(event)
+        fresh_event["issue"] = live_issue
+        authorized = approval_plan(fresh_event, manifest)
+        require(authorized["issue_number"] == number, "Approval mismatch")
+
+    return result, identity, config
+
+
+def plan(event, live_issue, upstream, pulls, manifest, *, fetch=fetch_json):
+    """Return a decision requiring no GitHub writes."""
+    result, identity, config = _admit_review(event, live_issue, manifest)
+    return _plan_admitted(result, identity, config, upstream, pulls, fetch=fetch)
+
+
+def _plan_admitted(result, identity, config, upstream, pulls, *, fetch):
+    number = result["issue_number"]
+    package = result["package"]
+    selected = result["selected"]
+    candidate = result["candidate"]
     if selected == candidate:
         return {**result, "status": "already_selected"}
-
-    fresh_event = dict(event)
-    fresh_event["issue"] = live_issue
-    authorized = approval_plan(fresh_event, manifest)
-    require(authorized["issue_number"] == number, "Approval mismatch")
 
     require(isinstance(upstream, list), "Invalid upstream report")
     rows = [
@@ -261,6 +276,26 @@ def plan(event, live_issue, upstream, pulls, manifest, *, fetch=fetch_json):
     }
 
 
+def live_plan(event, manifest, *, api=github_api, discovery=report, fetch=fetch_json):
+    """Read only the authorized family's upstream and complete PR history."""
+    require(isinstance(event, dict), "Malformed event")
+    issue = event.get("issue")
+    if not isinstance(issue, dict):
+        raise ValueError("Missing issue payload")
+    number = issue.get("number")
+    if type(number) is not int or number <= 0:
+        raise ValueError("Invalid issue number")
+
+    current = api(f"repos/{REPOSITORY}/issues/{number}")
+    result, identity, config = _admit_review(event, current, manifest)
+    if result["selected"] == result["candidate"]:
+        return {**result, "status": "already_selected"}
+
+    upstream = discovery(manifest, package=result["package"])
+    pulls = pull_history(api)
+    return _plan_admitted(result, identity, config, upstream, pulls, fetch=fetch)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("event", type=Path)
@@ -269,23 +304,9 @@ def main():
     args = parser.parse_args()
 
     event = json.loads(args.event.read_text())
-    issue = event.get("issue")
-    if not isinstance(issue, dict):
-        raise ValueError("Missing issue payload")
-    number = issue.get("number")
-    if type(number) is not int or number <= 0:
-        raise ValueError("Invalid issue number")
-
     manifest = json.loads(args.manifest.read_text())
-
-    current = github_api(f"repos/{REPOSITORY}/issues/{number}")
-    pulls = pull_history(github_api)
-
-    # Fresh upstream discovery, including policy and ancestry checks.
-    upstream = report(manifest)
-
     print(json.dumps(
-        plan(event, current, upstream, pulls, manifest),
+        live_plan(event, manifest),
         indent=2,
         sort_keys=True,
     ))

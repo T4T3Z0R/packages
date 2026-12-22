@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
-from candidate_selection_handoff import plan, pull_history
+from candidate_selection_handoff import live_plan, plan, pull_history
 from publisher_pool import vercmp
 from validation_inputs import manifest_inputs
 from verify_validation_source import (
@@ -245,6 +245,75 @@ class HandoffTests(unittest.TestCase):
         other = dict(pr, id=92, number=22)
         with self.assertRaises(ValueError):
             plan(e, issue, upstream, [pr, other], m)
+
+    def test_live_handoff_discovers_only_authorized_family(self):
+        from report_upstream import report
+
+        old, new = "a" * 40, "b" * 40
+        event, issue, _, manifest = fixture("wezterm", old, new)
+        manifest["packages"]["wezterm"].update(
+            upstream="example/project", release_policy="development-commit")
+        manifest["packages"]["broot"] = {
+            "status": "approved", "auto_publish": False,
+            "source_ref": "v1.0.0", "upstream": "other/project",
+            "release_policy": "stable-tag",
+        }
+        calls = []
+
+        def api(endpoint):
+            calls.append(endpoint)
+            if endpoint == "repos/T4T3Z0R/packages/issues/42":
+                return issue
+            self.assertIn("/pulls?state=all", endpoint)
+            return []
+
+        def fetch(url):
+            calls.append(url)
+            self.assertIn("/example/project", url)
+            return {"default_branch": "main"} if url.endswith("/example/project") else {"sha": new}
+
+        def discovery(registry, *, package):
+            self.assertEqual(package, "wezterm")
+            return report(registry, package=package, fetch=fetch,
+                          ancestry_check=lambda repo, a, b: (repo, a, b) == ("example/project", old, new))
+
+        result = live_plan(event, manifest, api=api, discovery=discovery)
+        self.assertEqual(result["status"], "fixed_pr_ready")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0], "repos/T4T3Z0R/packages/issues/42")
+        self.assertIn("/pulls?state=all", calls[-1])
+
+    def test_live_changed_or_unauthorized_approval_never_discovers_or_reads_prs(self):
+        for change in ("body", "sender", "labels", "status"):
+            with self.subTest(change=change):
+                event, issue, _, manifest = fixture()
+                if change == "body":
+                    issue["body"] += "\nChanged"
+                elif change == "sender":
+                    event["sender"]["login"] = "other"
+                elif change == "labels":
+                    issue["labels"] = []
+                else:
+                    manifest["packages"]["ghostty"]["status"] = "candidate"
+
+                def api(endpoint):
+                    self.assertEqual(endpoint, "repos/T4T3Z0R/packages/issues/42")
+                    return issue
+
+                with self.assertRaises(ValueError):
+                    live_plan(event, manifest, api=api, discovery=lambda *a, **k: self.fail("discovery"))
+
+    def test_live_already_selected_requires_no_further_reads(self):
+        event, issue, _, manifest = fixture()
+        manifest["packages"]["ghostty"]["source_ref"] = "v1.4.1"
+
+        def api(endpoint):
+            self.assertEqual(endpoint, "repos/T4T3Z0R/packages/issues/42")
+            return issue
+
+        result = live_plan(event, manifest, api=api, discovery=lambda *a, **k: self.fail("discovery"))
+        self.assertEqual(result["status"], "already_selected")
+        self.assertFalse(result["publication_authorized"])
 
     def test_paginated_pr_history(self):
         calls = []

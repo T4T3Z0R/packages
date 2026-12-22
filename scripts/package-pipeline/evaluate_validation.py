@@ -125,6 +125,25 @@ def historical_identity(root, sha, package):
     return fingerprint(root, sha, package)
 
 
+def production_scope(run, repo):
+    """Determine production relevance before resolving historical Git objects."""
+    branch = run.get("head_branch")
+    if not isinstance(branch, str) or not branch:
+        raise ValueError("Missing workflow branch identity")
+
+    if branch != "main":
+        return False
+
+    repository = run.get("head_repository")
+    if (
+        not isinstance(repository, dict)
+        or repository.get("full_name") != repo
+    ):
+        raise ValueError("Unexpected production workflow repository")
+
+    return True
+
+
 def completed_attempts(api, repo, run):
     """Bind completed attempt records to the exact listed execution."""
     latest = run.get("run_attempt")
@@ -136,6 +155,8 @@ def completed_attempts(api, repo, run):
         attempt, jobs = run_attempt_evidence(api, repo, run["id"], number)
         if attempt.get("head_sha") != run.get("head_sha") or attempt.get("event") != run.get("event"):
             raise ValueError("Workflow attempt source or event mismatch")
+        if not production_scope(attempt, repo):
+            raise ValueError("Unexpected production attempt branch")
         if attempt.get("status") != "completed":
             raise ValueError("Workflow attempt was not completed")
         if number == latest and attempt.get("conclusion") != run.get("conclusion"):
@@ -179,6 +200,18 @@ def evaluate(api, repo, package, target, historical):
         status = run.get("status")
         if status != "completed" and status not in ACTIVE_STATUSES:
             raise ValueError("Unknown workflow run status")
+
+        if not production_scope(run, repo):
+            # Completed qualification/development history cannot prove
+            # production validation or publication. Do not resolve its
+            # Git objects, which may belong to deleted branches.
+            #
+            # Older publishers did not explicitly restrict publication
+            # to main. Preserve the conservative hold for any active
+            # off-main execution without requiring its Git objects.
+            if status != "completed":
+                active.append(run_id)
+            continue
 
         sha = run.get("head_sha")
         old = identity(sha, package)

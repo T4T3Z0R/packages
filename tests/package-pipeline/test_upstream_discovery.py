@@ -222,5 +222,19 @@ class DiscoveryTests(unittest.TestCase):
             )
 
 
+    def test_malformed_repository_and_commit_responses(self):
+        config = self.config("development-commit", "a" * 40)
+        with self.assertRaisesRegex(ValueError, "repository response"):
+            discovery.discover("example", config, lambda url: [])
+
+        def fetch(url):
+            if url.endswith("/example/project"):
+                return {"default_branch": "main"}
+            return []
+
+        with self.assertRaisesRegex(ValueError, "commit response"):
+            discovery.discover("example", config, fetch)
+
+
 if __name__ == "__main__":
     unittest.main()

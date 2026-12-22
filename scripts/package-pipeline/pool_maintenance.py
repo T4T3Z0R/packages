@@ -19,10 +19,10 @@ from publication_admission import check_main
 from publication_preparation import verification_keyring
 from publisher_github import (
     MAINTENANCE_CHECK_READS, MAINTENANCE_PER_DELETE, MAINTENANCE_REVISION_LIMIT,
-    BudgetError, GitHub, PublisherAPIError,
+    BudgetError, GitHub, HTTPError, PublisherAPIError,
 )
 from publisher_metadata import CompetingHead, expect_head
-from publisher_pool import ASSET_LIMIT, Inventory, read_inventory
+from publisher_pool import ASSET_LIMIT, Inventory, parse_asset, read_inventory
 from publisher_public import PublicDeliveryError, PublicMetadata
 
 OPERATION_ERRORS = (ValueError, OSError, subprocess.SubprocessError, PublisherAPIError)
@@ -198,6 +198,28 @@ def verify_state(api, public, result, approved, files, expected, protection, *, 
     expect_head(api, approved.head)
 
 
+def verify_target(api, result, expected, target):
+    """Recheck the exact planned record under the protected writer hold."""
+    try:
+        record = api.get_maintenance_target(target.id)
+    except HTTPError as error:
+        if error.response is None or error.response.attempt.status != 404:
+            raise
+        observed = None
+    else:
+        name, asset = parse_asset(record)
+        if name == target.name and asset == expected.assets[target.name]:
+            return
+        observed = asset_record(asset_identity(name, asset))
+
+    result.conflicting = [{
+        "name": target.name,
+        "expected": asset_record(target),
+        "observed": observed,
+    }]
+    raise CompetingInventory("Release deletion target changed")
+
+
 def execute_batch(api, public, result, approved, files, inventory, protection, plan, plan_output):
     targets = tuple(asset for generation in plan.batch for asset in generation.assets)
     protected_names = SUPPORT_ASSETS | {asset.name for asset in plan.protected_assets}
@@ -226,7 +248,7 @@ def execute_batch(api, public, result, approved, files, inventory, protection, p
     for target in targets:
         result.reason = "deletion_precondition_failed"
         api.require_maintenance(MAINTENANCE_PER_DELETE + MAINTENANCE_CHECK_READS)
-        verify_inventory(api, result, expected)
+        verify_target(api, result, expected, target)
         expect_head(api, approved.head)
         after = Inventory(expected.release_id, {name: asset for name, asset in expected.assets.items()
                                                if name != target.name})
