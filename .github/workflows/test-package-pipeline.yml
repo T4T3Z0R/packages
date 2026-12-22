@@ -4,143 +4,425 @@ on:
   workflow_dispatch:
     inputs:
       expected_revision:
+        description: Exact commit requiring pipeline validation
         required: true
         type: string
+  push:
+    branches:
+      - feature/shared-package-pipeline
+      - feature/shared-noctalia-custom
+      - feature/shared-gameshell
+      - feature/unified-release-lifecycle
+      - fix/fixed-recipe-source-selection
+      - feature/moonlight-qt
+      - feature/yazi-package
+      - feature/broot-package
+      - feature/thunar-package
+      - feature/mousepad-package
+      - feature/engrampa-package
+    paths:
+      - "scripts/package-pipeline/**"
+      - "tests/package-pipeline/**"
+      - "arch/packages/**"
+      - ".github/workflows/test-package-pipeline.yml"
+      - ".github/workflows/maintain-package-history.yml"
+      - ".github/workflows/package-validation-controller.yml"
+      - ".github/workflows/review-package-candidate-approval.yml"
+      - ".github/workflows/check-package-upstream.yml"
+      - ".github/workflows/create-package-candidate-review.yml"
+      - ".github/workflows/reconcile-package-candidates.yml"
+      - ".github/workflows/publish-noctalia-greeter.yml"
+      - ".github/workflows/publish-noctalia-custom.yml"
+      - ".github/workflows/publish-gameshell.yml"
+      - ".github/workflows/publish-wezterm.yml"
+      - ".github/workflows/publish-moonlight-qt.yml"
+      - ".github/workflows/publish-yazi.yml"
+      - ".github/workflows/publish-broot.yml"
+      - ".github/workflows/publish-thunar.yml"
+      - ".github/workflows/publish-mousepad.yml"
+      - ".github/workflows/publish-engrampa.yml"
+      - ".github/workflows/publish-ghostty.yml"
+      - ".github/workflows/publish-keepassxc.yml"
+      - ".github/workflows/publish-syncthing.yml"
+      - "arch/ghostty/**"
+      - "arch/gameshell/**"
+      - "arch/keepassxc/**"
+      - "arch/noctalia-custom/**"
+      - "arch/noctalia-greeter-t4t3z0r/**"
+      - "arch/syncthing/**"
+      - "arch/wezterm/**"
+      - "arch/moonlight-qt/**"
+      - "arch/yazi/**"
+      - "arch/broot/**"
+      - "arch/thunar/**"
+      - "arch/mousepad/**"
+      - "arch/engrampa/**"
+  pull_request:
+    paths:
+      - "scripts/package-pipeline/**"
+      - "tests/package-pipeline/**"
+      - "arch/packages/**"
+      - ".github/workflows/test-package-pipeline.yml"
+      - ".github/workflows/maintain-package-history.yml"
+      - ".github/workflows/package-validation-controller.yml"
+      - ".github/workflows/review-package-candidate-approval.yml"
+      - ".github/workflows/check-package-upstream.yml"
+      - ".github/workflows/create-package-candidate-review.yml"
+      - ".github/workflows/reconcile-package-candidates.yml"
+      - ".github/workflows/publish-noctalia-greeter.yml"
+      - ".github/workflows/publish-noctalia-custom.yml"
+      - ".github/workflows/publish-gameshell.yml"
+      - ".github/workflows/publish-wezterm.yml"
+      - ".github/workflows/publish-moonlight-qt.yml"
+      - ".github/workflows/publish-yazi.yml"
+      - ".github/workflows/publish-broot.yml"
+      - ".github/workflows/publish-thunar.yml"
+      - ".github/workflows/publish-mousepad.yml"
+      - ".github/workflows/publish-engrampa.yml"
+      - ".github/workflows/publish-ghostty.yml"
+      - ".github/workflows/publish-keepassxc.yml"
+      - ".github/workflows/publish-syncthing.yml"
+      - "arch/ghostty/**"
+      - "arch/gameshell/**"
+      - "arch/keepassxc/**"
+      - "arch/noctalia-custom/**"
+      - "arch/noctalia-greeter-t4t3z0r/**"
+      - "arch/syncthing/**"
+      - "arch/wezterm/**"
+      - "arch/moonlight-qt/**"
+      - "arch/yazi/**"
+      - "arch/broot/**"
+      - "arch/thunar/**"
+      - "arch/mousepad/**"
+      - "arch/engrampa/**"
 
 permissions:
   contents: read
 
 jobs:
-  qualify:
-    name: Qualify isolated migration stage
-    if: github.ref == 'refs/heads/feature/redesign-r06-migration-stage'
+  validate:
+    name: Validate package pipeline
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+
     container:
-      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
+      image: archlinux:latest
 
     steps:
-      - name: Install native test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq
-
-      - name: Checkout qualification revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify exact staged parent
+      - name: Verify dispatched revision
+        if: github.event_name == 'workflow_dispatch'
         env:
           EXPECTED_REVISION: ${{ inputs.expected_revision }}
         shell: bash
         run: |
-          set -Eeuo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
-          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
-          test "$(git rev-parse 'HEAD^^')" = 154947b58380af8e309cafd454484d2e8988966f
-          test "$(git rev-parse 'HEAD^1^{tree}')" = ed11939183d8f166aa8fc033c0228c458c11cec8
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/test-package-pipeline.yml
 
-      - name: Qualify staged migration and legacy behavior
-        shell: bash
+      - name: Install test dependencies
+        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify package tooling
         run: |
-          set -Eeuo pipefail
-          export LC_ALL=C
-          scratch=$(mktemp -d)
-          stage="$scratch/stage"
-          fixtures="$scratch/fixtures"
-          mkdir "$fixtures" "$scratch/home"
-          git worktree add --detach "$stage" HEAD^
-
-          for tool in python3 git gpg gpgconf bsdtar zstd vercmp repo-add; do
-            command -v "$tool"
+          set -eu
+          for tool in bash python git gpg bsdtar zstd repo-add repo-remove makepkg diff; do
+            command -v "$tool" >/dev/null
+            echo "PASS: $tool"
           done
 
-          revised=6e8799308686d60299cc208d56776293d849dcaa
+          # The Arch container and checkout can have different owners.
+          # Trust only this workflow's checkout, not every repository.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git -C "$GITHUB_WORKSPACE" rev-parse --is-inside-work-tree >/dev/null
 
-          for name in test_package_migration test_publication_admission \
-              test_publication_orchestration test_publication_preparation \
-              test_validation_ledger; do
-            git show "$revised:tests/package-pipeline/$name.py" > "$fixtures/$name.py"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Verify shell syntax
+        run: bash -n scripts/package-pipeline/assemble-repository.sh scripts/package-pipeline/publish-repository.sh
+
+      - name: Validate manifest
+        run: python scripts/package-pipeline/validate_manifest.py
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v
+
+      - name: Validate release policies and candidate decisions
+        run: |
+          set -euo pipefail
+          command -v vercmp
+          python scripts/package-pipeline/validate_manifest.py
+          python -m unittest discover -s tests/package-pipeline -p 'test_manifest.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_release_candidates.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_discovery.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_checker.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_upstream_report.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_selection.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_release_contract.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_seven_package_validation.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_fingerprint.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_validation_ledger.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_github_validation_history.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_evaluate_validation.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_review.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_approval_event.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_selection_handoff.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_selection_pr_writer.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_dispatch.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_behavior.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_selection.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_metadata.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_merged_selection_validation.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_dispatch_unsigned_validation.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_policy.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_release_approval_dispatch.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_issue_state.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_reconcile_candidate_publication.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_close_published_candidates.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_github_candidate_issues.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_create_candidate_issue.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_github_candidate_writer.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_run_candidate_reviews.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_select_candidate_write.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_write_workflow.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_write.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_batch.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_workflow.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_verify_scheduled_snapshot.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_state.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_reader.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_dispatch.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_receipt.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_io.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_notification_workflow.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_source_contract.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_yazi_package.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_broot_package.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_xfce_source.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_thunar_package.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_mousepad_package.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_engrampa_package.py' -v
+          for package in ghostty keepassxc syncthing wezterm moonlight-qt yazi broot thunar mousepad engrampa; do
+            python scripts/package-pipeline/verify_source_contract.py --package "$package"
           done
 
-          python3 -B - "$stage" "$fixtures" <<'PY'
+      - name: Verify native fixed-recipe metadata parity
+        run: |
+          set -euo pipefail
+
+          command -v makepkg
+          command -v vercmp
+          command -v curl
+          command -v runuser
+
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+
+          useradd --create-home metadata-test
+
+          chmod 0711 "$scratch"
+          install -d -m 0755 "$scratch/input"
+
+          install -m 0644 \
+            scripts/package-pipeline/fixed_recipe_metadata.py \
+            scripts/package-pipeline/fixed_recipe_selection.py \
+            scripts/package-pipeline/verify_source_contract.py \
+            scripts/package-pipeline/resolve_candidate.py \
+            scripts/package-pipeline/xfce_source.py \
+            scripts/package-pipeline/mate_source.py \
+            "$scratch/input/"
+
+          python3 - "$scratch/input" <<'PYTHON'
+          import json
+          import re
           import sys
           from pathlib import Path
-          stage, fixtures = map(Path, sys.argv[1:])
-          count = 0
-          for path in fixtures.glob("*.py"):
-              text = path.read_text()
-              old = 'sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))'
-              if old in text:
-                  assert text.count("ROOT = Path(__file__).resolve().parents[2]") == 1
-                  path.write_text(text.replace(
-                      "ROOT = Path(__file__).resolve().parents[2]",
-                      f"ROOT = Path({str(stage)!r})",
-                  ).replace(old,
-                      'sys.path.insert(0, str(ROOT / "scripts/r07-migration"))'))
-                  count += 1
-          assert count == 3
-          PY
 
-          cd "$stage"
+          output = Path(sys.argv[1])
 
-          env -i PATH="$PATH" HOME="$scratch/home" LC_ALL=C \
-            GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-            python3 -I -B - "$stage" "$fixtures" <<'PY'
-          import sys, unittest
+          manifest = json.loads(
+              Path("arch/packages/manifest.json").read_text()
+          )
+
+          expected = {}
+
+          for package in (
+              "ghostty", "keepassxc", "syncthing", "wezterm",
+              "moonlight-qt", "yazi", "broot", "thunar", "mousepad",
+              "engrampa",
+          ):
+              config = manifest["packages"][package]
+              source = Path(config["recipe"]).read_text()
+
+              version = re.findall(
+                  r"^pkgver=([^\s]+)$",
+                  source,
+                  re.MULTILINE,
+              )
+
+              assert len(version) == 1, package
+
+              expected[package] = {
+                  "candidate": config["source_ref"],
+                  "pkgver": version[0],
+              }
+
+              if package != "wezterm":
+                  if package == "engrampa":
+                      algorithm = "b2"
+                      digest = re.findall(
+                          r"^b2sums=\(\n  ([0-9a-f]{128})\n"
+                          r"  SKIP\n  [0-9a-f]{128}\n\)$",
+                          source,
+                          re.MULTILINE,
+                      )
+                  else:
+                      algorithm = (
+                          "sha512" if package == "moonlight-qt"
+                          else "sha256"
+                      )
+                      length = 128 if algorithm == "sha512" else 64
+                      digest = re.findall(
+                          rf"^{algorithm}sums=\('([0-9a-f]{{{length}}})'",
+                          source,
+                          re.MULTILINE,
+                      )
+                  assert len(digest) == 1, package
+                  expected[package]["algorithm"] = algorithm
+                  expected[package]["checksum"] = digest[0]
+
+          (output / "expected.json").write_text(
+              json.dumps(expected)
+          )
+          (output / "manifest.json").write_text(
+              json.dumps(manifest)
+          )
+          PYTHON
+
+          chmod 0644 "$scratch/input/"*.json
+
+          (
+            cd /home/metadata-test
+
+            runuser -u metadata-test -- \
+              env -i \
+              HOME=/home/metadata-test \
+              USER=metadata-test \
+              LOGNAME=metadata-test \
+              PATH=/usr/bin:/bin \
+              LANG=C.UTF-8 \
+              PYTHONPATH="$scratch/input" \
+              python3 - "$scratch/input" <<'PYTHON'
+          import json
+          import sys
           from pathlib import Path
-          stage, fixtures = map(Path, sys.argv[1:])
-          runtime = stage / "scripts/r07-migration"
-          sys.path[:0] = [str(runtime), str(fixtures)]
 
-          import test_package_migration as tests
+          from fixed_recipe_metadata import (
+              archive_checksum,
+              keepassxc_checksum,
+              thunar_checksum,
+              mousepad_checksum,
+              engrampa_checksum,
+              wezterm_version,
+          )
 
-          suite = unittest.defaultTestLoader.loadTestsFromModule(tests)
-          assert suite.countTestCases() == 26
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          assert result.wasSuccessful()
-          assert result.testsRun == 26 and not result.skipped
+          import xfce_source
+          import mate_source
+          from resolve_candidate import decide
 
-          for path in runtime.glob("*.py"):
-              module = sys.modules.get(path.stem)
-              if module is not None:
-                  assert Path(module.__file__).resolve() == path.resolve()
+          for candidate, status in (
+              ("thunar-4.20.11", "update"),
+              ("thunar-4.22.0", "update"),
+              ("thunar-4.20.9", "blocked"),
+              ("thunar-4.20.10", "unchanged"),
+          ):
+              result = decide(
+                  xfce_source.POLICY,
+                  "thunar-4.20.10",
+                  candidate,
+              )
+              assert result["status"] == status, result
 
-          print("PASS: All 26 relocated migration tests, zero skips")
-          PY
+          print("PASS: XFCE native version comparison", flush=True)
 
-          for suite in test_package_fingerprint test_publication \
-              test_history_maintenance test_history_publication \
-              test_publication_archive_gate; do
-            env -i PATH="$PATH" HOME="$scratch/home" LC_ALL=C \
-              python3 -B -m unittest discover \
-                -s tests/package-pipeline -p "$suite.py" -v
-          done
+          for candidate, status in (
+              ("v1.28.6", "update"),
+              ("v1.30.0", "update"),
+              ("v1.28.4", "blocked"),
+              ("v1.28.5", "unchanged"),
+          ):
+              result = decide(
+                  mate_source.POLICY,
+                  "v1.28.5",
+                  candidate,
+              )
+              assert result["status"] == status, result
 
-          python3 -I -B - <<'PY'
-          import json, sys, subprocess
-          from pathlib import Path
+          print("PASS: MATE native version comparison", flush=True)
 
-          root = Path.cwd()
-          sys.path.insert(0, str(root / "scripts/package-pipeline"))
-          from package_fingerprint import fingerprint
+          root = Path(sys.argv[1])
+          expected = json.loads(
+              (root / "expected.json").read_text()
+          )
 
-          production = "154947b58380af8e309cafd454484d2e8988966f"
-          stage = subprocess.check_output(
-              ["git", "rev-parse", "HEAD"], text=True).strip()
+          for package, reference in expected.items():
+              version = reference["pkgver"]
 
-          packages = json.loads(
-              (root / "arch/packages/manifest.json").read_text()
-          )["packages"]
+              if package == "wezterm":
+                  actual = wezterm_version(
+                      reference["candidate"]
+                  )
 
-          assert len(packages) == 13
-          for package in sorted(packages):
-              assert fingerprint(root, production, package) == \
-                     fingerprint(root, stage, package), package
-              print("PASS: Legacy fingerprint preserved:", package)
-          PY
+                  assert actual == version, (
+                      package, actual, version
+                  )
 
-          test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          echo 'PASS: Native staged migration qualification'
+                  print(
+                      f"PASS: {package} version {actual}",
+                      flush=True,
+                  )
+                  continue
+
+              if package == "keepassxc":
+                  actual = keepassxc_checksum(version)
+              elif package == "thunar":
+                  actual = thunar_checksum(version)
+              elif package == "mousepad":
+                  actual = mousepad_checksum(version)
+              elif package == "engrampa":
+                  actual = engrampa_checksum(version)
+              else:
+                  actual = archive_checksum(
+                      package, version
+                  )
+
+              assert actual == reference["checksum"], (
+                  package,
+                  actual,
+                  reference["checksum"],
+              )
+
+              print(
+                  f"PASS: {package} native source checksum",
+                  flush=True,
+              )
+          PYTHON
+          )
+
+      - name: Run real-package integration tests
+        run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v
+
+      - name: Run publication safety tests
+        run: python -m unittest discover -s tests/package-pipeline -p "test_publication.py" -v
+
+      - name: Run retention and archival safety tests
+        run: |
+          python -m unittest discover -s tests/package-pipeline -p "test_retention.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_history_publication.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_history_maintenance.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_publication_archive_gate.py" -v
