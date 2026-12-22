@@ -43,3 +43,60 @@ One public convergence window uses at most 40 rounds of four raw metadata URLs. 
 Raw metadata, legacy assets and individual package signatures have 15-second public transfer deadlines. Direct archives have a 180-second deadline including redirects. Direct bodies stream into private files and are hashed before authentication. The existing public reader prevents another transmission while a timed-out worker is still active. R02 native tool limits apply to each invocation, including 60 seconds for GnuPG, 30 seconds for archive inspection, and 15 seconds for each native version comparison. C2 additionally uses 30-second local Git limits. The retained inventory, revision and pair limits bound the number of native calls. REST's 30-second socket timeout limits inactivity and the R04 overall timeout limits the whole job.
 
 GitHub inventory pages, refs and individual deletion requests are separate operations. The protected workflow's shared concurrency serializes participating writers. Exact-target maintenance requires verified writer-transition and quiescence evidence before production activation. The queue alone does not establish that hold. Unrelated inventory changes may be detected at terminal verification. An independent writer can still race a read and DELETE, public delivery can lag, actual rate limits can interrupt requests, and runner interruption can leave partial results. Consolidated Arch CI must execute C1's native tests and C2's real GnuPG and native-version maintenance test. Separately authorized service qualification must verify the protected deployment contract, GitHub pagination and actual rate-limit failures, public and legacy delivery, and ambiguous deletion handling with disposable resources. Migration budgets and legacy retirement belong to later work.
+
+## Capacity planning and scalability (R06)
+
+The accepted registry baseline is 13 package families and 30 supported
+package identities, comprising 19 required and 11 optional outputs.
+Package identities are not release asset counts: an archive and its
+detached signature occupy two asset slots.
+
+Account for actual support assets, split-package outputs, retained
+generations, incoming staging assets, incomplete uploads, unresolved
+inventory and exceptional protected historical references. Do not assume
+optional outputs are absent or all generations contain identical sets.
+
+The current internal inspection ceiling remains 300 release assets.
+The service ceiling recorded at R06 reconciliation is 1000 assets per
+release; verify the current service limit before qualifying any expansion.
+
+| Observed occupancy | Planning action |
+| --- | --- |
+| Below approximately 250 assets | Retain existing architecture |
+| Approaching 250 | Qualify a possible increase to 500 |
+| Approaching 450 | Qualify a possible increase to 750 |
+| Approaching 700 | Evaluate release partitioning |
+
+These thresholds trigger engineering review, not runtime behavior.
+No increase is authorized by this document. Preserve the current
+retention policy, protected references and terminal request reserves.
+
+Before raising capacity, qualify all affected inventory pagination,
+release and asset validators, authenticated and public request budgets,
+byte limits, staging, recovery, maintenance and migration behavior.
+Include full inventories, partial final pages, ambiguous responses,
+competing changes and sufficient headroom for terminal verification.
+
+Do not reduce retention or delete protected assets to meet a capacity
+target. A blocked capacity admission requires owner review.
+
+The 79-call maintenance REST ceiling is specific to the present
+300-asset contract. The exercised two-deletion case uses 28 REST calls.
+Neither number represents the total traffic of the hosted workflow.
+Runner setup, checkout, notification and evidence transport are
+separate accounting categories.
+
+Discovery and reconciliation must be assessed at 10, 25, 50 and 100
+families. Distinguish synthetic measurements, source-derived conditional
+models and observed hosted service behavior. A fixed-size issue census
+does not demonstrate complete workflow scalability. Historical runs,
+attempts, comments, artifacts and pagination also contribute costs.
+
+Expansion decisions require actual occupancy and aggregate request,
+duration and transferred-byte evidence. Defer staggered scheduling and
+broader architecture changes until after R07. Release partitioning,
+if later justified, must preserve signed metadata references, exact
+asset identity, retention, recovery and writer authority.
+
+No new scheduler, persistent state store or orchestration service is
+required for the current capacity policy.

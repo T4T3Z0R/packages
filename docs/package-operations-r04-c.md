@@ -4,7 +4,7 @@ The final candidate publishes approved unsigned ZIPs through the shared package 
 
 The restoration, pool maintenance and history migration dispatches use the owner-reviewed `arch-repo-publish` environment, main-only eligibility and the same serialized queue as the thirteen replacement publishers. They install native Arch tools, check out the exact workflow revision and verify signatures with the public key from that revision. The shared local action hands the typed dispatch to the respective R03 callable and preserves its exit status. Recovery retains its own verification status with `publication_verified: false`.
 
-Each run exposes the callable's sanitized result and plan, when available, in the job logs and action step outputs. Completion notification runs once when the runner can execute it. The summary reports the operation's result, actual process exit and separate Pushover outcome. Missing or invalid final evidence leaves the operation unresolved for review. If a validated result and the process outcome disagree, the operation remains unresolved and the job log retains the runtime result as diagnostic evidence. Setup failure uses the workflow's checkout-independent fallback and attempts notification if curl and the Pushover credentials are available.
+Each run exposes the callable's sanitized result and plan, when available, in the job logs. The shared action exports only the verified migration approval inventory path; the internal process exit status remains available to the reporting step. Completion notification runs once when the runner can execute it. The summary reports the operation's result, actual process exit and separate Pushover outcome. Missing or invalid final evidence leaves the operation unresolved for review. If a validated result and the process outcome disagree, the operation remains unresolved and the job log retains the runtime result as diagnostic evidence. Setup failure uses the workflow's checkout-independent fallback and attempts notification if curl and the Pushover credentials are available.
 
 Migration has a 120-minute job timeout. The operation process gets 110 minutes with SIGINT at expiry and SIGKILL after another 30 seconds. The install, checkout and inventory upload steps are capped at five, two and one minutes respectively. The workflow reports GNU timeout's exit status when supervision intervenes and preserves any independently readable plan and nonzero result.
 
@@ -101,6 +101,64 @@ commits retain the bounded history walk. Receipt ancestry comparisons share
 the existing revision/comparison budget with explicit historical nominations.
 No new maintenance delete authority or publication request allocation is added.
 
+## Emergency restoration and deliberate rollback (R06)
+
+Emergency recovery responds to an interrupted or invalid publication.
+Identify the failed attempt and preserve unrelated assets and healthy
+committed successors. Remove only demonstrably owned, unreferenced partial
+assets under the existing cleanup authority. An attributable invalid
+successor may be restored automatically only through the existing bounded
+same-run recovery path.
+
+Public delivery lag, notification failure or an unsuccessful later rerun
+does not by itself establish an invalid authoritative head.
+
+Deliberate rollback is a separate owner-authorized operation and may
+restore an earlier verified signed generation even when the current head
+is healthy. Record the intended source revision, reason for rollback,
+current authoritative head and expected package distribution. Use the
+existing protected restoration dispatch and its exact revision, ancestry,
+signature, asset availability, conditional commit and public verification
+requirements. Hold competing writers and obtain fresh authorization if
+the admitted state changes.
+
+A rollback changes distribution state; it does not erase publication
+history. It is not an automatic downgrade of already installed packages.
+Review the client consequences separately. Do not infer deletion
+authority from successful restoration or automatically retry a failed
+restoration.
+
+## Exceptional manual candidate reconciliation (R06)
+
+Prefer the registered guarded reconciliation workflow. Manual closure
+is an exceptional owner-reviewed operation after separately authorized
+production activation; these instructions authorize no current writes.
+
+Establish the exact candidate issue, approved source, canonical title,
+approval state, merged source-selection PR and admitted infrastructure
+revision. Establish the successful publication run and exact completed
+attempt using independent hosted job and publication evidence. Verify the
+matching publication receipt, source identity, artifact identity and
+available package digest evidence. A comment, successful unsigned build
+or overall workflow status alone is insufficient.
+
+Inspect existing receipts before recording a manual closure. Do not
+impersonate the automation's bot-authored receipt marker or overwrite
+conflicting evidence. Record the issue, package, candidate, selection PR,
+revision, run and attempt, verified receipt and reason for manual action.
+Identify the owner as the author of this manual decision.
+
+Immediately before closure recheck the issue identity, approval state,
+main revision and publication evidence. Stop on ambiguity or competing
+changes. After separately authorized closure, read back the issue and
+verify the completed state and retained evidence.
+
+Historical publication is distinct from current distribution. A later
+rollback, superseding release, failed rerun or expired unsigned artifact
+does not automatically invalidate a previously verified publication.
+Missing evidence needed to establish that historical success requires
+owner review, not an invented receipt or another publication attempt.
+
 ## Migration approval evidence
 
 Use a verified `inspection` run at the intended main revision. In Actions, download `migration-approval-inventory-<run attempt>` and extract `approval-inventory.json`. Check that the run's actual process exit was zero and its result contains `migration_verified: true`, `outcome: inspection` and the intended `approved_revision`.
@@ -132,6 +190,32 @@ R04-D removes superseded executable infrastructure from the final candidate. Con
 9. Transition clients and verify metadata origin, signature validation, package downloads and normal upgrades. Keep the legacy originals and four metadata assets, manifest and public key available during the compatibility period.
 10. Under separate cleanup authority, verify rollback and client requirements, clean up retired support and history where allowed, and retire legacy maintenance. Apply the R04-D removals at the authorized post-migration stage.
 
+## Retirement of temporary migration infrastructure (R06)
+
+The migration workflow, its approval inventory handoff and the legacy
+writer hold machinery serve the qualified transition, not permanent
+package publication. Keep them available until verified migration,
+metadata bootstrap, replacement publisher activation, client transition
+and the separately approved rollback/compatibility window are complete.
+
+Before retirement, record the verified migration result and inventory,
+legacy and replacement workflow identities and states, signed metadata
+heads, retained rollback generations, client endpoint transition evidence
+and any unresolved assets or references.
+
+Demonstrate that remaining runtime workflows, recovery procedures,
+maintenance, tests and operational documentation do not depend on the
+temporary migration implementation. Inventory its complete dependency
+closure before removing anything. Preserve shared modules and fixtures
+that remain required by other operations.
+
+Retirement requires a separate owner-authorized change and qualification
+of the resulting revision. Do not remove legacy compatibility assets,
+disable recovery paths, delete historical evidence or revoke shared
+credentials merely because migration completed. Handle those changes
+under their own verified dependency, retention and authorization rules.
+No retirement date or production mutation is authorized by this document.
+
 ## R06 qualification
 
 - On disposable resources, exercise required owner approval, main deployment branch policy, disabled administrator bypass, shared queue behavior, exact checkout and typed event binding. Capture the actual active job names, IDs and run/attempt shapes. Verify that an omitted maintenance nomination is empty and that inspection carries the empty migration hash in the dispatch event. [GitHub deployment protections](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) · [GitHub concurrency behavior and queue capacity](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
@@ -152,3 +236,84 @@ failed required jobs or ambiguous publication results still require review.
 Historical workflows retain their original classification rules. The owner must
 review the Actions evidence and approve the protected environment regardless of
 notification delivery. Do not retry publication merely to resend an alert.
+
+## R06 accounting and proportionality
+
+### Historical operation measurements
+
+The following are component-wise observed maxima from 17 historical
+instrumented scenarios. They are not complete hosted-workflow totals,
+and the maxima need not originate from the same scenario.
+
+| Operation | Historical observed maximum REST / GraphQL / public |
+| --- | --- |
+| Publication | 39 / 2 / 100 |
+| Restoration | 16 / 1 / 88 |
+| Migration | 178 / 0 / 84 |
+| Maintenance | 39 / 0 / 56 |
+
+The historical callable ceilings were publication 99 REST, 2 GraphQL
+and 364 public requests; restoration 23, 1 and 164; migration 308,
+0 and 144; maintenance 115, 0 and 272.
+
+The revised maintenance REST ceiling is 79 rather than 115.
+The exercised two-deletion case uses 28 rather than 30 REST calls.
+See the maintenance contract for terminal reserves and writer-hold
+requirements. Historical measurements remain attributed to their
+original implementations.
+
+### Targeted simplification
+
+Repeated complete inventory reads before each maintenance deletion
+were disproportionate under a verified writer hold. Exact target
+identity and metadata-head checks now protect each deletion, while
+complete initial, preflight, ambiguous-response and terminal inventory
+verification remain necessary.
+
+Repeated family-wide issue discovery and repeated validation-history
+censuses within one planning pass added avoidable traffic. Reuse
+operation-local observations, but independently revalidate authority
+before writes and on fresh reconciliation passes.
+
+Notification delivery is not signing authority. A failed notification
+must not erase successful publication evidence or force republication.
+
+Exporting complete operator result and plan JSON as unused action
+outputs added duplication and output-size pressure. Retain sanitized
+logs, summaries, process outcomes and the consumed migration inventory
+output instead.
+
+The separate WezTerm metadata fetch duplicated source acquisition.
+Version verification now uses the actual build source before compilation.
+The isolated same-source experiment measured 0.958821 seconds for
+the former preflight and 0.026912 seconds for the reused-tree check.
+It avoided one explicit fetch and 6,215,296 bytes of Git pack storage.
+These are single-run portable measurements, not total wire traffic
+or end-to-end hosted build savings.
+
+### Safeguards retained
+
+Preserve conditional metadata commits, authenticated signed metadata,
+exact asset identity, authoritative readback, bounded public convergence,
+ownership evidence, preservation after ambiguous mutations, protected
+references and sufficient terminal request capacity.
+
+Do not replace these controls with blind retries or unrestricted cleanup.
+No persistent ledger, recovery daemon, notification database, external
+scheduler or generalized orchestration service is warranted.
+
+### Outstanding complete-operation qualification
+
+Callable budgets alone do not establish aggregate workflow bounds.
+Account separately for discovery, pagination, historical attempts,
+source selection, dispatch, reconciliation, issue closure, notifications,
+artifact transfers, Git transport and runner setup.
+
+Synthetic scaling observations and conditional request models must
+remain distinguishable from actual service measurements. The complete
+reconciliation scaling and aggregate service-accounting obligations
+remain open. Opaque hosted-service traffic is not assigned a fabricated
+finite request ceiling.
+
+Production writer-transition and authority qualification remain
+mandatory. No production activation follows from this accounting record.
