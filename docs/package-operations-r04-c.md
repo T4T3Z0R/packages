@@ -310,10 +310,51 @@ source selection, dispatch, reconciliation, issue closure, notifications,
 artifact transfers, Git transport and runner setup.
 
 Synthetic scaling observations and conditional request models must
-remain distinguishable from actual service measurements. The complete
-reconciliation scaling and aggregate service-accounting obligations
-remain open. Opaque hosted-service traffic is not assigned a fabricated
+remain distinguishable from actual service measurements. Synthetic reconciliation scaling is complete.
+Aggregate hosted service-accounting obligations remain open. Opaque hosted-service traffic is not assigned a fabricated
 finite request ceiling.
 
 Production writer-transition and authority qualification remain
 mandatory. No production activation follows from this accounting record.
+
+### Reconciliation scaling measurements
+
+The synthetic fixture uses one or three candidates per family,
+100 unrelated historical runs per family, and two relevant
+publication attempts per candidate.
+
+| Families | Candidates | Planning REST | Closure REST | Repeat no-op REST |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 10 | 82 | 373 | 2 |
+| 10 | 30 | 202 | 1073 | 2 |
+| 25 | 25 | 202 | 928 | 2 |
+| 25 | 75 | 502 | 2678 | 2 |
+| 50 | 50 | 402 | 1853 | 2 |
+| 50 | 150 | 1004 | 5655 | 3 |
+| 100 | 100 | 804 | 3905 | 3 |
+| 100 | 300 | 2008 | 12509 | 5 |
+
+For this fixture only, with F families, C candidates and
+P = floor(C / 100) + 1, planning costs 2P + 2F + 6C REST calls.
+Closure including its initial plan costs
+1 + planning + C(27 + 2P). The repeat no-op costs 1 + P.
+
+The stress cases do not establish universal request ceilings.
+Actual historical attempts, pagination and retained evidence affect
+consumption. Expansion beyond the current registry requires new
+aggregate qualification against applicable service quotas.
+
+### Live read-only accounting
+
+Against production revision 154947b58380af8e309cafd454484d2e8988966f,
+the revised evaluator examined 124 historical runs across all 13
+registered families. Validation and reconciliation consumed 17 REST
+client invocations and 1,707,227 response payload bytes. Two additional
+main-reference guard reads were outside that measurement.
+
+Reconciliation required one issue-history request and found no
+approved issues requiring closure. No live writes were performed.
+All measured operations completed without blockers.
+
+These observations do not establish complete hosted workflow traffic,
+HTTP wire bytes, future history sizes or live mutation behavior.
