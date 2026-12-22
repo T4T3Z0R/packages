@@ -28,6 +28,7 @@ jobs:
   validate:
     name: Validate unsigned candidate
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     container:
       image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13

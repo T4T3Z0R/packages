@@ -15,7 +15,7 @@ from functools import cache
 from pathlib import Path
 
 from evaluate_validation import REPOSITORY, evaluate, historical_identity
-from github_validation_history import github_api
+from github_validation_history import github_api, HistoryBudget
 from package_fingerprint import fingerprint
 from release_approval_policy import verify as verify_approval_policy
 from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
@@ -163,7 +163,8 @@ def main():
     def history_identity(sha, name):
         return historical_identity(root, sha, name)
 
-    ledger = evaluate(github_api, REPOSITORY, package, target, history_identity)
+    history_api = HistoryBudget()
+    ledger = evaluate(history_api, REPOSITORY, package, target, history_identity)
     result = request(original_plan, manifest, paths, ledger['decision'])
     if 'request' not in result:
         print(json.dumps(result, sort_keys=True))
@@ -179,7 +180,7 @@ def main():
     verify_approval_policy(github_api)
     # Detect release-history changes during approval verification.
     # This narrows the dispatch race but is not an atomic lock.
-    fresh_ledger = evaluate(github_api, REPOSITORY, package, target, history_identity)
+    fresh_ledger = evaluate(history_api, REPOSITORY, package, target, history_identity)
     require(isinstance(fresh_ledger, dict) and
             fresh_ledger == ledger,
             'Release history changed before dispatch')

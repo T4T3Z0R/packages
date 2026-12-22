@@ -119,6 +119,10 @@ class ProtectedDispatchTests(unittest.TestCase):
                     return
 
                 self.assertEqual(history.call_count, 2)
+                self.assertIs(
+                    history.call_args_list[0].args[0],
+                    history.call_args_list[1].args[0],
+                )
                 post.assert_called_once()
                 args, kwargs = post.call_args
 

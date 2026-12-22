@@ -137,6 +137,8 @@ class WorkflowParityTests(unittest.TestCase):
                     header = header.replace("        required: true\n", "        required: true\n        default: latest\n", 1)
                 self.assertEqual(header, original.split("\npermissions:")[0])
                 self.assertIn(f"    name: {contract.validation_job}\n", job(current, "validate"))
+                self.assertIn("timeout-minutes: 120",
+                              job(current, "validate"))
                 alert = job(current, "approval-ready")
                 self.assertIn("    if: >-\n      github.event_name == 'workflow_dispatch' &&\n"
                               "      github.ref == 'refs/heads/main' &&\n      inputs.publish == true\n", alert)
@@ -484,6 +486,7 @@ class WorkflowParityTests(unittest.TestCase):
         self.assertIn("ARCH_REPO_SIGNING_KEY: ${{ inputs.signing-key }}", publish)
         self.assertIn("ARCH_REPO_SIGNING_PASSPHRASE: ${{ inputs.signing-passphrase }}", publish)
         self.assertNotIn("continue-on-error", publish)
+        self.assertIn("timeout --signal=INT --kill-after=30s 105m", publish)
         self.assertEqual(completion.count("if: always()"), 2)
         self.assertEqual(completion.count("continue-on-error: true"), 2)
         self.assertIn("NOTIFICATION_STATUS: ${{ steps.notification.outcome }}", completion)

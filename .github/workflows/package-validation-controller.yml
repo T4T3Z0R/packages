@@ -90,7 +90,7 @@ jobs:
               evaluate,
               historical_identity,
           )
-          from github_validation_history import github_api
+          from github_validation_history import HistoryBudget
           from package_fingerprint import fingerprint
           from select_package_validation import select_revisions
 
@@ -120,6 +120,7 @@ jobs:
           )
 
           results = []
+          history_api = HistoryBudget()
 
           for package in packages:
               target = fingerprint(
@@ -127,7 +128,7 @@ jobs:
               )
 
               result = evaluate(
-                  github_api,
+                  history_api,
                   REPOSITORY,
                   package,
                   target,

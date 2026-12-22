@@ -865,6 +865,49 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn("invalid token", output.getvalue())
 
 
+class InterruptionReportingTests(unittest.TestCase):
+    def test_interruption_preserves_known_result_identities(self):
+        api = Mock()
+        public = Mock()
+        api.report.return_value = {"rest_attempts": 3}
+        public.report.return_value = {}
+
+        def interrupt(api, public, prepared, result):
+            result.predecessor = BASE
+            result.expected_head = BASE
+            result.observed_head = BASE
+            result.confirmed_assets = {"candidate.pkg.tar.zst": 42}
+            raise KeyboardInterrupt
+
+        output = StringIO()
+
+        with (
+            patch("publication_orchestration.prepare_publication",
+                  return_value=nullcontext(object())),
+            patch("publication_orchestration.publish_prepared",
+                  side_effect=interrupt),
+        ):
+            code = run_publisher(
+                output=output, api=api, public=public,
+                package="broot", environ={},
+            )
+
+        report = json.loads(output.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual(report["outcome"], "unresolved")
+        self.assertEqual(report["reason"], "operation_interrupted")
+        self.assertEqual(report["predecessor"], BASE)
+        self.assertEqual(report["confirmed_assets"],
+                         {"candidate.pkg.tar.zst": 42})
+        self.assertFalse(report["publication_verified"])
+        self.assertFalse(report["restoration_verified"])
+        self.assertTrue(report["owner_attention"])
+        self.assertEqual(report["cleanup"], "preserved")
+
+        api.report.assert_called_once_with()
+        public.report.assert_called_once_with()
+
+
 class BoundariesTests(unittest.TestCase):
     def test_commit_boundary_rejects_duplicate_missing_unexpected_and_non_bytes(self):
         service = Service()

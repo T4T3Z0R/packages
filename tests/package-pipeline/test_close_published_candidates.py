@@ -1,4 +1,6 @@
 import copy
+import json
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -6,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
-from close_published_candidates import apply, receipt
+from close_published_candidates import apply, receipt, write_result_file
 
 REV = "a" * 40
 CANDIDATE = "b" * 40
@@ -226,6 +228,121 @@ class ClosureTests(unittest.TestCase):
             [method for _, method, _ in self.writes],
             ["POST", "PATCH"],
         )
+
+
+    def test_plan_reported_once_before_writes(self):
+        plans = []
+
+        def record(plan):
+            self.assertEqual(self.writes, [])
+            plans.append(copy.deepcopy(plan))
+
+        apply(ROOT, self.api, self.mutate, REV,
+              planner=self.planner, on_plan=record)
+
+        self.assertEqual(plans, [[RECORD]])
+        self.assertEqual(self.planner_calls, [None, 26, 26])
+
+    def test_plan_reporting_failure_prevents_writes(self):
+        def fail(plan):
+            raise OSError("Plan reporting failed")
+
+        with self.assertRaises(OSError):
+            apply(ROOT, self.api, self.mutate, REV,
+                  planner=self.planner, on_plan=fail)
+
+        self.assertEqual(self.writes, [])
+
+
+    def test_insufficient_budget_defers_before_writes(self):
+        with self.assertRaisesRegex(ValueError, "deferred"):
+            apply(ROOT, self.api, self.mutate, REV,
+                  planner=self.planner,
+                  can_start=lambda: False)
+
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.issue["state"], "open")
+
+    def test_verified_result_reported_after_readback(self):
+        reported = []
+
+        def record(results):
+            self.assertEqual(self.issue["state"], "closed")
+            reported.append(copy.deepcopy(results))
+
+        result = apply(ROOT, self.api, self.mutate, REV,
+                       planner=self.planner, on_result=record)
+
+        self.assertEqual(reported, [result])
+
+
+    def test_persisted_result_is_valid_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            for records in ([], [RECORD]):
+                write_result_file(path, records)
+                self.assertEqual(json.loads(path.read_text()), records)
+                self.assertTrue(path.read_bytes().endswith(b"\n"))
+                self.assertFalse(path.with_suffix(".tmp").exists())
+
+    def test_interrupted_receipt_resumes_without_duplicate(self):
+        original = self.mutate
+
+        def interrupted(endpoint, method, data):
+            result = original(endpoint, method, data)
+            if method == "POST":
+                raise TimeoutError("Simulated lost response")
+            return result
+
+        with self.assertRaises(TimeoutError):
+            apply(ROOT, self.api, interrupted, REV,
+                  planner=self.planner)
+
+        self.assertEqual(self.issue["state"], "open")
+        self.assertEqual(len(self.comments), 1)
+
+        self.writes.clear()
+        self.run_writer()
+
+        self.assertEqual(len(self.comments), 1)
+        self.assertEqual(self.issue["state"], "closed")
+        self.assertEqual(
+            [method for _, method, _ in self.writes], ["PATCH"]
+        )
+
+    def test_budget_stop_preserves_completed_results(self):
+        second = copy.deepcopy(RECORD)
+        second["issue_number"] = 27
+        self.records.append(second)
+        reported = []
+
+        def planner(root, api, revision, *, issue=None):
+            if issue is None:
+                return copy.deepcopy(self.records)
+            return [copy.deepcopy(RECORD)]
+
+        starts = iter([True, False])
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+
+            def record(results):
+                write_result_file(path, results)
+                reported.extend(copy.deepcopy(results))
+
+            with self.assertRaisesRegex(ValueError, "deferred"):
+                apply(ROOT, self.api, self.mutate, REV,
+                      planner=planner,
+                      can_start=lambda: next(starts),
+                      on_result=record)
+
+            self.assertEqual(json.loads(path.read_text()), reported)
+            self.assertEqual(len(reported), 1)
+            self.assertEqual(reported[0]["issue_number"], 26)
+            self.assertEqual(
+                [method for _, method, _ in self.writes],
+                ["POST", "PATCH"],
+            )
 
 
 if __name__ == "__main__":

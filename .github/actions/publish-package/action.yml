@@ -71,7 +71,8 @@ runs:
         PUBLISHER_SCRATCH: ${{ steps.candidate.outputs.scratch }}
       run: |
         umask 077
-        exec python3 -B scripts/package-pipeline/publisher_workflow.py publish "$PUBLISHER_SCRATCH"
+        exec timeout --signal=INT --kill-after=30s 105m \
+          python3 -B scripts/package-pipeline/publisher_workflow.py publish "$PUBLISHER_SCRATCH"
 
     - name: Send Pushover publication result
       id: notification

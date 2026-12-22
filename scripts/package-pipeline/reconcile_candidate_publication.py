@@ -11,7 +11,7 @@ from candidate_issue_state import classify as classify_issue
 from evaluate_validation import ACTIVE_STATUSES, completed_attempts, historical_identity
 from github_candidate_issues import issue_history
 from github_validation_history import (
-    github_api,
+    HistoryBudget,
     validation_runs,
 )
 from merged_selection_validation import (
@@ -337,15 +337,17 @@ def main():
 
     root = Path(__file__).resolve().parents[2]
 
+    api = HistoryBudget(max_requests=600, seconds=900)
+
     require(
-        github_api(
+        api(
             f"repos/{REPO}/branches/main"
         )["commit"]["sha"] == args.revision,
         "Production main moved",
     )
 
     print(json.dumps(
-        reconcile(root, github_api, args.revision),
+        reconcile(root, api, args.revision),
         indent=2,
         sort_keys=True,
     ))

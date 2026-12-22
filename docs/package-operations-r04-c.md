@@ -358,3 +358,59 @@ All measured operations completed without blockers.
 
 These observations do not establish complete hosted workflow traffic,
 HTTP wire bytes, future history sizes or live mutation behavior.
+
+### Final R06 validation and reconciliation budgets
+
+The validation-history reader defaults to a 30-second subprocess
+timeout. Standalone evaluation and controller-wide family evaluation
+each receive an aggregate 200-invocation, 300-second history budget.
+
+Both release-history evaluations in the release-approval process
+share one allocation. Separate approval checks, dispatch and workflow
+setup are outside that history allocation.
+
+Reconciliation receives a shared 600-invocation, 900-second allocation
+covering its planner, evidence rechecks and issue operations.
+Individual requests receive at most 30 seconds.
+
+Starting another issue requires at least 100 remaining invocations
+and 120 remaining seconds. This is an admission threshold, not
+a guaranteed terminal reserve for arbitrary history sizes.
+
+Exhaustion stops processing. Previously verified closures remain
+recorded. An interrupted receipt can be reconciled on a later run.
+A sufficiently large inventory may require operator intervention.
+
+The standalone duplicate reconciliation plan has been removed.
+The actual initial closure plan is recorded before any writes.
+
+For the earlier synthetic fixture, previous workflow demand was
+1 + planning + closure, including the separate main-reference guard.
+Revised unconstrained demand is 1 + closure.
+
+| Families | Candidates | Previous demand | Revised demand |
+| ---: | ---: | ---: | ---: |
+| 13 | 13 | 591 | 485 |
+| 13 | 39 | 1657 | 1395 |
+| 25 | 25 | 1131 | 929 |
+| 25 | 75 | 3181 | 2679 |
+| 50 | 50 | 2256 | 1854 |
+| 50 | 150 | 6660 | 5656 |
+| 100 | 100 | 4710 | 3906 |
+| 100 | 300 | 14518 | 12510 |
+
+These are modeled demands before enforcement, not measured traffic.
+The reconciliation callable admits at most 600 client invocations;
+the external main-reference guard adds one separately counted call.
+
+Client invocation counts are not HTTP wire-request counts.
+Git processing, runner setup, action internals, artifact transfers,
+other workflows and service-side behavior remain separate obligations.
+
+Native qualification and operational activation remain outstanding.
+
+### Unsigned validation job deadlines
+
+All thirteen package families use the existing 120-minute
+unsigned validation job deadline. This bounds job execution
+but does not guarantee evidence upload after cancellation.

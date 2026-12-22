@@ -5,9 +5,10 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
-from github_validation_history import github_api
+from github_validation_history import HistoryBudget
 from merged_selection_validation import collection
 from reconcile_candidate_publication import (
     REPO,
@@ -17,7 +18,7 @@ from reconcile_candidate_publication import (
 )
 
 
-def write_api(endpoint, method, payload):
+def write_api(endpoint, method, payload, *, timeout=30):
     result = subprocess.run(
         [
             "gh", "api", "--method", method,
@@ -27,6 +28,7 @@ def write_api(endpoint, method, payload):
         text=True,
         capture_output=True,
         check=True,
+        timeout=timeout,
     )
     return json.loads(result.stdout)
 
@@ -68,14 +70,23 @@ def receipt(record):
     return marker, body
 
 
-def apply(root, api, mutate, revision, *, planner=reconcile):
+def apply(root, api, mutate, revision, *, planner=reconcile, on_plan=None,
+          can_start=None, on_result=None):
     verify_main(api, revision)
     initial = planner(root, api, revision)
+    if on_plan is not None:
+        on_plan(initial)
     results = []
 
     for record in initial:
         if record["decision"] != "close_published":
             continue
+
+        if can_start is not None and not can_start():
+            raise ValueError(
+                "Insufficient reconciliation budget; "
+                "remaining issues deferred"
+            )
 
         number = record["issue_number"]
         endpoint = f"repos/{REPO}/issues/{number}"
@@ -198,12 +209,26 @@ def apply(root, api, mutate, revision, *, planner=reconcile):
             "decision": "closed_published",
         })
 
+        if on_result is not None:
+            on_result(results)
+
     return results
+
+
+def write_result_file(path, results):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(results, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--revision", required=True)
+    parser.add_argument("--plan-output", type=Path)
+    parser.add_argument("--result-output", type=Path)
     args = parser.parse_args()
 
     require(
@@ -217,9 +242,34 @@ def main():
 
     root = Path(__file__).resolve().parents[2]
 
-    result = apply(
-        root, github_api, write_api, args.revision
-    )
+    def record_plan(plan):
+        if args.plan_output is not None:
+            args.plan_output.write_text(
+                json.dumps(plan, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+    def record_results(results):
+        if args.result_output is not None:
+            write_result_file(args.result_output, results)
+
+    api = HistoryBudget(max_requests=600, seconds=900)
+    record_results([])
+
+    try:
+        result = apply(
+            root, api,
+            lambda *args: api.invoke(write_api, *args),
+            args.revision,
+            on_plan=record_plan,
+            on_result=record_results,
+            can_start=lambda: api.can_start(
+                requests=100, seconds=120
+            ),
+        )
+    finally:
+        print(f"Reconciliation API invocations: {api.requests}",
+              file=sys.stderr)
 
     print(json.dumps(result, indent=2, sort_keys=True))
 

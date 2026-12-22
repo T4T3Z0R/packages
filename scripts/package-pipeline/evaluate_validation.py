@@ -9,7 +9,7 @@ from functools import cache
 from pathlib import Path
 
 from github_validation_history import (
-    github_api,
+    HistoryBudget,
     run_artifacts,
     run_attempt_evidence,
     validation_runs,
@@ -294,7 +294,7 @@ def main():
     target = fingerprint(root, current, args.package)
 
     result = evaluate(
-        github_api,
+        HistoryBudget(),
         REPOSITORY,
         args.package,
         target,
