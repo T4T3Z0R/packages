@@ -1,0 +1,129 @@
+name: Migrate signed package history
+
+on:
+  workflow_dispatch:
+    inputs:
+      migrate:
+        description: Explicitly authorize migration inspection or copy
+        type: boolean
+        required: true
+        default: false
+      copy:
+        description: Copy approved original assets when true, inspect when false
+        type: boolean
+        required: true
+        default: false
+      writers_quiesced:
+        description: Attest that legacy and other writers are held for copy
+        type: boolean
+        required: true
+        default: false
+      expected_revision:
+        description: Exact approved main revision
+        type: string
+        required: true
+      inventory_sha256:
+        description: Approval inventory SHA-256 for copy, empty for inspection
+        type: string
+        required: false
+        default: ''
+
+jobs:
+  migrate:
+    name: Migrate signed package history
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.migrate == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment:
+      name: arch-repo-publish
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: arch-repo-publish
+      cancel-in-progress: false
+      queue: max
+    container:
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install operation dependencies
+        id: setup
+        timeout-minutes: 5
+        run: pacman -Syu --noconfirm --needed git gnupg python libarchive zstd
+
+      - name: Checkout package infrastructure
+        id: checkout
+        timeout-minutes: 2
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          clean: true
+          persist-credentials: false
+
+      - name: Run protected operation
+        id: operation
+        uses: ./.github/actions/package-operation
+        with:
+          operation: migrate
+          workflow-inputs: ${{ toJSON(inputs) }}
+          pushover-token: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          pushover-user: ${{ secrets.PUSHOVER_USER_KEY }}
+
+      - name: Upload verified migration approval inventory
+        if: ${{ !cancelled() && steps.operation.outputs.approval-inventory != '' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: migration-approval-inventory-${{ github.run_attempt }}
+          path: ${{ steps.operation.outputs.approval-inventory }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Report protected operation setup failure
+        id: setup-report
+        if: >-
+          failure() && !cancelled() && steps.operation.outcome == 'skipped' &&
+          (steps.setup.outcome == 'failure' || steps.checkout.outcome == 'failure')
+        continue-on-error: true
+        working-directory: /tmp
+        env:
+          OPERATION_TITLE: Package history migration
+          FAILED_SETUP_STEP: ${{ steps.checkout.outcome == 'failure' && 'infrastructure checkout' || 'dependency installation' }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+        run: |
+          report() {
+            printf '%s\n' "$1"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY" || :
+          }
+
+          result='{"outcome":"unresolved","reason":"setup_failed","owner_attention":true}'
+          printf 'result=%s\nexit_status=unavailable\n' "$result"
+          message="$OPERATION_TITLE is unresolved. The result is unavailable because $FAILED_SETUP_STEP failed."
+          report "## $OPERATION_TITLE"
+          report ''
+          report "$message"
+          if ! command -v curl >/dev/null || [[ -z "$PUSHOVER_APP_TOKEN" || -z "$PUSHOVER_USER_KEY" ]]; then
+            report '- Pushover notification unavailable (curl or credentials missing)'
+            exit 0
+          fi
+          if status="$(curl -q --silent --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            --form-string "token=$PUSHOVER_APP_TOKEN" \
+            --form-string "user=$PUSHOVER_USER_KEY" \
+            --form-string "title=$OPERATION_TITLE" \
+            --form-string "message=$message" \
+            --form-string "url=https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --form-string 'url_title=View operation run' \
+            https://api.pushover.net/1/messages.json)" && [[ "$status" == 200 ]]; then
+            report '- Pushover notification accepted'
+          else
+            report '- Pushover notification failed'
+            exit 1
+          fi
