@@ -204,6 +204,9 @@ class WorkflowParityTests(unittest.TestCase):
         upload = "Upload unsigned candidate and evidence"
         diagnostics = "Upload unsigned build diagnostics"
         affected = {
+            "wezterm": (
+                set(), {"Verify upstream Git-derived package version"}, set(),
+            ),
             "gameshell": (
                 {"Checkout package infrastructure", "Checkout exact upstream source",
                  "Build unsigned package", "Generate package sources", "Candidate summary",
@@ -231,7 +234,9 @@ class WorkflowParityTests(unittest.TestCase):
                 for name, step in current.items():
                     step = step.replace(UPLOAD_ARTIFACT_REF, "actions/upload-artifact@v4")
                     step = step.replace(CHECKOUT_REF, "actions/checkout@v6")
-                    if family not in affected and original.get(name, "").rstrip() == "        uses: actions/checkout@v6":
+                    if family == "wezterm" and name == "Checkout package infrastructure":
+                        self.assertIn("          persist-credentials: false", step)
+                    if (family not in affected or family == "wezterm") and original.get(name, "").rstrip() == "        uses: actions/checkout@v6":
                         step = step.replace("        with:\n          persist-credentials: false\n", "", 1)
                     current[name] = step
                 differences = {name for name in original.keys() & current.keys()

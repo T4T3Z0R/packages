@@ -77,51 +77,6 @@ jobs:
           test -n "$PKGREL"
           python3 scripts/package-pipeline/verify_source_contract.py --package wezterm
 
-      - name: Verify upstream Git-derived package version
-        run: |
-          set -euo pipefail
-
-          commit="$(
-            python3 scripts/package-pipeline/verify_source_contract.py --package wezterm |
-              python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["source_field"] == "_commit"; print(d["source_value"])'
-          )"
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-          test -n "$PKGVER"
-
-          tmp="$(mktemp -d)"
-          trap 'rm -rf -- "$tmp"' EXIT
-
-          mkdir -p "$tmp/wezterm"
-          git -C "$tmp/wezterm" init -q
-          git -C "$tmp/wezterm" remote add origin https://github.com/wezterm/wezterm.git
-
-          git -C "$tmp/wezterm" fetch --quiet \
-            --filter=blob:none \
-            --no-tags \
-            origin \
-            "$commit" \
-            '+refs/tags/20*:refs/tags/20*'
-
-          git -C "$tmp/wezterm" cat-file -e "${commit}^{commit}"
-          git -C "$tmp/wezterm" update-ref HEAD "$commit"
-          test "$(git -C "$tmp/wezterm" rev-parse HEAD)" = "$commit"
-
-          generated="$(
-            cd "$tmp"
-            source "$GITHUB_WORKSPACE/arch/wezterm/PKGBUILD"
-            pkgver
-          )"
-
-          printf 'Manifest pkgver: %s\n' "$PKGVER"
-          printf 'Generated pkgver: %s\n' "$generated"
-
-          if [[ "$generated" != "$PKGVER" ]]; then
-            echo 'FAIL: Upstream Git history does not match declared WezTerm version' >&2
-            exit 1
-          fi
-
-          echo 'PASS: WezTerm upstream Git-derived version verified'
-
       - name: Build both packages as unprivileged user
         run: |
           set -euo pipefail

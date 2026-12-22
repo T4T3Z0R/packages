@@ -95,7 +95,6 @@ jobs:
           }
 
           result='{"outcome":"unresolved","reason":"setup_failed","owner_attention":true}'
-          printf 'result=%s\nexit_status=unavailable\n' "$result" >> "$GITHUB_OUTPUT" || :
           printf 'result=%s\nexit_status=unavailable\n' "$result"
           message="$OPERATION_TITLE is unresolved. The result is unavailable because $FAILED_SETUP_STEP failed."
           report "## $OPERATION_TITLE"

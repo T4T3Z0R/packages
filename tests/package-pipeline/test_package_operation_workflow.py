@@ -74,6 +74,9 @@ class RegistrationTests(unittest.TestCase):
         self.assertIn('mktemp -d /tmp/packages-operation.XXXXXXXX', shared)
         self.assertIn("umask 077", shared)
         self.assertIn("TMPDIR: ${{ steps.scratch.outputs.directory }}", shared)
+        exports = shared.split("\noutputs:\n", 1)[1].split("\nruns:", 1)[0]
+        self.assertEqual(re.findall(r"^  ([\w-]+):$", exports, re.M),
+                         ["approval-inventory"])
 
     def test_all_protected_jobs_share_serialization_and_legacy_paths(self):
         publishers = {f".github/workflows/{contract.workflow}": "publish" for contract in CONTRACTS.values()}
@@ -127,6 +130,8 @@ class RegistrationTests(unittest.TestCase):
                     result = run_step(fallback, scratch, env)
                     self.assertEqual(result.returncode, int(status == "500"), result.stderr)
                     self.assertIn('"outcome":"unresolved"', result.stdout)
+                    self.assertIn("exit_status=unavailable", result.stdout)
+                    self.assertFalse((scratch / "output").exists())
                     self.assertIn(f"result is unavailable because {stage} failed", result.stdout)
                     self.assertNotIn("fixture-token", result.stdout + result.stderr)
                     if status is None:
@@ -281,12 +286,13 @@ class HandoffTests(unittest.TestCase):
                     self.assertEqual(workflow.main("report", key, str(self.scratch)), 0)
                 send.assert_called_once()
                 self.assertIn("Unresolved.", send.call_args.args[0]["message"])
-                outputs = dict(row.split("=", 1) for row in Path(env["GITHUB_OUTPUT"]).read_text().splitlines())
-                self.assertEqual(json.loads(outputs["result"]), {
+                self.assertFalse(Path(env["GITHUB_OUTPUT"]).exists())
+                logged_result, = [row.removeprefix("result=")
+                                  for row in log.getvalue().splitlines()
+                                  if row.startswith("result=")]
+                self.assertEqual(json.loads(logged_result), {
                     "outcome": "unresolved", "reason": "process_result_disagreement", "owner_attention": True,
                 })
-                self.assertNotIn("runtime_result_disagreement", outputs)
-                self.assertNotIn("approval_inventory", outputs)
                 logged, = [row.split("=", 1)[1] for row in log.getvalue().splitlines()
                            if row.startswith("runtime_result_disagreement=")]
                 self.assertEqual(json.loads(logged), original)
@@ -353,6 +359,11 @@ class HandoffTests(unittest.TestCase):
                 evidence.write_bytes(content)
                 self.assertEqual(workflow.main("report", "migrate", str(self.scratch)), 0)
             self.assertEqual("approval_inventory=" in log.getvalue(), content == data)
+            output = Path(self.env["GITHUB_OUTPUT"])
+            if content == data:
+                self.assertEqual(output.read_text(), f"approval_inventory={evidence}\\n".replace("\\n", "\n"))
+            else:
+                self.assertFalse(output.exists())
             summary = Path(self.env["GITHUB_STEP_SUMMARY"]).read_text().splitlines()[-1]
             if content == data:
                 self.assertIn("verified locally", summary)
@@ -364,8 +375,7 @@ class HandoffTests(unittest.TestCase):
         value = workflow.MaintenanceResult(outcome="blocked", plan={"unresolved": []})
         expected = self.result("maintain", value)
         env = self.env | {"OPERATION_STATUS": "failure", "OPERATION_EXIT": "1"}
-        with patch.dict(os.environ, env), patch.object(workflow, "STEP_OUTPUT_LIMIT", 20), \
-                redirect_stdout(io.StringIO()) as log:
+        with patch.dict(os.environ, env), redirect_stdout(io.StringIO()) as log:
             self.assertEqual(workflow.main("report", "maintain", str(self.scratch)), 0)
         first_line = log.getvalue().splitlines()[0]
         self.assertEqual(json.loads(first_line.removeprefix("result=")), expected)

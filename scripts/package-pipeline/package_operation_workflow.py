@@ -23,7 +23,6 @@ MAINTENANCE_KEYS = asdict(MaintenanceResult()).keys() | {"maintenance_verified",
 MIGRATION_KEYS = asdict(MigrationResult()).keys() | {"migration_verified"}
 INVENTORY_FILE = "approval-inventory.json"
 EVIDENCE_LIMIT = 1024 * 1024
-STEP_OUTPUT_LIMIT = 240 * 1024  # Leave room for both JSON outputs in the Actions output allowance.
 EVIDENCE_ERRORS = (OSError, RecursionError, TypeError, ValueError)
 
 
@@ -119,20 +118,17 @@ def completion(operation, scratch, step_status):
     return None, {"outcome": "unresolved", "reason": reason, "owner_attention": True}, diagnostic
 
 
-def emit(name, value):
-    print(f"{name}={value}", flush=True)
-    if len(value) > STEP_OUTPUT_LIMIT:
-        print(f"::notice::The complete {name} exceeds the step output limit and is available in the job log")
-        return
+def emit_approval_inventory(path):
+    print(f"approval_inventory={path}", flush=True)
     with suppress(KeyError, OSError):
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-            output.write(f"{name}={value}\n")
+            output.write(f"approval_inventory={path}\n")
 
 
 def report(operation, scratch, line, result, diagnostic):
     if line is None:
         line = json.dumps(result, sort_keys=True)
-    emit("result", line)
+    print(f"result={line}", flush=True)
     if diagnostic is not None:
         print(f"runtime_result_disagreement={diagnostic}", flush=True)
 
@@ -140,7 +136,7 @@ def report(operation, scratch, line, result, diagnostic):
         with suppress(*EVIDENCE_ERRORS):
             plan_line, plan = read_json_line(scratch / "plan.json", EVIDENCE_LIMIT)
             if isinstance(plan, dict) and (result["outcome"] == "unresolved" or plan == result.get("plan")):
-                emit("plan", plan_line)
+                print(f"plan={plan_line}", flush=True)
 
     details = {
         "restore": ("operation", "publication_verified", "restoration_verified", "recovery", "predecessor",
@@ -184,7 +180,7 @@ def report(operation, scratch, line, result, diagnostic):
         except (*EVIDENCE_ERRORS, KeyError):
             summary.append("- Approval inventory evidence — unavailable")
         else:
-            emit("approval_inventory", str(scratch / INVENTORY_FILE))
+            emit_approval_inventory(scratch / INVENTORY_FILE)
             summary.append(
                 "- Approval inventory evidence — verified locally. Confirm successful publication "
                 "in the subsequent artifact upload step."

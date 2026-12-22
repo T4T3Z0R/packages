@@ -14,18 +14,6 @@ inputs:
     description: Pushover user key
     required: true
 outputs:
-  result:
-    description: Structured operation result
-    value: ${{ steps.report.outputs.result }}
-  plan:
-    description: Sanitized operation plan, when available
-    value: ${{ steps.report.outputs.plan }}
-  exit-status:
-    description: Exit status of the operation process or its supervisor
-    value: ${{ steps.execute.outputs.exit_status }}
-  notification-outcome:
-    description: Outcome of the completion notification step
-    value: ${{ steps.notification.outcome }}
   approval-inventory:
     description: Private path of the verified migration approval inventory, when available
     value: ${{ steps.report.outputs.approval_inventory }}
