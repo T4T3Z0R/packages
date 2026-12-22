@@ -17,6 +17,20 @@ REPORT = [
 ]
 
 
+def issue_reader(test, issues, requests):
+    def api(endpoint):
+        requests.append(endpoint)
+        if endpoint == (
+            "repos/T4T3Z0R/packages/issues?state=all"
+            "&sort=created&direction=asc&per_page=100&page=1"
+        ):
+            return list(issues)
+        if endpoint == "repos/T4T3Z0R/packages/issues/42":
+            return next(item for item in issues if item["number"] == 42)
+        test.fail(f"Unexpected API endpoint: {endpoint}")
+    return api
+
+
 class CandidateWriteSelectionTests(unittest.TestCase):
     def test_exact_candidate_selected(self):
         self.assertEqual(select(REPORT, "wezterm", NEW), [REPORT[1]])
@@ -87,10 +101,13 @@ class CandidateWriteSelectionTests(unittest.TestCase):
             return issue
 
         selected = select(REPORT, "wezterm", NEW)
-        first = run(selected, lambda _: list(issues),
-                    creator=creator, allow_create=True)
-        second = run(selected, lambda _: list(issues),
-                     creator=creator, allow_create=True)
+        requests = []
+        api = issue_reader(self, issues, requests)
+        first = run(selected, api, creator=creator, allow_create=True)
+        second = run(selected, api, creator=creator, allow_create=True)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(requests[2], "repos/T4T3Z0R/packages/issues/42")
         self.assertEqual(first[0]["action"], "created")
         self.assertEqual(first[0]["issue_number"], 42)
         self.assertEqual(second[0]["action"], "existing")
@@ -110,8 +127,13 @@ class CandidateWriteSelectionTests(unittest.TestCase):
         def forbidden(*args):
             self.fail("Unexpected GitHub write")
 
-        result = run(selected, lambda _: history,
-                     creator=forbidden, allow_create=True)
+        requests = []
+        result = run(
+            selected, issue_reader(self, history, requests),
+            creator=forbidden, allow_create=True,
+        )
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1], "repos/T4T3Z0R/packages/issues/42")
         self.assertEqual(result[0]["action"], "existing")
         self.assertEqual(result[0]["decision"], "denied")
 
