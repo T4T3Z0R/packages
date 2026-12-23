@@ -128,6 +128,27 @@ Review the client consequences separately. Do not infer deletion
 authority from successful restoration or automatically retry a failed
 restoration.
 
+## Automatic candidate reconciliation (R07)
+
+The scheduled reconciliation controller runs hourly at minute 47 UTC.
+This is the primary automatic reconciliation path. GitHub scheduling
+can be delayed, so the cadence is not a guaranteed closure deadline.
+
+The successful publisher `workflow_run` trigger remains an opportunistic
+fast path. R07 isolated qualification reproduced missing completion-event
+delivery for a publisher dispatched with the repository workflow token,
+while the owner-dispatched control delivered the event.
+
+The hourly schedule does not introduce new credentials or expand
+workflow permissions. All trigger paths retain the same evidence checks,
+serialization, production revision guards and receipt verification.
+Candidate closure still requires verified protected publication.
+
+The owner may manually dispatch the existing reconciliation controller
+when scheduled delivery is delayed. Repeated execution must not create
+duplicate receipts or reopen completed candidates. Do not redispatch
+a publisher merely because candidate reconciliation is delayed.
+
 ## Exceptional manual candidate reconciliation (R06)
 
 Prefer the registered guarded reconciliation workflow. Manual closure

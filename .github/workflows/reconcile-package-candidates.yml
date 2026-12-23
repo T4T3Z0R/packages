@@ -19,7 +19,7 @@ on:
     types: [completed]
     branches: [main]
   schedule:
-    - cron: '47 10 * * *'
+    - cron: '47 * * * *'
   workflow_dispatch:
 
 permissions:

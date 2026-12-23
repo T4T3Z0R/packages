@@ -697,6 +697,16 @@ class WorkflowParityTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("differs from manifest", result.stderr)
 
+    def test_reconciliation_runs_hourly_at_minute_47(self):
+        reconciliation = (
+            WORKFLOWS / "reconcile-package-candidates.yml"
+        ).read_text()
+
+        self.assertEqual(
+            re.findall(r"(?m)^    - cron: '([^']+)'$", reconciliation),
+            ["47 * * * *"],
+        )
+
     def test_only_approved_housekeeping_workflows_are_scheduled(self):
         workflows = ROOT / ".github/workflows"
         self.assertFalse((
