@@ -6,6 +6,7 @@ No workflow dispatch, mutation, signing, or publishing.
 
 import json
 import subprocess
+from time import monotonic
 
 from select_package_validation import SUPPORTED, workflow_file
 
@@ -13,7 +14,7 @@ PER_PAGE = 100
 MAX_PAGES = 100
 
 
-def github_api(endpoint, *, timeout=None):
+def github_api(endpoint, *, timeout=30):
     """Fetch one GitHub REST API response using gh authentication."""
     result = subprocess.run(
         ["gh", "api", "--method", "GET", endpoint],
@@ -23,6 +24,47 @@ def github_api(endpoint, *, timeout=None):
         timeout=timeout,
     )
     return json.loads(result.stdout)
+
+
+class HistoryBudget:
+    """Bound aggregate read-only API invocations and elapsed time."""
+
+    def __init__(self, transport=github_api, *,
+                 max_requests=200, seconds=300, clock=monotonic):
+        if max_requests <= 0 or seconds <= 0:
+            raise ValueError("Invalid history budget")
+        self.transport = transport
+        self.max_requests = max_requests
+        self.clock = clock
+        self.deadline = clock() + seconds
+        self.requests = 0
+
+    def can_start(self, *, requests, seconds):
+        return (
+            self.max_requests - self.requests >= requests
+            and self.deadline - self.clock() >= seconds
+        )
+
+    def __call__(self, endpoint):
+        return self.invoke(self.transport, endpoint)
+
+    def invoke(self, transport, *args):
+        remaining = self.deadline - self.clock()
+
+        if self.requests >= self.max_requests or remaining <= 0:
+            raise ValueError(
+                "History budget exhausted; manual review required"
+            )
+
+        self.requests += 1
+        result = transport(*args, timeout=min(30, remaining))
+
+        if self.clock() >= self.deadline:
+            raise ValueError(
+                "History deadline exceeded; manual review required"
+            )
+
+        return result
 
 
 def fetch_pages(api, endpoint, collection, *, max_pages=MAX_PAGES):

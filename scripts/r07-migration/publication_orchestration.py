@@ -436,6 +436,14 @@ def publish(api=None, public=None, *, environ=None, **preparation):
         result.owner_attention = True
     except OPERATION_ERRORS:
         result.reason = result.reason or ("workspace_cleanup_failed" if completed else "preparation_failed")
+    except KeyboardInterrupt:
+        # An interrupted operation does not establish remote state.
+        # Retain known identities without attempting further mutations.
+        result.outcome = "unresolved"
+        result.reason = "operation_interrupted"
+        result.recovery = "unconfirmed"
+        result.cleanup = "preserved"
+        result.owner_attention = True
     result.requests = (api.report() if api is not None else {}) | public.report()
     return result
 
