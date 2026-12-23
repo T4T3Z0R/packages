@@ -23,10 +23,9 @@ on:
         type: string
         required: true
       inventory_sha256:
-        description: Approval inventory SHA-256 for copy, empty for inspection
+        description: Approval inventory SHA-256 for copy, inspection-only for inspection
         type: string
-        required: false
-        default: ''
+        required: true
 
 jobs:
   migrate:

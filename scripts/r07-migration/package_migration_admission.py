@@ -64,7 +64,7 @@ def admit_migration(api, root, inputs, environ):
     digest = inputs.get("inventory_sha256")
     require(inputs.keys() == {"migrate", "copy", "writers_quiesced", "expected_revision", "inventory_sha256"}
             and isinstance(revision, str) and OID.fullmatch(revision)
-            and isinstance(digest, str) and (SHA256.fullmatch(digest) if copy else digest == "")
+            and isinstance(digest, str) and (SHA256.fullmatch(digest) if copy else digest == "inspection-only")
             and inputs["writers_quiesced"] is copy,
             "Expected approved inventory and quiescence attestation for copy")
     require(environ.get("GITHUB_REPOSITORY") == REPOSITORY
@@ -98,7 +98,7 @@ def admit_migration(api, root, inputs, environ):
     job_id = active_job(api.admission_get, revision, run_id, attempt)
     check_main(api.admission_get, revision)
     api.admit_capacity(copy=copy)
-    return ApprovedMigration(revision, copy, digest or None, run_id, attempt, job_id)
+    return ApprovedMigration(revision, copy, digest if copy else None, run_id, attempt, job_id)
 
 
 def complete_collection(api, endpoint, field):
