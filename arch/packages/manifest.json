@@ -92,7 +92,7 @@
     },
     "broot": {
       "upstream": "Canop/broot",
-      "source_ref": "v1.62.0",
+      "source_ref": "v1.63.0",
       "release_policy": "stable-git-tag",
       "license": "MIT",
       "recipe": "arch/broot/PKGBUILD",
