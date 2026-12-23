@@ -27,7 +27,7 @@ Call `package_migration.run_migration(root=…, inputs=…, output=…, plan_out
 | `copy` | Boolean `false` | Boolean `true` |
 | `writers_quiesced` | Boolean `false` | Boolean `true`, approved by the owner |
 | `expected_revision` | Exact lowercase main commit OID | Exact lowercase main commit OID |
-| `inventory_sha256` | Empty string | Exact 64-hex hash from verified inspection |
+| `inventory_sha256` | `inspection-only` | Exact 64-hex hash from verified inspection |
 
 Admission checks repository name and ID, dispatch, exact workflow and job, checkout and remote main, active run and attempt, and typed inputs against the event. The inventory hash covers source tag-to-release bindings and the complete source and destination records, including asset names, IDs, states, sizes, digests, labels and public URL identities. It is SHA-256 over sorted-key compact JSON. The copy recomputes it before acquiring originals. The plan and result expose package and asset identities without labels, URL credentials, response bodies or subprocess diagnostics.
 

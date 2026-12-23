@@ -70,7 +70,7 @@ class RegistrationTests(unittest.TestCase):
                 self.assertNotIn("ARCH_REPO_SIGNING", source + shared)
                 self.assertNotIn("historical_revision:", trigger)
         self.assertRegex((ROOT / maintenance.WORKFLOW).read_text(), r"(?s)historical_revisions:.*default: '\[\]'")
-        self.assertRegex((ROOT / migration.WORKFLOW).read_text(), r"(?s)inventory_sha256:.*default: ''")
+        self.assertRegex((ROOT / migration.WORKFLOW).read_text(), r"(?m)^      inventory_sha256:\n        description: [^\n]+\n        type: string\n        required: true$")
         self.assertIn('mktemp -d /tmp/packages-operation.XXXXXXXX', shared)
         self.assertIn("umask 077", shared)
         self.assertIn("TMPDIR: ${{ steps.scratch.outputs.directory }}", shared)
@@ -160,7 +160,7 @@ class HandoffTests(unittest.TestCase):
             ("maintain", "run_maintenance", {"maintain": True, "delete": True, "expected_revision": revision,
                                             "expected_current_head": head, "family": "ghostty"}, ["f" * 40, "1" * 40]),
             ("migrate", "run_migration", {"migrate": True, "copy": False, "writers_quiesced": False,
-                                         "expected_revision": revision, "inventory_sha256": ""}, None),
+                                         "expected_revision": revision, "inventory_sha256": "inspection-only"}, None),
             ("migrate", "run_migration", {"migrate": True, "copy": True, "writers_quiesced": True,
                                          "expected_revision": revision, "inventory_sha256": "b" * 64}, None),
         )

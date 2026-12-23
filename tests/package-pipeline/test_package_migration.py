@@ -232,13 +232,18 @@ class Scenario(fixtures.ScratchTests):
         self.service.destination(name, content)
 
     def execute(self, *, copy=True, digest=None, inputs_override=None, event_override=None, env_override=None,
-                inventory_output=None):
+                inventory_output=None, omit_inventory=False,
+                omit_event_inventory=False):
         inputs = {"migrate": True, "copy": copy, "writers_quiesced": copy,
                   "expected_revision": self.service.revision,
-                  "inventory_sha256": (self.service.digest() if digest is None else digest) if copy else ""}
+                  "inventory_sha256": (self.service.digest() if digest is None else digest) if copy else "inspection-only"}
         inputs.update(inputs_override or {})
+        if omit_inventory:
+            inputs.pop("inventory_sha256")
         dispatch = {key: str(value).lower() if type(value) is bool else value for key, value in inputs.items()}
         dispatch.update(event_override or {})
+        if omit_event_inventory:
+            dispatch.pop("inventory_sha256")
         self.event.write_text(json.dumps({"repository": REPOSITORY, "ref": "main", "inputs": dispatch}))
         output, plan = io.StringIO(), io.StringIO()
 
@@ -290,6 +295,36 @@ class PortableMigration(Scenario):
         stack.enter_context(patch("pool_history.verify_metadata", side_effect=metadata))
         stack.enter_context(patch("pool_history.package_info", side_effect=package))
         return stack
+
+    def test_explicit_inspection_marker_preserves_digest_semantics(self):
+        self.baseline()
+        result = self.execute(copy=False)
+        self.assertTrue(result["migration_verified"])
+        self.assertEqual(result["outcome"], "inspection")
+        self.assertIsNone(result["approved_inventory_sha256"])
+        self.assertEqual(result["requests"]["upload_attempts"], 0)
+
+    def test_hosted_input_contract_rejects_invalid_combinations(self):
+        self.baseline()
+        cases = (
+            ("omitted inventory", dict(copy=False, omit_inventory=True)),
+            ("empty inventory", dict(copy=False, inputs_override={"inventory_sha256": ""})),
+            ("digest during inspection", dict(copy=False, inputs_override={"inventory_sha256": "a" * 64})),
+            ("marker during copy", dict(copy=True, digest="inspection-only")),
+            ("inspection with affirmative quiescence", dict(copy=False, inputs_override={"writers_quiesced": True})),
+            ("copy without quiescence", dict(copy=True, inputs_override={"writers_quiesced": False})),
+            ("event missing inventory", dict(copy=False, omit_event_inventory=True)),
+            ("event inventory mismatch", dict(copy=False, event_override={"inventory_sha256": "a" * 64})),
+            ("unexpected input", dict(copy=False, inputs_override={"unexpected": True})),
+        )
+        for name, options in cases:
+            with self.subTest(case=name):
+                result = self.execute(**options)
+                self.assertFalse(result["migration_verified"])
+                self.assertEqual(result["outcome"], "admission_failed")
+                self.assertEqual(result["requests"]["rest_attempts"], 0)
+                self.assertEqual(result["requests"]["upload_attempts"], 0)
+                self.assertEqual(result["requests"]["cleanup_delete_attempts"], 0)
 
     def test_inspection_exports_exact_canonical_approved_inventory(self):
         self.baseline(longest=True)
