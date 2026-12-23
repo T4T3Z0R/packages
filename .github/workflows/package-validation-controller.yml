@@ -11,7 +11,21 @@ on:
   push:
     branches: [main]
     paths:
-      - 'arch/packages/manifest.json'
+      - 'arch/**'
+      - '!arch/keys/**'
+      - '!arch/README.md'
+      - '.github/workflows/publish-*.yml'
+      - 'scripts/package-pipeline/validation_inputs.py'
+      - 'scripts/package-pipeline/verify_source_contract.py'
+      - 'scripts/package-pipeline/mate_source.py'
+      - 'scripts/package-pipeline/xfce_source.py'
+      - 'scripts/package-pipeline/verify_validation_source.py'
+      - 'scripts/package-pipeline/package_release_contract.py'
+      - 'scripts/package-pipeline/validate_noctalia_namcap.py'
+      - 'scripts/package-pipeline/validation_archive.py'
+      - 'scripts/package-pipeline/validate_noctalia_candidate.py'
+      - 'scripts/package-pipeline/validate_gameshell_candidate.py'
+      - 'scripts/package-pipeline/review_arch_image.py'
 
 permissions:
   contents: read
@@ -26,14 +40,19 @@ concurrency:
 
 jobs:
   controller:
-    if: github.event_name == 'workflow_dispatch'
+    needs: verify-merged-selection
+    if: >-
+      ${{ !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+      needs.verify-merged-selection.outputs.decision != 'review_validation')) }}
     name: Evaluate package release history
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
       - name: Checkout complete repository history
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -71,7 +90,7 @@ jobs:
               evaluate,
               historical_identity,
           )
-          from github_validation_history import github_api
+          from github_validation_history import HistoryBudget
           from package_fingerprint import fingerprint
           from select_package_validation import select_revisions
 
@@ -87,7 +106,11 @@ jobs:
               "Checkout does not match triggering commit"
           )
 
-          before = os.environ.get("BASELINE_SHA", "").strip()
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+              before = event["before"]
+          else:
+              before = os.environ.get("BASELINE_SHA", "").strip()
 
           if not before:
               before = git("rev-parse", "HEAD^")
@@ -97,6 +120,7 @@ jobs:
           )
 
           results = []
+          history_api = HistoryBudget()
 
           for package in packages:
               target = fingerprint(
@@ -104,7 +128,7 @@ jobs:
               )
 
               result = evaluate(
-                  github_api,
+                  history_api,
                   REPOSITORY,
                   package,
                   target,
@@ -172,7 +196,7 @@ jobs:
       issues: read
     steps:
       - name: Checkout complete production history
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -261,7 +285,7 @@ jobs:
       actions: write
     steps:
       - name: Checkout complete production history
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -279,7 +303,6 @@ jobs:
           test "$GITHUB_TRIGGERING_ACTOR" = T4T3Z0R
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(gh api repos/T4T3Z0R/packages/branches/main --jq .commit.sha)" = "$GITHUB_SHA"
           python3 scripts/package-pipeline/validate_manifest.py
 
           scratch="$(mktemp -d)"

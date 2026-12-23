@@ -13,13 +13,7 @@ from pathlib import Path
 from package_release_contract import (
     SUPPORTED, TEMPLATE_PACKAGES, workflow_file,
 )
-
-SELECTION_FIELDS = (
-    "source_ref",
-    "release_policy",
-    "recipe",
-    "status",
-)
+from validation_inputs import MANIFEST_PATH, input_paths, manifest_inputs
 
 
 def eligible(config):
@@ -48,28 +42,14 @@ def select(before, after, changed_paths):
             continue
 
         previous = old.get(name)
-        source_changed = (
+        config_changed = (
             not isinstance(previous, dict)
-            or any(
-                previous.get(key) != current.get(key)
-                for key in SELECTION_FIELDS
-            )
+            or manifest_inputs(name, previous) != manifest_inputs(name, current)
         )
-
-        recipe_changed = any(
-            path.startswith(f"arch/{name}/")
-            for path in changed_paths
-        )
-
-        workflow_changed = (
-            f".github/workflows/{workflow_file(name)}"
-            in changed_paths
-        )
-
-        if (
-            source_changed
-            or recipe_changed
-            or workflow_changed
+        paths = input_paths(name)
+        recipe_directory = paths[0]
+        if config_changed or any(
+            path.startswith(recipe_directory) or path in paths for path in changed_paths
         ):
             selected.append(name)
 
@@ -85,7 +65,7 @@ def git(root, *args):
 def read_manifest(root, revision):
     raw = git(
         root, "show",
-        f"{revision}:arch/packages/manifest.json"
+        f"{revision}:{MANIFEST_PATH}"
     )
     return json.loads(raw)
 

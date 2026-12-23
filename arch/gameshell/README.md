@@ -22,8 +22,13 @@ for its exact source commit under `/usr/share/gameshell/source/`.
 
 ## Updates
 
-The publishing workflow checks upstream's official mutable `latest` tag once per
-day and whenever the package recipe or workflow changes on `main`. A new upstream
-commit is built and validated as an unsigned candidate first. Signing and
-publication still require approval through the repository's `arch-repo-publish`
-GitHub environment.
+The scheduled package upstream check discovers changes to GameShell's official
+mutable `latest` tag. Discovery and candidate review do not select or publish a
+source. The selected source is the exact approved commit recorded in
+`arch/packages/manifest.json`; owner approval and a reviewed source-selection
+change are required to advance it. The publishing workflow validates the
+approved commit, not the current moving tag. It accepts a recipe-validation pull
+request or an explicit dispatch with the approved `source_ref`. Signing and
+publication require a separate explicit publication request on `main` and
+approval through the `arch-repo-publish` environment. See the
+[operator guide](../../docs/package-operations-r04-c.md).

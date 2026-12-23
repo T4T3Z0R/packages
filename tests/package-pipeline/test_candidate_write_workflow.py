@@ -4,6 +4,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from test_workflow_parity import CHECKOUT_REF
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / (
     ".github/workflows/create-package-candidate-review.yml"
@@ -147,9 +149,6 @@ class CandidateWriteWorkflowTests(unittest.TestCase):
         }
 
         self.assertEqual(actual, expected)
-        self.assertIn(
-            "|".join(sorted(expected)), self.source
-        )
 
     def test_explicit_confirmation(self):
         self.assertIn("type: choice", self.source)
@@ -222,33 +221,14 @@ class CandidateWriteWorkflowTests(unittest.TestCase):
         ):
             self.assertNotIn(marker, self.source)
 
-    def test_new_candidate_notification_is_gated(self):
-        self.assertIn(
-            "id: verify_review", self.source
-        )
-        self.assertIn(
-            "if: ${{ steps.verify_review.outputs.created_issue_number != '' }}",
-            self.source,
-        )
-        self.assertIn(
-            'if write["action"] == "created":',
-            self.source,
-        )
-        self.assertIn(
-            "created_issue_number=", self.source
-        )
-        self.assertEqual(
-            self.source.count(
-                "https://api.pushover.net/1/messages.json"
-            ), 1
-        )
-        self.assertIn(
-            "https://github.com/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}",
-            self.source,
-        )
-        self.assertNotIn(
-            "publish-repository.sh", self.source
-        )
+    def test_pending_candidate_notification_uses_verified_write(self):
+        verify, notify = self.source.split("      - name: Notify verified pending candidate review", 1)
+        self.assertIn("verify_candidate_write.py", verify)
+        self.assertNotIn("PUSHOVER_APP_TOKEN", verify)
+        self.assertIn("--verified-writes issue-write-result.json", notify)
+        self.assertIn("candidate_notification_io.py", notify)
+        self.assertIn("notification-result.json", notify)
+        self.assertIn("REQUESTED_CONFIRMATION: ${{ inputs.confirmation }}", notify)
 
     def test_bounded_postwrite_verification(self):
         self.assertIn(
@@ -274,10 +254,8 @@ class CandidateWriteWorkflowTests(unittest.TestCase):
 
     def test_checkout_credentials_disabled(self):
         self.assertIn(
-            "uses: actions/checkout@v6", self.source
-        )
-        self.assertIn(
-            "persist-credentials: false", self.source
+            f"uses: {CHECKOUT_REF}\n        with:\n          persist-credentials: false",
+            self.source,
         )
         self.assertIn(
             'test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"',

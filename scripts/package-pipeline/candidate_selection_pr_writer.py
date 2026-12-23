@@ -17,6 +17,10 @@ from resolve_candidate import (
 from select_package_validation import TEMPLATE_PACKAGES
 from fixed_recipe_selection import FIXED_PACKAGES, render_recipe
 from resolve_candidate import compare_versions
+from verify_validation_source import (
+    GREETER, NOCTALIA, TAG_FIELDS, metadata_fields, noctalia_version,
+    selection, validate_noctalia_transition,
+)
 
 
 def require(condition, message):
@@ -143,7 +147,30 @@ def render(
         )
 
     changed = copy.deepcopy(manifest)
-    changed["packages"][package]["source_ref"] = candidate
+    proposed = changed["packages"][package]
+    proposed["source_ref"] = candidate
+    source_details = []
+    if package == GREETER:
+        proposed.update({field: decision.get(field) for field in TAG_FIELDS})
+        selection(changed, package, candidate)
+        require(proposed["source_tag_object"] != config.get("source_tag_object"),
+                "Greeter release label changed without a new tag object")
+        source_details = [
+            f'- Annotated tag object: `{proposed["source_tag_object"]}`',
+            f'- Source commit: `{proposed["source_commit"]}`',
+        ]
+
+    if package == NOCTALIA:
+        proposed.update({field: decision.get(field) for field in metadata_fields(package)})
+        selection(changed, package, candidate)
+        validate_noctalia_transition(config, proposed)
+        require(compare(noctalia_version(config), noctalia_version(proposed)) == -1,
+                "Noctalia package version does not increase")
+        source_details = [
+            f'- Upstream version: `{proposed["version_base"]}`',
+            f'- Upstream base commit: `{proposed["version_base_commit"]}`',
+            f'- Package version: `{noctalia_version(proposed)}`',
+        ]
 
     text = json.dumps(changed, indent=2) + "\n"
 
@@ -157,15 +184,16 @@ def render(
         f"- Package: `{package}`",
         f"- Previously selected: `{selected}`",
         f"- Proposed source: `{candidate}`",
+        *source_details,
         "",
         "## Safety",
         "",
         (
-            "- Only the manifest source selection changes."
+            "- Only the manifest source selection and its reviewed metadata change."
             if generated else
             "- Coordinated manifest and fixed recipe update."
         ),
-        "- Requires human PR review and merge.",
+        "- After human review, use **Create a merge commit** for this source-selection PR.",
         "- No signing or publication is authorized.",
         "- Unsigned validation is a separate subsequent step.",
         "",

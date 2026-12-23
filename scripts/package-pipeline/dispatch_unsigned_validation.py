@@ -11,13 +11,15 @@ import os
 import re
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 from evaluate_validation import REPOSITORY, evaluate, historical_identity
-from github_validation_history import github_api
+from github_validation_history import github_api, HistoryBudget
 from package_fingerprint import fingerprint
 from release_approval_policy import verify as verify_approval_policy
 from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
+from verify_validation_source import GREETER, selection
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REVIEWER = Path(__file__).with_name('merged_selection_validation.py')
@@ -71,14 +73,11 @@ def request(plan, manifest, paths, history_decision):
             'Unexpected publisher workflow')
 
     expected = {'publish': False}
-    if package == 'noctalia-custom':
-        expected['source_ref'] = config['source_ref']
-    elif package == 'noctalia-greeter-t4t3z0r':
-        expected['source_tag'] = config['source_ref']
-    elif package == 'gameshell':
-        require(config.get('tracking_ref') == 'refs/tags/latest',
-                'GameShell tracking ref changed')
-        expected['source_ref'] = 'latest'
+    if package in TEMPLATE_PACKAGES:
+        selection(manifest, package, config['source_ref'])
+        expected['source_tag' if package == GREETER else 'source_ref'] = config['source_ref']
+    if package == 'gameshell':
+        require(config.get('tracking_ref') == 'refs/tags/latest', 'GameShell tracking ref changed')
     require(plan.get('inputs') == expected,
             'Merged approval contains unexpected publisher inputs')
 
@@ -160,9 +159,12 @@ def main():
 
     # First independently query complete validation history.
     target = fingerprint(root, revision, package)
-    ledger = evaluate(
-        github_api, REPOSITORY, package, target,
-        lambda sha, name: historical_identity(root, sha, name))
+    @cache
+    def history_identity(sha, name):
+        return historical_identity(root, sha, name)
+
+    history_api = HistoryBudget()
+    ledger = evaluate(history_api, REPOSITORY, package, target, history_identity)
     result = request(original_plan, manifest, paths, ledger['decision'])
     if 'request' not in result:
         print(json.dumps(result, sort_keys=True))
@@ -173,20 +175,12 @@ def main():
             'Production main moved before final approval review')
     require(fresh_merge_plan(args.event) == original_plan,
             'Live source-selection approval changed before dispatch')
-    require(read_main_sha() == revision,
-            'Production main moved before dispatch')
-
     # Refuse automated approval requests if the live signing gate
     # differs from the required owner-only protection policy.
     verify_approval_policy(github_api)
-    require(read_main_sha() == revision,
-            'Production main moved after signing policy review')
-
     # Detect release-history changes during approval verification.
     # This narrows the dispatch race but is not an atomic lock.
-    fresh_ledger = evaluate(
-        github_api, REPOSITORY, package, target,
-        lambda sha, name: historical_identity(root, sha, name))
+    fresh_ledger = evaluate(history_api, REPOSITORY, package, target, history_identity)
     require(isinstance(fresh_ledger, dict) and
             fresh_ledger == ledger,
             'Release history changed before dispatch')

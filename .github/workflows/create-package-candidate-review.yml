@@ -47,7 +47,7 @@ jobs:
       contents: read
       issues: write
     container:
-      image: archlinux:latest
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
     defaults:
       run:
         shell: bash
@@ -73,7 +73,7 @@ jobs:
           command -v vercmp
 
       - name: Checkout default-branch source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -90,7 +90,8 @@ jobs:
           REQUESTED_CANDIDATE: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
-          python3 scripts/package-pipeline/report_upstream.py |
+          python3 scripts/package-pipeline/report_upstream.py \
+            --package "$REQUESTED_PACKAGE" |
             tee upstream-report.json
           python3 scripts/package-pipeline/select_candidate_write.py \
             upstream-report.json \
@@ -110,7 +111,6 @@ jobs:
             selected-report.json --create | tee issue-write-result.json
 
       - name: Verify issue history after write
-        id: verify_review
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -125,39 +125,7 @@ jobs:
           import os
           from pathlib import Path
 
-          def load(filename):
-              content = json.loads(Path(filename).read_text())
-              assert isinstance(content, list) and len(content) == 1
-              return content[0]
-
-          before = load("prewrite-review.json")
-          write = load("issue-write-result.json")
-          after = load("postwrite-review.json")
-
-          assert before["package"] == write["package"] == after["package"]
-          assert before["candidate"] == write["candidate"] == after["candidate"]
-          assert write["action"] in ("created", "existing")
-          assert type(write["issue_number"]) is int
-          assert write["issue_number"] > 0
-          assert after["issue_number"] == write["issue_number"]
-
-          if write["action"] == "created":
-              assert before["action"] == "create"
-              assert after["action"] == "pending"
-          else:
-              assert after["action"] == write["decision"]
-              if before["action"] != "create":
-                  assert before["issue_number"] == write["issue_number"]
-
-          if write["action"] == "created":
-              with open(
-                  os.environ["GITHUB_OUTPUT"],
-                  "a",
-                  encoding="utf-8",
-              ) as output:
-                  output.write(
-                      f"created_issue_number={write['issue_number']}\n"
-                  )
+          write, = json.loads(Path("issue-write-result.json").read_text())
 
           summary = (
               "## Manual package candidate review\n\n"
@@ -178,40 +146,21 @@ jobs:
           print(summary)
           PY
 
-      - name: Notify new candidate review via Pushover
-        if: ${{ steps.verify_review.outputs.created_issue_number != '' }}
+      - name: Notify verified pending candidate review
         env:
+          GH_TOKEN: ${{ github.token }}
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
-          ISSUE_NUMBER: ${{ steps.verify_review.outputs.created_issue_number }}
-          REQUESTED_PACKAGE: ${{ inputs.package }}
-          REQUESTED_CANDIDATE: ${{ inputs.candidate }}
+          CANDIDATE_NOTIFICATION_WRITE_ENABLED: "1"
+          REQUESTED_CONFIRMATION: ${{ inputs.confirmation }}
         run: |
           set -euo pipefail
-
-          test "$GITHUB_EVENT_NAME" = workflow_dispatch
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
-
-          test -n "$PUSHOVER_APP_TOKEN"
-          test -n "$PUSHOVER_USER_KEY"
-
-          [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]]
-          [[ "$REQUESTED_PACKAGE" =~ ^(broot|engrampa|gameshell|ghostty|keepassxc|moonlight-qt|mousepad|noctalia-custom|noctalia-greeter-t4t3z0r|syncthing|thunar|wezterm|yazi)$ ]]
-          [[ "$REQUESTED_CANDIDATE" =~ ^[A-Za-z0-9._+-]{1,100}$ ]]
-
-          curl --fail --silent --show-error \
-            --form-string "token=$PUSHOVER_APP_TOKEN" \
-            --form-string "user=$PUSHOVER_USER_KEY" \
-            --form-string 'title=Package candidate review required' \
-            --form-string "message=${REQUESTED_PACKAGE} candidate ${REQUESTED_CANDIDATE} needs manual review. No build or publication authorized." \
-            --form-string "url=https://github.com/${GITHUB_REPOSITORY}/issues/${ISSUE_NUMBER}" \
-            --form-string 'url_title=Open candidate review' \
-            https://api.pushover.net/1/messages.json
+          python3 scripts/package-pipeline/candidate_notification_io.py \
+            --verified-writes issue-write-result.json | tee notification-result.json
 
       - name: Upload review evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: candidate-review-write-${{ github.run_id }}
           path: |
@@ -220,5 +169,6 @@ jobs:
             prewrite-review.json
             issue-write-result.json
             postwrite-review.json
+            notification-result.json
           if-no-files-found: error
           retention-days: 7

@@ -14,6 +14,8 @@ from github_candidate_issues import (
 def issue(number, title="Package candidate: ghostty @ v1.5.0",
           labels=None, state="open"):
     return {
+        "user": {"login": "github-actions[bot]"},
+        "body": "<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `ghostty`\n- Candidate: `v1.5.0`",
         "id": number + 1000,
         "number": number,
         "title": title,
@@ -142,6 +144,14 @@ class GitHubCandidateIssueTests(unittest.TestCase):
             lambda _: [record], [PROPOSAL]
         )
         self.assertEqual(result[0]["action"], "create")
+
+
+    def test_duplicate_issue_number_with_different_ids_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate GitHub issue number"):
+            issue_history(lambda url: [
+                issue(1),
+                {**issue(1), "id": 9001},
+            ])
 
 
 if __name__ == "__main__":

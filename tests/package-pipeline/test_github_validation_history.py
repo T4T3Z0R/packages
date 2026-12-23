@@ -6,10 +6,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
 from github_validation_history import (
+    HistoryBudget,
     fetch_pages,
     run_artifacts,
     run_attempt_evidence,
-    run_evidence,
     validation_runs,
 )
 
@@ -166,30 +166,6 @@ class HistoryReaderTests(unittest.TestCase):
             calls[0],
         )
 
-    def test_run_evidence_fetches_both_collections(self):
-        calls = []
-
-        def api(url):
-            calls.append(url)
-            if "/jobs?" in url:
-                return {"total_count": 1, "jobs": [{"id": 1}]}
-            if "/artifacts?" in url:
-                return {
-                    "total_count": 1,
-                    "artifacts": [{"id": 2}],
-                }
-            raise AssertionError(url)
-
-        jobs, artifacts = run_evidence(
-            api, "T4T3Z0R/packages", 123
-        )
-
-        self.assertEqual(len(jobs), 1)
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(len(calls), 2)
-
-
-
     def test_attempt_reader_uses_exact_attempt(self):
         calls = []
 
@@ -272,6 +248,133 @@ class HistoryReaderTests(unittest.TestCase):
                 "/runs/123/artifacts?per_page=100&page=1"
             )
         )
+
+class HistoryBudgetTests(unittest.TestCase):
+    def test_request_limit_counts_actual_calls(self):
+        calls = []
+
+        def transport(endpoint, *, timeout):
+            calls.append((endpoint, timeout))
+            return {}
+
+        api = HistoryBudget(transport, max_requests=2)
+        api("one")
+        api("two")
+
+        with self.assertRaisesRegex(ValueError, "manual review"):
+            api("three")
+
+        self.assertEqual(api.requests, 2)
+        self.assertEqual(len(calls), 2)
+
+    def test_deadline_caps_request_timeout(self):
+        now = [0]
+        calls = []
+
+        def transport(endpoint, *, timeout):
+            calls.append(timeout)
+            return {}
+
+        api = HistoryBudget(transport, seconds=10,
+                            clock=lambda: now[0])
+        now[0] = 8
+        api("one")
+        self.assertEqual(calls, [2])
+
+        now[0] = 10
+        with self.assertRaisesRegex(ValueError, "manual review"):
+            api("two")
+
+        self.assertEqual(api.requests, 1)
+
+    def test_late_response_is_not_accepted(self):
+        now = [0]
+
+        def transport(endpoint, *, timeout):
+            now[0] = 11
+            return {}
+
+        api = HistoryBudget(transport, seconds=10,
+                            clock=lambda: now[0])
+
+        with self.assertRaisesRegex(ValueError, "manual review"):
+            api("one")
+
+    def test_failed_requests_consume_budget(self):
+        def transport(endpoint, *, timeout):
+            raise RuntimeError("Unavailable")
+
+        api = HistoryBudget(transport, max_requests=1)
+
+        with self.assertRaises(RuntimeError):
+            api("one")
+
+        with self.assertRaisesRegex(ValueError, "manual review"):
+            api("two")
+
+
+class SharedBudgetTests(unittest.TestCase):
+    def test_transports_share_request_allocation(self):
+        calls = []
+
+        def transport(endpoint, *, timeout):
+            calls.append(endpoint)
+            return {}
+
+        api = HistoryBudget(transport, max_requests=2)
+
+        api("read")
+        api.invoke(transport, "other")
+        self.assertFalse(api.can_start(requests=1, seconds=1))
+
+        with self.assertRaisesRegex(ValueError, "manual review"):
+            api("excess")
+
+        self.assertEqual(calls, ["read", "other"])
+
+
+class EvaluationBudgetTests(unittest.TestCase):
+    def test_partial_pagination_cannot_return_complete_result(self):
+        calls = []
+
+        def transport(endpoint, *, timeout):
+            calls.append(endpoint)
+            return {
+                "total_count": 101,
+                "jobs": [{"id": i + 1} for i in range(100)],
+            }
+
+        api = HistoryBudget(transport, max_requests=1)
+
+        with self.assertRaisesRegex(ValueError, "manual review"):
+            fetch_pages(api, "example", "jobs")
+
+        self.assertEqual(len(calls), 1)
+
+    def test_evaluations_share_budget(self):
+        from evaluate_validation import evaluate, REPOSITORY
+
+        calls = []
+
+        def transport(endpoint, *, timeout):
+            calls.append(endpoint)
+            return {"total_count": 0, "workflow_runs": []}
+
+        api = HistoryBudget(transport, max_requests=1)
+
+        def run():
+            return evaluate(
+                api, REPOSITORY, "wezterm", "a" * 64,
+                lambda sha, name: None,
+            )
+
+        self.assertEqual(run()["decision"], "needs_validation")
+
+        with self.assertRaisesRegex(ValueError, "manual review"):
+            run()
+
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

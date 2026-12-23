@@ -54,15 +54,27 @@ sha256sums=('SKIP'
             'SKIP')
 
 pkgver() {
-  cd "$pkgname"
+  cd "$pkgname" || return 1
   local description commit
-  description="$(git describe --tags --match "20*" --long)"
-  commit="$(git rev-parse HEAD)"
+  description="$(git describe --tags --match "20*" --long)" || return 1
+  commit="$(git rev-parse HEAD)" || return 1
   printf '%s-g%s\n' "${description%-g*}" "${commit:0:9}" |
     sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
 }
 
 prepare() {
+  local actual_commit generated
+  actual_commit="$(git -C "$pkgname" rev-parse HEAD)" || return 1
+  if [[ "$actual_commit" != "$_commit" ]]; then
+    printf 'FAIL: WezTerm source commit mismatch\n' >&2
+    return 1
+  fi
+  generated="$(pkgver)" || return 1
+  if [[ "$generated" != "$pkgver" ]]; then
+    printf 'FAIL: WezTerm version mismatch: expected %s, generated %s\n' "$pkgver" "$generated" >&2
+    return 1
+  fi
+  printf 'PASS: WezTerm build source version verified\n'
   cd "$pkgname"
   git submodule init
 

@@ -1,0 +1,97 @@
+name: Publish a validated Arch package family
+description: Run the replacement publisher and report its independent outcome
+inputs:
+  package:
+    description: Registered package family
+    required: true
+  workflow-inputs:
+    description: Typed workflow inputs serialized as JSON
+    required: true
+  selected-source:
+    description: Source verified by the unsigned validation job
+    required: true
+  artifact-id:
+    description: Artifact ID from the same run's candidate upload
+    required: true
+  gameshell-source-sha:
+    description: GameShell detection checkout SHA
+  gameshell-pkgver:
+    description: GameShell detected package version
+  gameshell-pkgrel:
+    description: GameShell detected package release
+  gameshell-package-file:
+    description: GameShell detected package filename
+  signing-key:
+    description: Protected signing subkey export
+    required: true
+  signing-passphrase:
+    description: Protected signing passphrase
+    required: true
+  pushover-token:
+    description: Pushover application token
+    required: true
+  pushover-user:
+    description: Pushover user key
+    required: true
+outputs:
+  result:
+    description: Structured publisher result, when available
+    value: ${{ steps.publish.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - name: Download exact unsigned candidate ZIP
+      id: candidate
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        CANDIDATE_ARTIFACT_ID: ${{ inputs.artifact-id }}
+      run: |
+        umask 077
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        scratch="$(mktemp -d /tmp/packages-actions.XXXXXXXX)"
+        printf 'scratch=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+        timeout --kill-after=5s 180s python3 -B scripts/package-pipeline/publisher_workflow.py download "$scratch"
+
+    - name: Publish approved candidate
+      id: publish
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        PUBLISH_PACKAGE: ${{ inputs.package }}
+        WORKFLOW_INPUTS: ${{ inputs.workflow-inputs }}
+        SELECTED_SOURCE: ${{ inputs.selected-source }}
+        CANDIDATE_ARTIFACT_ID: ${{ inputs.artifact-id }}
+        GAMESHELL_SOURCE_SHA: ${{ inputs.gameshell-source-sha }}
+        GAMESHELL_PKGVER: ${{ inputs.gameshell-pkgver }}
+        GAMESHELL_PKGREL: ${{ inputs.gameshell-pkgrel }}
+        GAMESHELL_PACKAGE_FILE: ${{ inputs.gameshell-package-file }}
+        ARCH_REPO_SIGNING_KEY: ${{ inputs.signing-key }}
+        ARCH_REPO_SIGNING_PASSPHRASE: ${{ inputs.signing-passphrase }}
+        PUBLISHER_SCRATCH: ${{ steps.candidate.outputs.scratch }}
+      run: |
+        umask 077
+        exec timeout --signal=INT --kill-after=30s 105m \
+          python3 -B scripts/package-pipeline/publisher_workflow.py publish "$PUBLISHER_SCRATCH"
+
+    - name: Send Pushover publication result
+      id: notification
+      if: always()
+      continue-on-error: true
+      shell: bash
+      env:
+        PUSHOVER_APP_TOKEN: ${{ inputs.pushover-token }}
+        PUSHOVER_USER_KEY: ${{ inputs.pushover-user }}
+        PUBLISHER_SCRATCH: ${{ steps.candidate.outputs.scratch }}
+        PUBLISHER_STATUS: ${{ steps.publish.outcome }}
+      run: timeout --kill-after=5s 30s python3 -B scripts/package-pipeline/publisher_workflow.py notify "$PUBLISHER_SCRATCH"
+
+    - name: Summarize publication result
+      if: always()
+      continue-on-error: true
+      shell: bash
+      env:
+        PUBLISHER_SCRATCH: ${{ steps.candidate.outputs.scratch }}
+        PUBLISHER_STATUS: ${{ steps.publish.outcome }}
+        NOTIFICATION_STATUS: ${{ steps.notification.outcome }}
+      run: python3 -B scripts/package-pipeline/publisher_workflow.py summarize "$PUBLISHER_SCRATCH"

@@ -5,10 +5,11 @@ import argparse
 import json
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 
 from github_validation_history import (
-    github_api,
+    HistoryBudget,
     run_artifacts,
     run_attempt_evidence,
     validation_runs,
@@ -27,6 +28,7 @@ MANIFEST_INTRODUCTION = (
     "c9d29099f560c002daf0db7a80ef090cf1cfe66c"
 )
 MANIFEST_PATH = "arch/packages/manifest.json"
+ACTIVE_STATUSES = {"queued", "pending", "in_progress", "waiting", "requested"}
 
 
 def git(root, *args):
@@ -123,6 +125,45 @@ def historical_identity(root, sha, package):
     return fingerprint(root, sha, package)
 
 
+def production_scope(run, repo):
+    """Determine production relevance before resolving historical Git objects."""
+    branch = run.get("head_branch")
+    if not isinstance(branch, str) or not branch:
+        raise ValueError("Missing workflow branch identity")
+
+    if branch != "main":
+        return False
+
+    repository = run.get("head_repository")
+    if (
+        not isinstance(repository, dict)
+        or repository.get("full_name") != repo
+    ):
+        raise ValueError("Unexpected production workflow repository")
+
+    return True
+
+
+def completed_attempts(api, repo, run):
+    """Bind completed attempt records to the exact listed execution."""
+    latest = run.get("run_attempt")
+    if type(latest) is not int or latest < 1:
+        raise ValueError("Invalid workflow run attempt")
+
+    last_completed = latest if run.get("status") == "completed" else latest - 1
+    for number in range(1, last_completed + 1):
+        attempt, jobs = run_attempt_evidence(api, repo, run["id"], number)
+        if attempt.get("head_sha") != run.get("head_sha") or attempt.get("event") != run.get("event"):
+            raise ValueError("Workflow attempt source or event mismatch")
+        if not production_scope(attempt, repo):
+            raise ValueError("Unexpected production attempt branch")
+        if attempt.get("status") != "completed":
+            raise ValueError("Workflow attempt was not completed")
+        if number == latest and attempt.get("conclusion") != run.get("conclusion"):
+            raise ValueError("Workflow attempt metadata changed during evaluation")
+        yield number, attempt, jobs
+
+
 def evaluate(api, repo, package, target, historical):
     """Inspect complete history and return a safe validation decision."""
     if repo != REPOSITORY:
@@ -135,6 +176,7 @@ def evaluate(api, repo, package, target, historical):
         raise ValueError("Invalid target fingerprint")
 
     runs = validation_runs(api, repo, package)
+    identity = cache(historical)
     seen = set()
     active = []
     validated = []
@@ -156,14 +198,23 @@ def evaluate(api, repo, package, target, historical):
             raise ValueError("Unexpected workflow event")
 
         status = run.get("status")
-        if status not in (
-            "queued", "pending", "in_progress",
-            "waiting", "requested", "completed",
-        ):
+        if status != "completed" and status not in ACTIVE_STATUSES:
             raise ValueError("Unknown workflow run status")
 
+        if not production_scope(run, repo):
+            # Completed qualification/development history cannot prove
+            # production validation or publication. Do not resolve its
+            # Git objects, which may belong to deleted branches.
+            #
+            # Older publishers did not explicitly restrict publication
+            # to main. Preserve the conservative hold for any active
+            # off-main execution without requiring its Git objects.
+            if status != "completed":
+                active.append(run_id)
+            continue
+
         sha = run.get("head_sha")
-        old = historical(sha, package)
+        old = identity(sha, package)
 
         if old is None:
             # Legacy runs have no comparable fingerprint.
@@ -179,51 +230,12 @@ def evaluate(api, repo, package, target, historical):
             active.append(run_id)
             continue
 
-        attempt = run.get("run_attempt")
-        if type(attempt) is not int or attempt < 1:
-            raise ValueError("Invalid workflow run attempt")
-
         artifacts = run_artifacts(api, repo, run_id)
-        outcomes = set()
-
-        for number in range(1, attempt + 1):
-            attempt_run, jobs = run_attempt_evidence(
-                api, repo, run_id, number
-            )
-
-            if (
-                attempt_run.get("head_sha") != sha
-                or attempt_run.get("event") != run.get("event")
-            ):
-                raise ValueError(
-                    "Workflow attempt source or event mismatch"
-                )
-
-            if number == attempt:
-                if (
-                    attempt_run.get("status") != status
-                    or attempt_run.get("conclusion")
-                    != run.get("conclusion")
-                ):
-                    raise ValueError(
-                        "Workflow attempt metadata changed during evaluation"
-                    )
-            elif attempt_run.get("status") != "completed":
-                raise ValueError(
-                    "Earlier workflow attempt was not completed"
-                )
-
-            outcome = classify(
-                attempt_run,
-                jobs,
-                artifacts,
-                package=package,
-                target=target,
-                fingerprint=lambda revision, name: historical(
-                    revision, name
-                ),
-            )
-            outcomes.add(outcome)
+        outcomes = {
+            classify(attempt, jobs, artifacts, package=package, target=target,
+                     fingerprint=lambda revision, name: old)
+            for _, attempt, jobs in completed_attempts(api, repo, run)
+        }
 
         unexpected = outcomes - {
             "retry", "validated", "published", "manual_review"
@@ -282,7 +294,7 @@ def main():
     target = fingerprint(root, current, args.package)
 
     result = evaluate(
-        github_api,
+        HistoryBudget(),
         REPOSITORY,
         args.package,
         target,

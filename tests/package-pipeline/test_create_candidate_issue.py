@@ -12,18 +12,31 @@ PROPOSAL = {
     "selected": "v1.4.0",
     "candidate": "v1.5.0",
     "title": "Package candidate: ghostty @ v1.5.0",
-    "body": "Review candidate v1.5.0",
+    "body": "<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `ghostty`\n- Candidate: `v1.5.0`",
 }
 
 
 def issue(number=42, labels=None, state="open"):
     return {
+        "user": {"login": "github-actions[bot]"},
+        "body": "<!-- t4t3z0r:candidate-alert:v1 -->\n- Package: `ghostty`\n- Candidate: `v1.5.0`",
         "id": 1000 + number,
         "number": number,
         "title": PROPOSAL["title"],
         "state": state,
         "labels": labels if labels is not None else [],
     }
+
+
+def reader(issues):
+    def api(endpoint):
+        if "?state=all" in endpoint:
+            return issues
+        return next(
+            item for item in issues
+            if endpoint.endswith(f"/issues/{item['number']}")
+        )
+    return api
 
 
 class CandidateCreationTests(unittest.TestCase):
@@ -47,7 +60,7 @@ class CandidateCreationTests(unittest.TestCase):
 
         result = create_if_missing(
             PROPOSAL,
-            lambda _: [issue()],
+            reader([issue()]),
             lambda *args: writes.append(args),
         )
 
@@ -58,9 +71,9 @@ class CandidateCreationTests(unittest.TestCase):
     def test_denied_issue_not_recreated(self):
         result = create_if_missing(
             PROPOSAL,
-            lambda _: [
+            reader([
                 issue(labels=["candidate:denied"], state="closed")
-            ],
+            ]),
             lambda *args: self.fail("Unexpected write"),
         )
         self.assertEqual(result["decision"], "denied")
@@ -68,9 +81,9 @@ class CandidateCreationTests(unittest.TestCase):
     def test_postponed_issue_not_recreated(self):
         result = create_if_missing(
             PROPOSAL,
-            lambda _: [
+            reader([
                 issue(labels=["candidate:postponed"])
-            ],
+            ]),
             lambda *args: self.fail("Unexpected write"),
         )
         self.assertEqual(result["decision"], "postponed")
@@ -78,9 +91,9 @@ class CandidateCreationTests(unittest.TestCase):
     def test_approved_issue_not_recreated(self):
         result = create_if_missing(
             PROPOSAL,
-            lambda _: [
+            reader([
                 issue(labels=["candidate:approved"])
-            ],
+            ]),
             lambda *args: self.fail("Unexpected write"),
         )
         self.assertEqual(result["decision"], "approved")
@@ -88,9 +101,9 @@ class CandidateCreationTests(unittest.TestCase):
     def test_pinned_issue_not_recreated(self):
         result = create_if_missing(
             PROPOSAL,
-            lambda _: [
+            reader([
                 issue(labels=["candidate:pinned"])
-            ],
+            ]),
             lambda *args: self.fail("Unexpected write"),
         )
         self.assertEqual(result["decision"], "pinned")
@@ -162,6 +175,48 @@ class CandidateCreationTests(unittest.TestCase):
                 lambda _: {"items": []},
                 lambda *args: self.fail("Unexpected write"),
             )
+
+
+    def test_confirmed_creation_updates_shared_census(self):
+        history = []
+        writes = []
+
+        def create(title, body):
+            writes.append(title)
+            return issue()
+
+        result = create_if_missing(
+            PROPOSAL, reader(history), create,
+            history=history,
+        )
+        self.assertEqual(result["action"], "created")
+        self.assertEqual(history, [issue()])
+
+        result = create_if_missing(
+            PROPOSAL, reader(history),
+            lambda *args: self.fail("Duplicate write"),
+            history=history,
+        )
+        self.assertEqual(result["action"], "existing")
+        self.assertEqual(len(writes), 1)
+
+    def test_created_identity_cannot_overlap_census(self):
+        unrelated = {
+            **issue(43),
+            "id": issue()["id"],
+            "title": "Unrelated issue",
+            "body": "",
+        }
+        history = [unrelated]
+
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            create_if_missing(
+                PROPOSAL, reader(history),
+                lambda *args: issue(),
+                history=history,
+            )
+
+        self.assertEqual(history, [unrelated])
 
 
 if __name__ == "__main__":

@@ -610,8 +610,7 @@ class EngrampaTests(unittest.TestCase):
             "makepkg --noconfirm --noextract",
             "rev-parse HEAD:mate-submodules",
             'test "$actual_submodule" = "$expected_submodule"',
-            "assemble-repository.sh",
-            "publish-repository.sh",
+            "uses: ./.github/actions/publish-package",
             "engrampa-debug",
         ):
             with self.subTest(marker=marker):
@@ -629,7 +628,7 @@ class EngrampaTests(unittest.TestCase):
         expected = {
             "create-package-candidate-review.yml": (
                 "- engrampa",
-                "broot|engrampa|gameshell|",
+                "select_candidate_write.py",
             ),
             "review-package-candidate-approval.yml": (
                 "mousepad|engrampa)",

@@ -25,22 +25,24 @@ permissions:
 env:
   UPSTREAM_REPOSITORY: noctalia-dev/noctalia-greeter
   SECURITY_FIX: e025d3fce796668b48ad33ad3fc49686452f29ce
-  REPO_NAME: t4t3z0r
   PACKAGE_NAME: noctalia-greeter-t4t3z0r
-  RELEASE_TAG: arch-repo
-  SIGNING_SUBKEY: A2A5AEC28C6D94EF2FB3EC75AC3E97B561D89610
 
 jobs:
   validate:
     name: Validate unsigned candidate
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     container:
-      image: archlinux:latest
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
 
     defaults:
       run:
         shell: bash
+
+    outputs:
+      selected_source: ${{ steps.source-selection.outputs.selected_source }}
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
 
     steps:
       - name: Install validation dependencies
@@ -48,7 +50,7 @@ jobs:
           set -euo pipefail
 
           pacman -Syu --noconfirm --needed \
-            base-devel git curl jq namcap python \
+            base-devel git curl jq namcap python pax-utils zstd \
             meson ninja pkgconf \
             greetd dbus \
             wayland wayland-protocols wlroots0.20 \
@@ -60,7 +62,9 @@ jobs:
             tomlplusplus nlohmann-json stb
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Verify requested infrastructure revision
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_revision != '' }}
@@ -72,11 +76,12 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Checkout upstream greeter
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: noctalia-dev/noctalia-greeter
-          ref: ${{ inputs.source_tag }}
+          ref: refs/tags/${{ inputs.source_tag }}
           fetch-depth: 0
+          persist-credentials: false
           path: source/noctalia-greeter
 
       - name: Trust checked-out repositories
@@ -86,90 +91,45 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/source/noctalia-greeter"
 
-      - name: Verify upstream tag and security baseline
+      - name: Verify selected manifest source
+        id: source-selection
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_TAG: ${{ inputs.source_tag }}
+          REQUESTED_TAG: ${{ inputs.source_tag }}
         run: |
           set -euo pipefail
 
-          if [[ ! "$SOURCE_TAG" =~ ^v[0-9A-Za-z._+-]+$ ]]; then
-            echo "Invalid source tag: $SOURCE_TAG" >&2
-            exit 1
-          fi
+          repo=source/noctalia-greeter
+          [[ "$REQUESTED_TAG" =~ ^v[0-9]+(\.[0-9]+){2,3}$ ]]
+          tag_ref="refs/tags/$REQUESTED_TAG"
+          tag_sha="$(git -C "$repo" rev-parse --verify "${tag_ref}^{tag}")"
+          source_sha="$(git -C "$repo" rev-parse --verify "${tag_ref}^{commit}")"
+          test "$(git -C "$repo" rev-parse HEAD)" = "$source_sha"
 
-          mkdir -p evidence
-
-          ref_json="$(
-            curl \
-              --fail \
-              --silent \
-              --show-error \
-              --location \
-              --header "Authorization: Bearer $GH_TOKEN" \
-              --header "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${UPSTREAM_REPOSITORY}/git/ref/tags/${SOURCE_TAG}"
-          )"
-
-          tag_type="$(jq -r '.object.type' <<< "$ref_json")"
-
-          if [[ "$tag_type" != "tag" ]]; then
-            echo "Release tag is not an annotated tag" >&2
-            exit 1
-          fi
-
-          tag_sha="$(jq -r '.object.sha' <<< "$ref_json")"
+          metadata="$(python3 scripts/package-pipeline/verify_validation_source.py \
+            --package noctalia-greeter-t4t3z0r --source "$REQUESTED_TAG" \
+            --tag-object "$tag_sha" --source-commit "$source_sha" --workflow-env)"
 
           tag_json="$(
-            curl \
-              --fail \
-              --silent \
-              --show-error \
-              --location \
+            curl --fail --silent --show-error --location \
               --header "Authorization: Bearer $GH_TOKEN" \
               --header "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${UPSTREAM_REPOSITORY}/git/tags/${tag_sha}"
           )"
-
-          verified="$(jq -r '.verification.verified' <<< "$tag_json")"
-          reason="$(jq -r '.verification.reason' <<< "$tag_json")"
-
-          if [[ "$verified" != "true" || "$reason" != "valid" ]]; then
-            echo "Upstream tag signature is not verified and valid" >&2
+          jq -e --arg tag "$REQUESTED_TAG" --arg object "$tag_sha" --arg commit "$source_sha" '
+            .tag == $tag and .sha == $object and .object.type == "commit" and
+            .object.sha == $commit and .verification.verified == true and .verification.reason == "valid"
+          ' <<< "$tag_json" >/dev/null || {
+            echo "Upstream tag signature or identity verification failed" >&2
             exit 1
-          fi
+          }
 
-          api_source_sha="$(jq -r '.object.sha' <<< "$tag_json")"
-
-          local_source_sha="$(
-            git -C source/noctalia-greeter \
-              rev-parse "${SOURCE_TAG}^{}"
-          )"
-
-          if [[ "$local_source_sha" != "$api_source_sha" ]]; then
-            echo "Checked-out commit does not match verified tag target" >&2
-            exit 1
-          fi
-
-          if ! git -C source/noctalia-greeter \
-            merge-base --is-ancestor \
-            "$SECURITY_FIX" \
-            "$local_source_sha"
-          then
+          if ! git -C "$repo" merge-base --is-ancestor "$SECURITY_FIX" "$source_sha"; then
             echo "Required security fix is not present in candidate" >&2
             exit 1
           fi
 
-          pkgver="${SOURCE_TAG#v}"
-          pkgver="${pkgver//-/_}"
-
-          {
-            echo "SOURCE_TAG=$SOURCE_TAG"
-            echo "TAG_SHA=$tag_sha"
-            echo "SOURCE_SHA=$local_source_sha"
-            echo "PKGVER=$pkgver"
-          } >> "$GITHUB_ENV"
-
+          mkdir -p evidence
           jq '{
             tag_object: .sha,
             tag: .tag,
@@ -179,16 +139,10 @@ jobs:
               reason: .verification.reason,
               verified_at: .verification.verified_at
             }
-          }' <<< "$tag_json" \
-            > evidence/upstream-tag-verification.json
+          }' <<< "$tag_json" > evidence/upstream-tag-verification.json
 
-      - name: Verify selected manifest source
-        env:
-          SOURCE_TAG: ${{ inputs.source_tag }}
-        run: |
-          set -euo pipefail
-          python3 scripts/package-pipeline/verify_validation_source.py \
-            --package noctalia-greeter-t4t3z0r --source "$SOURCE_TAG"
+          printf '%s\n' "$metadata" >> "$GITHUB_ENV"
+          printf 'selected_source=%s\n' "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Create package source
         run: |
@@ -223,15 +177,18 @@ jobs:
             "noctalia-greeter-src.tar.gz" \
             > evidence/source-SHA256SUMS
 
+          python3 scripts/package-pipeline/validate_noctalia_candidate.py snapshot noctalia-greeter-t4t3z0r \
+            build/noctalia-greeter "$SOURCE_SHA"
+
       - name: Build unsigned package
         run: |
           set -euo pipefail
 
-          useradd -m builduser
+          python3 -I scripts/package-pipeline/validate_noctalia_candidate.py prepare
 
           chown -R builduser:builduser \
-            source \
-            build
+            source/noctalia-greeter \
+            build/noctalia-greeter
 
           su builduser -c "
             cd '$GITHUB_WORKSPACE/build/noctalia-greeter'
@@ -242,115 +199,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          mkdir -p candidate evidence/package-root
-
-          pkg="$(
-            find build/noctalia-greeter \
-              -maxdepth 1 \
-              -type f \
-              -name 'noctalia-greeter-t4t3z0r-*.pkg.tar.zst' \
-              -print -quit
-          )"
-
-          test -n "$pkg"
-
-          package_file="$(basename "$pkg")"
-
-          cp "$pkg" candidate/
-
-          pacman -Qip "$pkg" \
-            | tee evidence/package-info.txt
-
-          pacman -Qlp "$pkg" \
-            > evidence/pacman-package-files.txt
-
-          bsdtar -tf "$pkg" \
-            | sed 's#^\\./##' \
-            | tee evidence/package-files.txt
-
-          bsdtar -xOf "$pkg" .PKGINFO \
-            > evidence/PKGINFO
-
-          required_files=(
-            usr/bin/noctalia-greeter
-            usr/bin/noctalia-greeter-compositor
-            usr/bin/noctalia-greeter-session
-            usr/bin/noctalia-greeter-apply-appearance
-            usr/bin/noctalia-greeter-print-greetd-config
-            usr/share/noctalia-greeter/setup_greeter_system.sh
-            usr/share/polkit-1/actions/org.noctalia.greeter.apply-appearance.policy
-            usr/share/licenses/noctalia-greeter-t4t3z0r/LICENSE
-            usr/lib/tmpfiles.d/noctalia-greeter.conf
-          )
-
-          for required in "${required_files[@]}"; do
-            if ! grep -Fxq "$required" evidence/package-files.txt; then
-              echo "Required package file missing: $required" >&2
-              exit 1
-            fi
-          done
-
-          if ! grep -q \
-            '^usr/share/noctalia-greeter/assets/' \
-            evidence/package-files.txt
-          then
-            echo "Required greeter assets tree is missing" >&2
-            exit 1
-          fi
-
-          bsdtar -xf "$pkg" \
-            -C evidence/package-root
-
-          for binary in \
-            usr/bin/noctalia-greeter \
-            usr/bin/noctalia-greeter-compositor \
-            usr/bin/noctalia-greeter-apply-appearance
-          do
-            {
-              echo "=== $binary ==="
-              ldd "evidence/package-root/$binary"
-              echo
-            } >> evidence/ldd.txt
-          done
-
-          if grep -q 'not found' evidence/ldd.txt; then
-            echo "Unresolved runtime linkage detected" >&2
-            cat evidence/ldd.txt
-            exit 1
-          fi
-
-          namcap build/noctalia-greeter/PKGBUILD \
-            > evidence/namcap-PKGBUILD.txt \
-            2>&1 || true
-
-          namcap "$pkg" \
-            > evidence/namcap-package.txt \
-            2>&1 || true
-
-          if grep -Eq ' E: ' \
-            evidence/namcap-PKGBUILD.txt \
-            evidence/namcap-package.txt
-          then
-            echo "Namcap reported package errors" >&2
-            cat evidence/namcap-PKGBUILD.txt >&2
-            cat evidence/namcap-package.txt >&2
-            exit 1
-          fi
-
-          package_sha256="$(
-            sha256sum "$pkg" \
-            | awk '{print $1}'
-          )"
-
-          printf '%s  %s\n' \
-            "$package_sha256" \
-            "$package_file" \
-            > evidence/package-SHA256SUMS
-
-          {
-            echo "PACKAGE_FILE=$package_file"
-            echo "PACKAGE_SHA256=$package_sha256"
-          } >> "$GITHUB_ENV"
+          python3 scripts/package-pipeline/validate_noctalia_candidate.py validate \
+            noctalia-greeter-t4t3z0r build/noctalia-greeter "$PKGVER"
 
       - name: Candidate summary
         run: |
@@ -371,7 +221,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned candidate and evidence
-        uses: actions/upload-artifact@v4
+        id: candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
@@ -380,25 +231,57 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload unsigned build diagnostics
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-diagnostics
+          path: |
+            diagnostics/
+            evidence/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Require exact unsigned candidate artifact identity
+        env:
+          CANDIDATE_ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo '::error::Required unsigned candidate artifact ID is missing or invalid'
+            exit 1
+          fi
+
   approval-ready:
     name: Notify signing approval ready
     needs: validate
-    if: inputs.publish == true
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish == true
     runs-on: ubuntu-latest
+    permissions: {}
 
     steps:
       - name: Send Pushover approval notification
         env:
+          CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
           SOURCE_TAG: ${{ inputs.source_tag }}
         run: |
           set -euo pipefail
 
+          if [[ ! "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo '::error::Required unsigned candidate artifact ID is missing or invalid'
+            exit 1
+          fi
+
           test -n "$PUSHOVER_APP_TOKEN"
           test -n "$PUSHOVER_USER_KEY"
 
-          curl \
+          curl --max-time 15 \
             --fail \
             --silent \
             --show-error \
@@ -419,152 +302,86 @@ jobs:
     name: Sign and publish approved candidate
     needs:
       - validate
-      - approval-ready
-    if: inputs.publish == true
-
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish == true &&
+      needs.validate.outputs.artifact_id != ''
     runs-on: ubuntu-latest
-
+    timeout-minutes: 120
     environment:
       name: arch-repo-publish
-
     permissions:
+      actions: read
       contents: write
-
     concurrency:
       group: arch-repo-publish
       cancel-in-progress: false
       queue: max
-
     container:
-      image: archlinux:latest
-
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
     defaults:
       run:
         shell: bash
-
     steps:
       - name: Install publishing dependencies
-        run: |
-          set -euo pipefail
-
-          pacman -Syu --noconfirm --needed \
-            git \
-            github-cli \
-            gnupg \
-            python \
-            libarchive diffutils
+        id: setup
+        run: pacman -Syu --noconfirm --needed git gnupg python libarchive zstd
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@v6
-
-      - name: Trust checked-out repository
-        run: |
-          set -euo pipefail
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Download exact validated candidate
-        uses: actions/download-artifact@v8
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          name: noctalia-greeter-t4t3z0r-${{ github.run_id }}-${{ github.run_attempt }}-candidate
-          path: validated
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Verify validated candidate
+      - name: Run protected publisher
+        id: publisher
+        uses: ./.github/actions/publish-package
+        with:
+          package: ${{ env.PACKAGE_NAME }}
+          workflow-inputs: ${{ toJSON(inputs) }}
+          selected-source: ${{ needs.validate.outputs.selected_source }}
+          artifact-id: ${{ needs.validate.outputs.artifact_id }}
+          signing-key: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
+          signing-passphrase: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
+          pushover-token: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          pushover-user: ${{ secrets.PUSHOVER_USER_KEY }}
+
+      - name: Report protected publisher setup failure
+        if: >-
+          failure() && !cancelled() && steps.publisher.outcome == 'skipped' &&
+          (steps.setup.outcome == 'failure' || steps.checkout.outcome == 'failure')
+        continue-on-error: true
+        working-directory: /tmp
+        env:
+          FAILED_SETUP_STEP: ${{ steps.checkout.outcome == 'failure' && 'infrastructure checkout' || 'dependency installation' }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
         run: |
-          set -euo pipefail
+          report() {
+            printf '%s\n' "$1"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY" || :
+          }
 
-          checksum_file="validated/evidence/package-SHA256SUMS"
-          test -s "$checksum_file"
-
-          read -r expected_sha package_file < "$checksum_file"
-
-          case "$package_file" in
-            noctalia-greeter-t4t3z0r-*.pkg.tar.zst)
-              ;;
-            *)
-              echo "Unexpected package filename: $package_file" >&2
-              exit 1
-              ;;
-          esac
-
-          pkg="validated/candidate/${package_file}"
-          test -f "$pkg"
-
-          actual_sha="$(
-            sha256sum "$pkg" \
-              | awk '{print $1}'
-          )"
-
-          if [[ "$actual_sha" != "$expected_sha" ]]; then
-            echo "Validated package SHA-256 mismatch" >&2
-            echo "Expected: $expected_sha" >&2
-            echo "Actual:   $actual_sha" >&2
+          message="Publication is unresolved. The result is unavailable because $FAILED_SETUP_STEP failed."
+          report '## Package publication result'
+          report ''
+          report "$message"
+          if ! command -v curl >/dev/null || [[ -z "$PUSHOVER_APP_TOKEN" || -z "$PUSHOVER_USER_KEY" ]]; then
+            report '- Pushover notification unavailable (curl or credentials missing)'
+            exit 0
+          fi
+          if status="$(curl -q --silent --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            --form-string "token=$PUSHOVER_APP_TOKEN" \
+            --form-string "user=$PUSHOVER_USER_KEY" \
+            --form-string 'title=Package publication result' \
+            --form-string "message=$message" \
+            --form-string "url=https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --form-string 'url_title=View publication run' \
+            https://api.pushover.net/1/messages.json)" && [[ "$status" == 200 ]]; then
+            report '- Pushover notification accepted'
+          else
+            report '- Pushover notification failed'
             exit 1
           fi
-
-          mkdir -p package-output
-          cp "$pkg" package-output/
-
-          {
-            echo "PACKAGE_FILE=$package_file"
-            echo "PACKAGE_SHA256=$actual_sha"
-          } >> "$GITHUB_ENV"
-
-      - name: Import repository signing subkey
-        env:
-          ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
-        run: |
-          set -euo pipefail
-
-          test -n "$ARCH_REPO_SIGNING_KEY"
-
-          printf '%s\n' "$ARCH_REPO_SIGNING_KEY" \
-            | gpg --batch --import
-
-          gpg --batch --list-secret-keys "$SIGNING_SUBKEY"
-
-      - name: Sign approved package
-        env:
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-
-          pkg="package-output/${PACKAGE_FILE}"
-
-          printf '%s' "$ARCH_REPO_SIGNING_PASSPHRASE" \
-            | gpg \
-                --batch \
-                --yes \
-                --pinentry-mode loopback \
-                --passphrase-fd 0 \
-                --local-user "${SIGNING_SUBKEY}!" \
-                --output "${pkg}.sig" \
-                --detach-sign \
-                "$pkg"
-
-          gpg --verify "${pkg}.sig" "$pkg"
-
-      - name: Assemble signed repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: bash scripts/package-pipeline/assemble-repository.sh
-
-      - name: Publish rolling Arch repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/package-pipeline/publish-repository.sh
-
-      - name: Publication summary
-        run: |
-          {
-            echo '## Published noctalia-greeter'
-            echo
-            echo "- Upstream tag: \`${{ inputs.source_tag }}\`"
-            echo "- Package: \`${PACKAGE_FILE}\`"
-            echo "- Package SHA-256: \`${PACKAGE_SHA256}\`"
-            echo "- Repository: \`${REPO_NAME}\`"
-            echo '- Human signing approval: **PASSED**'
-            echo '- Package and repository databases signed'
-          } >> "$GITHUB_STEP_SUMMARY"

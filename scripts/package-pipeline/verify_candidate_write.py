@@ -24,12 +24,10 @@ def single(value, label):
     return value[0]
 
 
-def verify(before, write, read, *, pause=time.sleep, record=None):
-    """Retry only when a newly created issue is absent from history."""
+def validate_evidence(before, write):
+    """Validate prewrite and write identities before any read."""
     if not isinstance(before, dict) or not isinstance(write, dict):
         raise ValueError("Invalid candidate review evidence")
-    if not callable(read) or not callable(pause):
-        raise ValueError("Missing read-only verifier operations")
 
     for key in ("package", "candidate"):
         if not isinstance(write.get(key), str) or not write[key]:
@@ -63,33 +61,52 @@ def verify(before, write, read, *, pause=time.sleep, record=None):
     ):
         raise ValueError("Prewrite issue identity mismatch")
 
+
+def check_observation(write, after):
+    """Return the verified record, or None for permitted creation lag."""
+    if any(
+        after.get(key) != write[key]
+        for key in ("package", "candidate")
+    ):
+        raise ValueError("Postwrite candidate identity mismatch")
+
+    if after.get("issue_number") == write["issue_number"]:
+        if after.get("action") != write["decision"]:
+            raise ValueError("Postwrite candidate decision mismatch")
+        return after
+
+    stale_create = (
+        write["action"] == "created"
+        and after.get("action") == "create"
+        and after.get("issue_number") is None
+    )
+
+    if not stale_create:
+        raise ValueError("Postwrite issue identity mismatch")
+
+    return None
+
+
+def verify(before, write, read, *, pause=time.sleep, record=None):
+    """Retry only when a newly created issue is absent from history."""
+    if not callable(read) or not callable(pause):
+        raise ValueError("Missing read-only verifier operations")
+
+    validate_evidence(before, write)
+    number = write["issue_number"]
+
     for attempt in range(1, MAX_READS + 1):
         observed = read()
 
         if record is not None:
             record(observed)
 
-        after = single(observed, "postwrite result")
-
-        if any(
-            after.get(key) != write[key]
-            for key in ("package", "candidate")
-        ):
-            raise ValueError("Postwrite candidate identity mismatch")
-
-        if after.get("issue_number") == number:
-            if after.get("action") != decision:
-                raise ValueError("Postwrite candidate decision mismatch")
-            return after
-
-        stale_create = (
-            action == "created"
-            and after.get("action") == "create"
-            and after.get("issue_number") is None
+        after = check_observation(
+            write, single(observed, "postwrite result"),
         )
 
-        if not stale_create:
-            raise ValueError("Postwrite issue identity mismatch")
+        if after is not None:
+            return after
 
         if attempt == MAX_READS:
             raise RuntimeError(

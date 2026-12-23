@@ -63,6 +63,76 @@ class MetadataTests(unittest.TestCase):
             ):
                 metadata.wezterm_version("a" * 40)
 
+    def test_wezterm_prepare_checks_actual_build_tree(self):
+        import subprocess
+        import tempfile
+
+        recipe = ROOT / "arch/wezterm/PKGBUILD"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / "wezterm"
+            tree.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(tree), *args], text=True,
+                    stderr=subprocess.PIPE,
+                ).strip()
+
+            git("init", "-q")
+            def commit():
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+
+            commit()
+            tag = "20240203-110809-5046fc22"
+            git("-c", "tag.gpgsign=false", "tag", tag)
+            commit()
+            head = git("rev-parse", "HEAD")
+            version = f"20240203.110809.5046fc22.r1.g{head[:9]}"
+
+            def prepare(expected_commit, expected_version):
+                return subprocess.run(
+                    ["bash", "-e", "-c", """
+                    source "$1"
+                    _commit="$2"
+                    pkgver="$3"
+                    git() {
+                        if [[ "$1 $2" == "submodule init" ]]; then
+                            echo PREPARATION_REACHED
+                            exit 42
+                        fi
+                        command git "$@"
+                    }
+                    prepare
+                    """, "_", str(recipe), expected_commit, expected_version],
+                    cwd=root, capture_output=True, text=True, timeout=15,
+                )
+
+            accepted = prepare(head, version)
+            self.assertEqual(accepted.returncode, 42, accepted.stderr)
+            self.assertIn("PREPARATION_REACHED", accepted.stdout)
+            self.assertEqual(accepted.stdout.splitlines(), [
+                "PASS: WezTerm build source version verified",
+                "PREPARATION_REACHED",
+            ])
+
+            for identity, declared in ((head, "1.0"), ("f" * 40, version)):
+                rejected = prepare(identity, declared)
+                self.assertEqual(rejected.returncode, 1)
+                self.assertNotIn("PREPARATION_REACHED", rejected.stdout)
+
+            git("-c", "tag.gpgsign=false", "tag", "-f", tag)
+            rejected = prepare(head, version)
+            self.assertEqual(rejected.returncode, 1)
+            self.assertIn("version mismatch", rejected.stderr)
+            self.assertNotIn("PREPARATION_REACHED", rejected.stdout)
+
+            git("tag", "-d", tag)
+            rejected = prepare(head, version)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertNotIn("PREPARATION_REACHED", rejected.stdout)
+
     def test_archive_urls_match_production_recipes(self):
         self.assertEqual(
             metadata.archive_url("ghostty", "9.9.9"),

@@ -18,9 +18,6 @@ permissions:
 
 env:
   PACKAGE_NAME: wezterm
-  REPO_NAME: t4t3z0r
-  RELEASE_TAG: arch-repo
-  SIGNING_SUBKEY: A2A5AEC28C6D94EF2FB3EC75AC3E97B561D89610
 
 jobs:
   validate:
@@ -28,10 +25,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     container:
-      image: archlinux:latest
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
     defaults:
       run:
         shell: bash
+
+    outputs:
+      selected_source: ${{ steps.source-selection.outputs.selected_source }}
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
 
     steps:
       - name: Install Arch build dependencies
@@ -46,7 +47,9 @@ jobs:
             wayland xcb-util xcb-util-image zlib zstd
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Verify requested infrastructure revision
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.expected_revision != '' }}
@@ -58,10 +61,13 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Load verified WezTerm source selection
+        id: source-selection
         run: |
           set -euo pipefail
-          python3 scripts/package-pipeline/verify_source_contract.py --package wezterm |
-            python3 -c 'import json,sys; d=json.load(sys.stdin); print("PKGVER="+d["pkgver"]); print("PKGREL="+str(d["pkgrel"]))' >> "$GITHUB_ENV"
+          selection="$(python3 scripts/package-pipeline/verify_source_contract.py --package wezterm)"
+            python3 -c 'import json,sys; d=json.load(sys.stdin); print("PKGVER="+d["pkgver"]); print("PKGREL="+str(d["pkgrel"]))' <<< "$selection" >> "$GITHUB_ENV"
+          python3 -c 'import json,sys; print("selected_source="+json.load(sys.stdin)["source_ref"])' \
+            <<< "$selection" >> "$GITHUB_OUTPUT"
 
       - name: Verify pinned recipe
         run: |
@@ -70,51 +76,6 @@ jobs:
           test -n "$PKGVER"
           test -n "$PKGREL"
           python3 scripts/package-pipeline/verify_source_contract.py --package wezterm
-
-      - name: Verify upstream Git-derived package version
-        run: |
-          set -euo pipefail
-
-          commit="$(
-            python3 scripts/package-pipeline/verify_source_contract.py --package wezterm |
-              python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["source_field"] == "_commit"; print(d["source_value"])'
-          )"
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-          test -n "$PKGVER"
-
-          tmp="$(mktemp -d)"
-          trap 'rm -rf -- "$tmp"' EXIT
-
-          mkdir -p "$tmp/wezterm"
-          git -C "$tmp/wezterm" init -q
-          git -C "$tmp/wezterm" remote add origin https://github.com/wezterm/wezterm.git
-
-          git -C "$tmp/wezterm" fetch --quiet \
-            --filter=blob:none \
-            --no-tags \
-            origin \
-            "$commit" \
-            '+refs/tags/20*:refs/tags/20*'
-
-          git -C "$tmp/wezterm" cat-file -e "${commit}^{commit}"
-          git -C "$tmp/wezterm" update-ref HEAD "$commit"
-          test "$(git -C "$tmp/wezterm" rev-parse HEAD)" = "$commit"
-
-          generated="$(
-            cd "$tmp"
-            source "$GITHUB_WORKSPACE/arch/wezterm/PKGBUILD"
-            pkgver
-          )"
-
-          printf 'Manifest pkgver: %s\n' "$PKGVER"
-          printf 'Generated pkgver: %s\n' "$generated"
-
-          if [[ "$generated" != "$PKGVER" ]]; then
-            echo 'FAIL: Upstream Git history does not match declared WezTerm version' >&2
-            exit 1
-          fi
-
-          echo 'PASS: WezTerm upstream Git-derived version verified'
 
       - name: Build both packages as unprivileged user
         run: |
@@ -183,7 +144,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload unsigned candidate and evidence
-        uses: actions/upload-artifact@v4
+        id: candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wezterm-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
@@ -192,21 +154,41 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Require exact unsigned candidate artifact identity
+        env:
+          CANDIDATE_ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo '::error::Required unsigned candidate artifact ID is missing or invalid'
+            exit 1
+          fi
+
   approval-ready:
     name: Notify signing approval ready
     needs: validate
-    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish == true
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Send Pushover approval notification
         env:
+          CANDIDATE_ARTIFACT_ID: ${{ needs.validate.outputs.artifact_id }}
           PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
         run: |
           set -euo pipefail
+
+          if [[ ! "$CANDIDATE_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo '::error::Required unsigned candidate artifact ID is missing or invalid'
+            exit 1
+          fi
           test -n "$PUSHOVER_APP_TOKEN"
           test -n "$PUSHOVER_USER_KEY"
-          curl --fail --silent --show-error \
+          curl --max-time 15 --fail --silent --show-error \
             --form-string "token=$PUSHOVER_APP_TOKEN" \
             --form-string "user=$PUSHOVER_USER_KEY" \
             --form-string 'title=Package approval required' \
@@ -217,129 +199,87 @@ jobs:
 
   publish:
     name: Sign and publish approved WezTerm pair
-    needs: [validate, approval-ready]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    needs: validate
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish == true &&
+      needs.validate.outputs.artifact_id != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     environment:
       name: arch-repo-publish
     permissions:
+      actions: read
       contents: write
     concurrency:
       group: arch-repo-publish
       cancel-in-progress: false
       queue: max
     container:
-      image: archlinux:latest
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
     defaults:
       run:
         shell: bash
-
     steps:
       - name: Install publishing dependencies
-        run: |
-          set -euo pipefail
-          pacman -Syu --noconfirm --needed \
-            git github-cli gnupg python libarchive diffutils zstd
+        id: setup
+        run: pacman -Syu --noconfirm --needed git gnupg python libarchive zstd
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@v6
-
-      - name: Load verified WezTerm source selection
-        run: |
-          set -euo pipefail
-          python3 scripts/package-pipeline/verify_source_contract.py --package wezterm |
-            python3 -c 'import json,sys; d=json.load(sys.stdin); print("PKGVER="+d["pkgver"]); print("PKGREL="+str(d["pkgrel"]))' >> "$GITHUB_ENV"
-
-      - name: Trust checked-out repository
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Download exact validated candidate
-        uses: actions/download-artifact@v8
+        id: checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          name: wezterm-${{ github.run_id }}-${{ github.run_attempt }}-candidate
-          path: validated
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
-      - name: Verify validated candidate
-        run: |
-          set -euo pipefail
-          test -s validated/evidence/package-names.txt
-          test -s validated/evidence/package-SHA256SUMS
-          mapfile -t files < validated/evidence/package-names.txt
-          (( ${#files[@]} == 2 ))
-          [[ "${files[0]}" == "wezterm-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
-          [[ "${files[1]}" == "wezterm-debug-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
-          (cd validated/candidate && sha256sum --check --strict ../evidence/package-SHA256SUMS)
-          bsdtar -xOf "validated/candidate/${files[0]}" .PKGINFO | grep -Fxq 'pkgname = wezterm'
-          bsdtar -xOf "validated/candidate/${files[1]}" .PKGINFO | grep -Fxq 'pkgname = wezterm-debug'
-          bsdtar -xOf "validated/candidate/${files[0]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
-          bsdtar -xOf "validated/candidate/${files[1]}" .PKGINFO | grep -Fxq "pkgver = ${PKGVER}-${PKGREL}"
-          mkdir -p package-output
-          cp -- "validated/candidate/${files[0]}" "validated/candidate/${files[1]}" package-output/
-          {
-            echo "PACKAGE_FILE=${files[0]}"
-            echo "ADDITIONAL_PACKAGE_FILES=${files[1]}"
-          } >> "$GITHUB_ENV"
+      - name: Run protected publisher
+        id: publisher
+        uses: ./.github/actions/publish-package
+        with:
+          package: ${{ env.PACKAGE_NAME }}
+          workflow-inputs: ${{ toJSON(inputs) }}
+          selected-source: ${{ needs.validate.outputs.selected_source }}
+          artifact-id: ${{ needs.validate.outputs.artifact_id }}
+          signing-key: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
+          signing-passphrase: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
+          pushover-token: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          pushover-user: ${{ secrets.PUSHOVER_USER_KEY }}
 
-      - name: Refuse existing version collisions
+      - name: Report protected publisher setup failure
+        if: >-
+          failure() && !cancelled() && steps.publisher.outcome == 'skipped' &&
+          (steps.setup.outcome == 'failure' || steps.checkout.outcome == 'failure')
+        continue-on-error: true
+        working-directory: /tmp
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          FAILED_SETUP_STEP: ${{ steps.checkout.outcome == 'failure' && 'infrastructure checkout' || 'dependency installation' }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
         run: |
-          set -euo pipefail
-          remote_assets="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')"
-          for package in "$PACKAGE_FILE" "$ADDITIONAL_PACKAGE_FILES"; do
-            if grep -Fxq "$package" <<< "$remote_assets"; then
-              echo "Package version already exists in rolling release: $package" >&2
-              exit 1
-            fi
-          done
+          report() {
+            printf '%s\n' "$1"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY" || :
+          }
 
-      - name: Import repository signing subkey
-        env:
-          ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
-        run: |
-          set -euo pipefail
-          test -n "$ARCH_REPO_SIGNING_KEY"
-          printf '%s\n' "$ARCH_REPO_SIGNING_KEY" | gpg --batch --import
-          gpg --batch --list-secret-keys "$SIGNING_SUBKEY"
-
-      - name: Sign both approved packages
-        env:
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: |
-          set -euo pipefail
-          for name in "$PACKAGE_FILE" "$ADDITIONAL_PACKAGE_FILES"; do
-            package="package-output/$name"
-            printf '%s' "$ARCH_REPO_SIGNING_PASSPHRASE" |
-              gpg --batch --yes --pinentry-mode loopback \
-                --passphrase-fd 0 \
-                --local-user "${SIGNING_SUBKEY}!" \
-                --output "${package}.sig" \
-                --detach-sign "$package"
-            gpg --verify "${package}.sig" "$package"
-          done
-
-      - name: Assemble signed repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          ARCH_REPO_SIGNING_PASSPHRASE: ${{ secrets.ARCH_REPO_SIGNING_PASSPHRASE }}
-        run: bash scripts/package-pipeline/assemble-repository.sh
-
-      - name: Publish rolling Arch repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/package-pipeline/publish-repository.sh
-
-      - name: Publication summary
-        run: |
-          {
-            echo '## Published WezTerm package pair'
-            echo
-            echo "- Main package: \`$PACKAGE_FILE\`"
-            echo "- Debug package: \`$ADDITIONAL_PACKAGE_FILES\`"
-            echo "- Repository: \`$REPO_NAME\`"
-            echo '- Human signing approval: **PASSED**'
-            echo '- Packages and repository databases signed'
-          } >> "$GITHUB_STEP_SUMMARY"
+          message="Publication is unresolved. The result is unavailable because $FAILED_SETUP_STEP failed."
+          report '## Package publication result'
+          report ''
+          report "$message"
+          if ! command -v curl >/dev/null || [[ -z "$PUSHOVER_APP_TOKEN" || -z "$PUSHOVER_USER_KEY" ]]; then
+            report '- Pushover notification unavailable (curl or credentials missing)'
+            exit 0
+          fi
+          if status="$(curl -q --silent --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            --form-string "token=$PUSHOVER_APP_TOKEN" \
+            --form-string "user=$PUSHOVER_USER_KEY" \
+            --form-string 'title=Package publication result' \
+            --form-string "message=$message" \
+            --form-string "url=https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --form-string 'url_title=View publication run' \
+            https://api.pushover.net/1/messages.json)" && [[ "$status" == 200 ]]; then
+            report '- Pushover notification accepted'
+          else
+            report '- Pushover notification failed'
+            exit 1
+          fi

@@ -23,9 +23,15 @@ on:
     paths:
       - "scripts/package-pipeline/**"
       - "tests/package-pipeline/**"
+      - ".github/actions/publish-package/**"
+      - ".github/actions/package-operation/**"
       - "arch/packages/**"
       - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
+      - ".github/workflows/review-arch-image.yml"
+      - ".github/dependabot.yml"
+      - ".github/workflows/recover-package-publication.yml"
+      - ".github/workflows/maintain-package-pool.yml"
+      - ".github/workflows/migrate-package-history.yml"
       - ".github/workflows/package-validation-controller.yml"
       - ".github/workflows/review-package-candidate-approval.yml"
       - ".github/workflows/check-package-upstream.yml"
@@ -61,9 +67,15 @@ on:
     paths:
       - "scripts/package-pipeline/**"
       - "tests/package-pipeline/**"
+      - ".github/actions/publish-package/**"
+      - ".github/actions/package-operation/**"
       - "arch/packages/**"
       - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/maintain-package-history.yml"
+      - ".github/workflows/review-arch-image.yml"
+      - ".github/dependabot.yml"
+      - ".github/workflows/recover-package-publication.yml"
+      - ".github/workflows/maintain-package-pool.yml"
+      - ".github/workflows/migrate-package-history.yml"
       - ".github/workflows/package-validation-controller.yml"
       - ".github/workflows/review-package-candidate-approval.yml"
       - ".github/workflows/check-package-upstream.yml"
@@ -105,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
 
     container:
-      image: archlinux:latest
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
 
     steps:
       - name: Verify dispatched revision
@@ -120,10 +132,10 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED_REVISION"
 
       - name: Install test dependencies
-        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd diffutils jq
+        run: pacman -Syu --noconfirm --needed python bash git gnupg libarchive zstd jq docker docker-buildx
 
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -131,7 +143,7 @@ jobs:
       - name: Verify package tooling
         run: |
           set -eu
-          for tool in bash python git gpg bsdtar zstd repo-add repo-remove makepkg diff; do
+          for tool in bash python git gpg gpgconf bsdtar zstd vercmp repo-add makepkg jq curl runuser; do
             command -v "$tool" >/dev/null
             echo "PASS: $tool"
           done
@@ -143,21 +155,17 @@ jobs:
 
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Verify shell syntax
-        run: bash -n scripts/package-pipeline/assemble-repository.sh scripts/package-pipeline/publish-repository.sh
-
-      - name: Validate manifest
-        run: python scripts/package-pipeline/validate_manifest.py
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_assembly.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_manifest.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_noctalia_namcap.py" -v && python -m unittest discover -s tests/package-pipeline -p "test_workflow_parity.py" -v
-
       - name: Validate release policies and candidate decisions
         run: |
           set -euo pipefail
           command -v vercmp
           python scripts/package-pipeline/validate_manifest.py
           python -m unittest discover -s tests/package-pipeline -p 'test_manifest.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_noctalia_namcap.py' -v
+          test -S /var/run/docker.sock
+          GAMESHELL_NATIVE_ISOLATION=1 python -m unittest discover -s tests/package-pipeline -p 'test_validation_archive.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_workflow_parity.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_review_arch_image.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_release_candidates.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_upstream_discovery.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_upstream_checker.py' -v
@@ -194,10 +202,6 @@ jobs:
           python -m unittest discover -s tests/package-pipeline -p 'test_verify_candidate_batch.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_workflow.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_verify_scheduled_snapshot.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_state.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_reader.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_dispatch.py' -v
-          python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_receipt.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_candidate_notification_io.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_scheduled_candidate_notification_workflow.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_source_contract.py' -v
@@ -239,15 +243,57 @@ jobs:
 
           python3 - "$scratch/input" <<'PYTHON'
           import json
+          import os
+          import subprocess
           import re
           import sys
           from pathlib import Path
+
+          sys.path.insert(0, str(Path("scripts/package-pipeline").resolve()))
+          from select_package_validation import changed_paths, read_manifest, select
 
           output = Path(sys.argv[1])
 
           manifest = json.loads(
               Path("arch/packages/manifest.json").read_text()
           )
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          current = os.environ["GITHUB_SHA"]
+          baseline = None
+          if event_name == "push":
+              baseline = event["before"]
+          elif event_name == "pull_request":
+              baseline = event["pull_request"]["base"]["sha"]
+          elif event_name == "workflow_dispatch" and re.fullmatch(
+              r"refs/heads/source-selection/issue-[1-9][0-9]*-[a-z0-9-]+",
+              os.environ["GITHUB_REF"],
+          ):
+              parents = subprocess.check_output(
+                  ["git", "show", "-s", "--format=%P", current], text=True,
+              ).split()
+              if len(parents) == 1:
+                  baseline = parents[0]
+
+          affected = None  # Full native qualification is the default.
+          if (
+              baseline and re.fullmatch(r"[0-9a-f]{40}", baseline)
+              and subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", baseline, current],
+                  capture_output=True,
+              ).returncode == 0
+          ):
+              changed = changed_paths(Path.cwd(), baseline, current)
+              full_parity_inputs = {
+                  ".github/workflows/test-package-pipeline.yml",
+                  "scripts/package-pipeline/fixed_recipe_metadata.py",
+                  "scripts/package-pipeline/fixed_recipe_selection.py",
+                  "scripts/package-pipeline/resolve_candidate.py",
+                  "scripts/package-pipeline/select_package_validation.py",
+              }
+              if not changed & full_parity_inputs:
+                  affected = set(select(read_manifest(Path.cwd(), baseline), manifest, changed))
 
           expected = {}
 
@@ -256,6 +302,8 @@ jobs:
               "moonlight-qt", "yazi", "broot", "thunar", "mousepad",
               "engrampa",
           ):
+              if affected is not None and package not in affected:
+                  continue
               config = manifest["packages"][package]
               source = Path(config["recipe"]).read_text()
 
@@ -293,14 +341,10 @@ jobs:
                           re.MULTILINE,
                       )
                   assert len(digest) == 1, package
-                  expected[package]["algorithm"] = algorithm
                   expected[package]["checksum"] = digest[0]
 
           (output / "expected.json").write_text(
               json.dumps(expected)
-          )
-          (output / "manifest.json").write_text(
-              json.dumps(manifest)
           )
           PYTHON
 
@@ -370,6 +414,9 @@ jobs:
               (root / "expected.json").read_text()
           )
 
+          if not expected:
+              print("No fixed-recipe source inputs changed. Native version policy checks completed.", flush=True)
+
           for package, reference in expected.items():
               version = reference["pkgver"]
 
@@ -414,15 +461,17 @@ jobs:
           PYTHON
           )
 
-      - name: Run real-package integration tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_integration.py" -v
-
-      - name: Run publication safety tests
-        run: python -m unittest discover -s tests/package-pipeline -p "test_publication.py" -v
-
-      - name: Run retention and archival safety tests
+      - name: Run replacement publisher admission, preparation and recovery tests
         run: |
-          python -m unittest discover -s tests/package-pipeline -p "test_retention.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_publication.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_history_maintenance.py" -v
-          python -m unittest discover -s tests/package-pipeline -p "test_publication_archive_gate.py" -v
+          set -eu
+          python -m unittest discover -s tests/package-pipeline -p "test_publication_admission.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_publication_preparation.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_publication_orchestration.py" -v
+          python -B -m unittest discover -s tests/package-pipeline -p "test_publisher_workflow.py" -v
+          python -B -m unittest discover -s tests/package-pipeline -p "test_package_operation_workflow.py" -v
+
+      - name: Run retention, maintenance and migration tests
+        run: |
+          python -m unittest discover -s tests/package-pipeline -p "test_pool_retention.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_pool_maintenance.py" -v
+          python -m unittest discover -s tests/package-pipeline -p "test_package_migration.py" -v

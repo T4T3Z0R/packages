@@ -19,6 +19,7 @@ def issue_history(api, repo=REPOSITORY):
 
     issues = []
     identities = set()
+    numbers = set()
 
     for page in range(1, MAX_PAGES + 1):
         endpoint = (
@@ -56,7 +57,11 @@ def issue_history(api, repo=REPOSITORY):
                     "Overlapping GitHub issue pagination"
                 )
 
+            if number in numbers:
+                raise ValueError("Duplicate GitHub issue number")
+
             identities.add(identity)
+            numbers.add(number)
             issues.append(issue)
 
         if len(batch) < PER_PAGE:
@@ -69,6 +74,12 @@ def evaluate_proposals(api, proposals, repo=REPOSITORY):
     """Classify proposals against one complete issue snapshot."""
     if not isinstance(proposals, list):
         raise ValueError("Invalid proposal collection")
+
+    if repo != REPOSITORY:
+        raise ValueError("Unexpected repository")
+
+    if not proposals:
+        return []
 
     issues = issue_history(api, repo)
     results = []

@@ -8,15 +8,16 @@ import re
 import subprocess
 from pathlib import Path
 
-from select_package_validation import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
+from package_release_contract import SUPPORTED, TEMPLATE_PACKAGES, workflow_file
+from validation_inputs import MANIFEST_PATH, MODEL_PATH, input_paths, manifest_inputs
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
-def git(root, *args):
+def git(root, *args, timeout=None):
     return subprocess.check_output(
         ["git", "-C", str(root), *args],
-        stderr=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=timeout,
     ).decode().strip()
 
 
@@ -31,7 +32,7 @@ def fingerprint(root, revision, package):
 
     manifest = json.loads(git(
         root, "show",
-        f"{revision}:arch/packages/manifest.json"
+        f"{revision}:{MANIFEST_PATH}"
     ))
 
     config = manifest["packages"][package]
@@ -48,34 +49,40 @@ def fingerprint(root, revision, package):
         raise ValueError("Unexpected recipe path")
     git(root, "cat-file", "-e", f"{revision}:{recipe}")
 
-    recipe_tree = git(
-        root, "rev-parse", "--verify",
-        f"{revision}:arch/{package}"
-    )
-
-    workflow_blob = git(
-        root, "rev-parse", "--verify",
-        f"{revision}:.github/workflows/{workflow_file(package)}"
-    )
-
-    # Shared release-control code is part of validation identity.
-    # Resolve it from the historical commit, never the working tree.
-    shared_pipeline_tree = git(
-        root, "rev-parse", "--verify",
-        f"{revision}:scripts/package-pipeline"
-    )
-    if git(root, "cat-file", "-t", shared_pipeline_tree) != "tree":
-        raise ValueError("Shared pipeline path is not a Git tree")
-
-    # Canonical serialization makes object order irrelevant.
-    inputs = {
-        "schema": 2,
-        "package": package,
-        "manifest": config,
-        "recipe_tree": recipe_tree,
-        "workflow_blob": workflow_blob,
-        "shared_pipeline_tree": shared_pipeline_tree,
-    }
+    if git(root, "ls-tree", revision, "--", MODEL_PATH):
+        # Include modes as well as object IDs (e.g. file versus symlink).
+        # Historical schema-3 revisions used the original input inventory.
+        # Read the marker as data; never execute a historical Git blob.
+        model = git(root, "show", f"{revision}:{MODEL_PATH}")
+        paths = input_paths(package, include_isolation=(
+            "ISOLATION_INPUTS_VERSION = 1" in model.splitlines()
+        ))
+        entries = git(root, "ls-tree", revision, "--", *(path.rstrip("/") for path in paths))
+        if len(entries.splitlines()) != len(paths):
+            raise ValueError("Missing unsigned validation input")
+        inputs = {
+            "schema": 3,
+            "package": package,
+            "manifest": manifest_inputs(package, config),
+            "inputs": entries,
+        }
+    else:
+        # Historical evidence retains the exact schema-2 serialization.
+        recipe_tree = git(root, "rev-parse", "--verify", f"{revision}:arch/{package}")
+        workflow_blob = git(
+            root, "rev-parse", "--verify", f"{revision}:.github/workflows/{workflow_file(package)}"
+        )
+        shared_pipeline_tree = git(root, "rev-parse", "--verify", f"{revision}:scripts/package-pipeline")
+        if git(root, "cat-file", "-t", shared_pipeline_tree) != "tree":
+            raise ValueError("Shared pipeline path is not a Git tree")
+        inputs = {
+            "schema": 2,
+            "package": package,
+            "manifest": config,
+            "recipe_tree": recipe_tree,
+            "workflow_blob": workflow_blob,
+            "shared_pipeline_tree": shared_pipeline_tree,
+        }
 
     encoded = json.dumps(
         inputs, sort_keys=True, separators=(",", ":")

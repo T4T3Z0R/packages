@@ -40,7 +40,7 @@ runs:
       run: |
         umask 077
         code=0
-        command=(python3 -B scripts/r07-migration/package_operation_workflow.py run "$OPERATION" "$TMPDIR")
+        command=(python3 -B scripts/package-pipeline/package_operation_workflow.py run "$OPERATION" "$TMPDIR")
         if [[ "$OPERATION" == migrate ]]; then
           timeout --signal=INT --kill-after=30s 110m "${command[@]}" || code=$?
         else
@@ -62,7 +62,7 @@ runs:
         OPERATION_DIRECTORY: ${{ steps.scratch.outputs.directory }}
         OPERATION_STATUS: ${{ steps.execute.outcome }}
       run: |
-        timeout --kill-after=5s 30s python3 -B scripts/r07-migration/package_operation_workflow.py notify "$OPERATION" "$OPERATION_DIRECTORY"
+        timeout --kill-after=5s 30s python3 -B scripts/package-pipeline/package_operation_workflow.py notify "$OPERATION" "$OPERATION_DIRECTORY"
 
     - name: Record operation evidence and summary
       id: report
@@ -76,4 +76,4 @@ runs:
         OPERATION_EXIT: ${{ steps.execute.outputs.exit_status }}
         NOTIFICATION_STATUS: ${{ steps.notification.outcome }}
       run: |
-        python3 -B scripts/r07-migration/package_operation_workflow.py report "$OPERATION" "$OPERATION_DIRECTORY"
+        python3 -B scripts/package-pipeline/package_operation_workflow.py report "$OPERATION" "$OPERATION_DIRECTORY"

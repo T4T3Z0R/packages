@@ -174,8 +174,9 @@ class SelectionCIBehaviorTests(unittest.TestCase):
 
             gh.chmod(0o755)
 
+            script = 'test "$(command -v gh)" = "$MOCK_ROOT/gh" || exit 97\n' + self.script
             result = subprocess.run(
-                ["bash", "-c", self.script],
+                ["/bin/bash", "--noprofile", "--norc", "-c", script],
                 env=env,
                 text=True,
                 capture_output=True,

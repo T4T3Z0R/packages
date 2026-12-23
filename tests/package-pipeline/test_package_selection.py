@@ -70,6 +70,35 @@ class SelectionTests(unittest.TestCase):
             ["ghostty"],
         )
 
+    def test_shared_dependencies_select_only_their_unsigned_consumers(self):
+        m = json.loads((ROOT / "arch/packages/manifest.json").read_text())
+        for filename, expected in (
+            ("mate_source.py", set(selector.SUPPORTED) - selector.TEMPLATE_PACKAGES),
+            ("validate_noctalia_namcap.py", selector.TEMPLATE_PACKAGES),
+            ("validation_inputs.py", set(selector.SUPPORTED)),
+            ("validation_archive.py", selector.TEMPLATE_PACKAGES),
+            ("validate_noctalia_candidate.py", selector.TEMPLATE_PACKAGES),
+            ("validate_gameshell_candidate.py", {"gameshell"}),
+            ("review_arch_image.py", {"gameshell"}),
+        ):
+            with self.subTest(script=filename):
+                self.assertEqual(
+                    set(selector.select(m, m, {f"scripts/package-pipeline/{filename}"})),
+                    expected,
+                )
+
+    def test_controller_push_filter_covers_unsigned_shared_paths(self):
+        workflow = (ROOT / ".github/workflows/package-validation-controller.yml").read_text()
+        trigger = workflow.split("permissions:", 1)[0]
+        from validation_inputs import input_paths
+        for package in selector.SUPPORTED:
+            for path in input_paths(package)[2:]:
+                self.assertIn(path, trigger)
+        self.assertIn("'arch/**'", trigger)
+        self.assertIn("'.github/workflows/publish-*.yml'", trigger)
+        self.assertIn('before = event["before"]', workflow)
+        self.assertIn("needs.verify-merged-selection.outputs.decision != 'review_validation'", workflow)
+
     def test_multiple_packages(self):
         m = manifest()
         self.assertEqual(

@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
-      image: archlinux:latest
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
     defaults:
       run:
         shell: bash
@@ -38,7 +38,7 @@ jobs:
           command -v vercmp
 
       - name: Checkout production source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
@@ -119,7 +119,7 @@ jobs:
       pull-requests: write
 
     container:
-      image: archlinux:latest
+      image: ghcr.io/archlinux/archlinux@sha256:1b2a9bffe7068f1fdfddec3e2db27dbfe760114209cf4821c32c00d3baab1f13
 
     defaults:
       run:
@@ -137,7 +137,7 @@ jobs:
           done
 
       - name: Checkout production source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -303,9 +303,17 @@ jobs:
             <(printf '%s\n' "${paths[@]}" | LC_ALL=C sort) \
             <(git diff --name-only | LC_ALL=C sort)
 
-          # The manifest must still change by precisely one line.
-          test "$(git diff --numstat -- arch/packages/manifest.json)" = \
-            "$(printf '1\t1\tarch/packages/manifest.json')"
+          # Generated selections may also update their reviewed source metadata.
+          manifest_diff="$(git diff --numstat -- arch/packages/manifest.json)"
+          if [[ "$package" == noctalia-greeter-t4t3z0r ]]; then
+            [[ "$manifest_diff" == "$(printf '2\t2\tarch/packages/manifest.json')" ||
+               "$manifest_diff" == "$(printf '3\t3\tarch/packages/manifest.json')" ]]
+          elif [[ "$package" == noctalia-custom ]]; then
+            # Source + sequence, optionally new version and upstream base commit.
+            [[ "$manifest_diff" =~ ^[2-4]$'\t'[1-4]$'\t'arch/packages/manifest\.json$ ]]
+          else
+            test "$manifest_diff" = "$(printf '1\t1\tarch/packages/manifest.json')"
+          fi
 
           test -z "$(git ls-files --others --exclude-standard)"
 
@@ -353,19 +361,21 @@ jobs:
 
           recheck
 
-          # Refuse existing branches. Never overwrite another attempt.
-          test -z "$(
-            git ls-remote --heads origin "refs/heads/$branch"
-          )"
-
+          # The empty lease makes ref creation conditional on absence.
+          # A prior or concurrent attempt requires owner review.
           gh auth setup-git --hostname github.com
 
-          git push origin "HEAD:refs/heads/$branch"
+          if ! pushed="$(git push --porcelain --force-with-lease="refs/heads/$branch:" \
+            origin "HEAD:refs/heads/$branch")" ||
+            [[ "$pushed" != *$'\n*\t'"HEAD:refs/heads/$branch"$'\t'* ]]; then
+            echo 'Selection branch creation did not complete cleanly. Inspect the exact branch and PR before trying again.' >&2
+            exit 1
+          fi
 
           # Final check before creating the actual GitHub PR.
           recheck
 
-          url="$(
+          if ! url="$(
             gh pr create \
               --repo T4T3Z0R/packages \
               --base main \
@@ -373,7 +383,10 @@ jobs:
               --draft \
               --title "$title" \
               --body-file "$scratch/pr-body.md"
-          )"
+          )"; then
+            echo 'Selection PR creation did not complete cleanly. Inspect the exact branch and PR before trying again.' >&2
+            exit 1
+          fi
 
           revision="$(git rev-parse HEAD)"
           pr_number="${url##*/}"
@@ -397,7 +410,7 @@ jobs:
             echo
             echo 'Authorized source-selection files:'
             printf -- '- %s\\n' "${paths[@]}"
-            echo 'Human PR review and merge remain required.'
+            echo 'After review, use Create a merge commit for this source-selection PR.'
             echo 'No unsigned build, signing, or publication was dispatched.'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -538,6 +551,6 @@ jobs:
             echo "Revision: $EXPECTED_REVISION"
             echo
             echo 'Shared pipeline validation only.'
-            echo 'Human PR review and merge remain required.'
+            echo 'After review, use Create a merge commit for this source-selection PR.'
             echo 'No package build, signing, or publication authorized.'
           } >> "$GITHUB_STEP_SUMMARY"

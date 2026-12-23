@@ -38,6 +38,31 @@ def fetch_json(url):
         return json.load(response)
 
 
+def greeter_tag_identity(upstream, tag, fetch=fetch_json):
+    """Resolve the signed annotated tag for an owner-reviewed Greeter proposal."""
+    if (upstream != "noctalia-dev/noctalia-greeter"
+            or not tag.startswith("v") or not STABLE_TAG.fullmatch(tag)):
+        raise ValueError("Invalid Greeter release label")
+    base = f"https://api.github.com/repos/{upstream}/git"
+    ref = fetch(f"{base}/ref/tags/{tag}")
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    if (not isinstance(obj, dict) or obj.get("type") != "tag"
+            or ref.get("ref") != f"refs/tags/{tag}"
+            or not isinstance(obj.get("sha"), str) or not COMMIT_SHA.fullmatch(obj["sha"])):
+        raise ValueError("Greeter release must use an annotated tag")
+    tag_sha = obj["sha"]
+    detail = fetch(f"{base}/tags/{tag_sha}")
+    target = detail.get("object") if isinstance(detail, dict) else None
+    verification = detail.get("verification") if isinstance(detail, dict) else None
+    if (not isinstance(target, dict) or target.get("type") != "commit"
+            or not isinstance(target.get("sha"), str) or not COMMIT_SHA.fullmatch(target["sha"])
+            or detail.get("tag") != tag or detail.get("sha") != tag_sha
+            or not isinstance(verification, dict) or verification.get("verified") is not True
+            or verification.get("reason") != "valid"):
+        raise ValueError("Greeter tag signature or identity verification failed")
+    return {"source_tag_object": tag_sha, "source_commit": target["sha"]}
+
+
 def discover(name, config, fetch=fetch_json):
     upstream = config["upstream"]
     policy = config["release_policy"]
@@ -130,12 +155,16 @@ def discover(name, config, fetch=fetch_json):
 
         if tracking is None:
             repository = fetch(base)
+            if not isinstance(repository, dict):
+                raise ValueError(f"{name}: invalid repository response")
             branch = repository.get("default_branch")
             if not isinstance(branch, str) or not branch:
                 raise ValueError(f"{name}: missing default branch")
             commit = fetch(
                 f"{base}/commits/{quote(branch, safe='')}"
             )
+            if not isinstance(commit, dict):
+                raise ValueError(f"{name}: invalid commit response")
             candidate = commit.get("sha")
             channel = "default-branch"
         else:

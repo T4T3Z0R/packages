@@ -6,6 +6,7 @@ No workflow dispatch, mutation, signing, or publishing.
 
 import json
 import subprocess
+from time import monotonic
 
 from select_package_validation import SUPPORTED, workflow_file
 
@@ -13,24 +14,66 @@ PER_PAGE = 100
 MAX_PAGES = 100
 
 
-def github_api(endpoint):
+def github_api(endpoint, *, timeout=30):
     """Fetch one GitHub REST API response using gh authentication."""
     result = subprocess.run(
         ["gh", "api", "--method", "GET", endpoint],
         check=True,
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
     return json.loads(result.stdout)
 
 
-def fetch_pages(api, endpoint, collection):
+class HistoryBudget:
+    """Bound aggregate read-only API invocations and elapsed time."""
+
+    def __init__(self, transport=github_api, *,
+                 max_requests=200, seconds=300, clock=monotonic):
+        if max_requests <= 0 or seconds <= 0:
+            raise ValueError("Invalid history budget")
+        self.transport = transport
+        self.max_requests = max_requests
+        self.clock = clock
+        self.deadline = clock() + seconds
+        self.requests = 0
+
+    def can_start(self, *, requests, seconds):
+        return (
+            self.max_requests - self.requests >= requests
+            and self.deadline - self.clock() >= seconds
+        )
+
+    def __call__(self, endpoint):
+        return self.invoke(self.transport, endpoint)
+
+    def invoke(self, transport, *args):
+        remaining = self.deadline - self.clock()
+
+        if self.requests >= self.max_requests or remaining <= 0:
+            raise ValueError(
+                "History budget exhausted; manual review required"
+            )
+
+        self.requests += 1
+        result = transport(*args, timeout=min(30, remaining))
+
+        if self.clock() >= self.deadline:
+            raise ValueError(
+                "History deadline exceeded; manual review required"
+            )
+
+        return result
+
+
+def fetch_pages(api, endpoint, collection, *, max_pages=MAX_PAGES):
     """Retrieve a complete GitHub collection, rejecting partial data."""
     items = []
     seen_ids = set()
     expected_count = None
 
-    for page in range(1, MAX_PAGES + 1):
+    for page in range(1, max_pages + 1):
         separator = "&" if "?" in endpoint else "?"
         url = (
             f"{endpoint}{separator}"
@@ -109,21 +152,7 @@ def validation_runs(api, repo, package):
     )
 
 
-def run_evidence(api, repo, run_id):
-    if type(run_id) is not int or run_id <= 0:
-        raise ValueError("Invalid workflow run ID")
-
-    base = f"repos/{repo}/actions/runs/{run_id}"
-
-    jobs = fetch_pages(api, f"{base}/jobs", "jobs")
-    artifacts = fetch_pages(
-        api, f"{base}/artifacts", "artifacts"
-    )
-
-    return jobs, artifacts
-
-
-def run_attempt_evidence(api, repo, run_id, attempt_number):
+def run_attempt_evidence(api, repo, run_id, attempt_number, *, max_pages=MAX_PAGES):
     """Read one exact workflow attempt and its complete job collection."""
     if type(run_id) is not int or run_id <= 0:
         raise ValueError("Invalid workflow run ID")
@@ -146,7 +175,7 @@ def run_attempt_evidence(api, repo, run_id, attempt_number):
     ):
         raise ValueError("Workflow attempt identity mismatch")
 
-    jobs = fetch_pages(api, f"{base}/jobs", "jobs")
+    jobs = fetch_pages(api, f"{base}/jobs", "jobs", max_pages=max_pages)
 
     for job in jobs:
         if job.get("run_id") != run_id:

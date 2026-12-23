@@ -58,6 +58,27 @@ class ReleaseContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             workflow_file("unregistered-package")
 
+    def test_family_membership_matches_workflows_and_retention(self):
+        required = []
+        optional = []
+        for name, spec in CONTRACTS.items():
+            with self.subTest(family=name):
+                self.assertEqual(spec.required[0], name)
+                workflow = (ROOT / ".github/workflows" / spec.workflow).read_text()
+                for identity in spec.required[1:] + spec.optional:
+                    self.assertIn(identity, workflow)
+                if name.startswith("noctalia-"):
+                    recipe = (ROOT / "arch" / name / "PKGBUILD.in").read_text()
+                    self.assertIn(f"arch=('{spec.architecture}')", recipe)
+                else:
+                    self.assertIn(f"-{spec.architecture}.pkg.tar.zst", workflow)
+                required.extend(spec.required)
+                optional.extend(spec.optional)
+        retention = json.loads((ROOT / "arch/packages/retention.json").read_text())
+        self.assertEqual((len(CONTRACTS), len(required), len(optional)), (13, 19, 11))
+        self.assertEqual(len(set(required + optional)), 30)
+        self.assertEqual(set(required + optional), retention["previous_versions"].keys())
+
 
 if __name__ == "__main__":
     unittest.main()
