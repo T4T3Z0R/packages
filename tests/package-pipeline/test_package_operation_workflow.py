@@ -104,9 +104,13 @@ class RegistrationTests(unittest.TestCase):
                       f"        uses: {UPLOAD_ARTIFACT_REF}\n", source)
         self.assertIn("path: ${{ steps.operation.outputs.approval-inventory }}", source)
         workflow = (WORKFLOWS / "test-package-pipeline.yml").read_text()
+        self.assertNotIn("\n  push:\n", workflow)
+        before, pull_request = workflow.split("  pull_request:\n", 1)
+        pull_request = pull_request.split("\npermissions:\n", 1)[0]
         for path in [".github/actions/package-operation/**", ".github/actions/publish-package/**",
                      *(value[0] for value in OPERATIONS.values())]:
-            self.assertEqual(workflow.count(f'- "{path}"'), 2)
+            self.assertEqual(before.count(f'- "{path}"'), 0)
+            self.assertEqual(pull_request.count(f'- "{path}"'), 1)
         self.assertIn("test_package_operation_workflow.py", workflow)
 
     def test_early_failure_reports_unresolved_without_checkout(self):

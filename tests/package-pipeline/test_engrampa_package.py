@@ -642,7 +642,7 @@ class EngrampaTests(unittest.TestCase):
                 "- Publish Engrampa",
             ),
             "test-package-pipeline.yml": (
-                "feature/engrampa-package",
+                "  pull_request:",
                 "publish-engrampa.yml",
                 "arch/engrampa/**",
                 "test_engrampa_package.py",
@@ -651,6 +651,14 @@ class EngrampaTests(unittest.TestCase):
                 "scripts/package-pipeline/mate_source.py",
             ),
         }
+
+        pipeline = (directory / "test-package-pipeline.yml").read_text()
+        self.assertNotIn("\n  push:\n", pipeline)
+        self.assertNotIn("feature/engrampa-package", pipeline)
+        pull_request = pipeline.split("  pull_request:\n", 1)[1]
+        pull_request = pull_request.split("\npermissions:\n", 1)[0]
+        self.assertIn('- "arch/engrampa/**"', pull_request)
+        self.assertIn('- ".github/workflows/publish-engrampa.yml"', pull_request)
 
         for filename, markers in expected.items():
             source = (directory / filename).read_text()

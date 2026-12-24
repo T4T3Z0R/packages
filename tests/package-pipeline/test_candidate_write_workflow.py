@@ -56,7 +56,8 @@ class CandidateWriteWorkflowTests(unittest.TestCase):
             'create-package-candidate-review.yml"'
         )
 
-        self.assertEqual(before.count(marker), 1)
+        self.assertNotIn("\n  push:\n", source)
+        self.assertEqual(before.count(marker), 0)
         self.assertEqual(after.count(marker), 1)
 
     def test_authorization_guard_executes_correctly(self):
