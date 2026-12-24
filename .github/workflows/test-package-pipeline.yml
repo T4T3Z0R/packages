@@ -7,62 +7,6 @@ on:
         description: Exact commit requiring pipeline validation
         required: true
         type: string
-  push:
-    branches:
-      - feature/shared-package-pipeline
-      - feature/shared-noctalia-custom
-      - feature/shared-gameshell
-      - feature/unified-release-lifecycle
-      - fix/fixed-recipe-source-selection
-      - feature/moonlight-qt
-      - feature/yazi-package
-      - feature/broot-package
-      - feature/thunar-package
-      - feature/mousepad-package
-      - feature/engrampa-package
-    paths:
-      - "scripts/package-pipeline/**"
-      - "tests/package-pipeline/**"
-      - ".github/actions/publish-package/**"
-      - ".github/actions/package-operation/**"
-      - "arch/packages/**"
-      - ".github/workflows/test-package-pipeline.yml"
-      - ".github/workflows/review-arch-image.yml"
-      - ".github/dependabot.yml"
-      - ".github/workflows/recover-package-publication.yml"
-      - ".github/workflows/maintain-package-pool.yml"
-      - ".github/workflows/migrate-package-history.yml"
-      - ".github/workflows/package-validation-controller.yml"
-      - ".github/workflows/review-package-candidate-approval.yml"
-      - ".github/workflows/check-package-upstream.yml"
-      - ".github/workflows/create-package-candidate-review.yml"
-      - ".github/workflows/reconcile-package-candidates.yml"
-      - ".github/workflows/publish-noctalia-greeter.yml"
-      - ".github/workflows/publish-noctalia-custom.yml"
-      - ".github/workflows/publish-gameshell.yml"
-      - ".github/workflows/publish-wezterm.yml"
-      - ".github/workflows/publish-moonlight-qt.yml"
-      - ".github/workflows/publish-yazi.yml"
-      - ".github/workflows/publish-broot.yml"
-      - ".github/workflows/publish-thunar.yml"
-      - ".github/workflows/publish-mousepad.yml"
-      - ".github/workflows/publish-engrampa.yml"
-      - ".github/workflows/publish-ghostty.yml"
-      - ".github/workflows/publish-keepassxc.yml"
-      - ".github/workflows/publish-syncthing.yml"
-      - "arch/ghostty/**"
-      - "arch/gameshell/**"
-      - "arch/keepassxc/**"
-      - "arch/noctalia-custom/**"
-      - "arch/noctalia-greeter-t4t3z0r/**"
-      - "arch/syncthing/**"
-      - "arch/wezterm/**"
-      - "arch/moonlight-qt/**"
-      - "arch/yazi/**"
-      - "arch/broot/**"
-      - "arch/thunar/**"
-      - "arch/mousepad/**"
-      - "arch/engrampa/**"
   pull_request:
     paths:
       - "scripts/package-pipeline/**"
@@ -262,9 +206,7 @@ jobs:
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
           current = os.environ["GITHUB_SHA"]
           baseline = None
-          if event_name == "push":
-              baseline = event["before"]
-          elif event_name == "pull_request":
+          if event_name == "pull_request":
               baseline = event["pull_request"]["base"]["sha"]
           elif event_name == "workflow_dispatch" and re.fullmatch(
               r"refs/heads/source-selection/issue-[1-9][0-9]*-[a-z0-9-]+",
