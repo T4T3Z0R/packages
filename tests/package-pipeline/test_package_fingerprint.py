@@ -269,7 +269,10 @@ class FingerprintTests(unittest.TestCase):
             expected.add(name)
         baseline = self.commit("complete fixed recipes")
 
-        workflow = (ROOT / ".github/workflows/test-package-pipeline.yml").read_text().split(
+        workflow_text = (ROOT / ".github/workflows/test-package-pipeline.yml").read_text()
+        self.assertNotIn("\n  push:\n", workflow_text)
+        self.assertNotIn('event_name == "push"', workflow_text)
+        workflow = workflow_text.split(
             "      - name: Verify native fixed-recipe metadata parity", 1
         )[1]
         code = textwrap.dedent(workflow.split("<<'PYTHON'\n", 1)[1].split("          PYTHON\n", 1)[0])
@@ -287,7 +290,8 @@ class FingerprintTests(unittest.TestCase):
 
         self.git("commit", "--allow-empty", "-qm", "unrelated implementation")
         current = self.git("rev-parse", "HEAD")
-        self.assertEqual(planned("push", current, {"before": baseline}, "refs/heads/feature"), set())
+        self.assertEqual(planned("pull_request", current, {"pull_request": {"base": {"sha": baseline}}},
+                                 "refs/pull/1/merge"), set())
         self.assertEqual(planned("workflow_dispatch", current, {}, "refs/heads/feature"), expected)
 
         thunar = self.root / manifest["packages"]["thunar"]["recipe"]
@@ -299,7 +303,8 @@ class FingerprintTests(unittest.TestCase):
                                  "refs/pull/1/merge"), {"thunar"})
         self.assertEqual(planned("workflow_dispatch", changed, {}, "refs/heads/source-selection/issue-1-thunar"),
                          {"thunar"})
-        self.assertEqual(planned("push", changed, {"before": "0" * 40}, "refs/heads/feature"), expected)
+        self.assertEqual(planned("pull_request", changed, {"pull_request": {"base": {"sha": "0" * 40}}},
+                                 "refs/pull/1/merge"), expected)
 
     def test_unapproved_package_rejected(self):
         self.config["status"] = "candidate"
