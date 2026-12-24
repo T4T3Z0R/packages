@@ -65,7 +65,7 @@ jobs:
           clang-tidy --version | grep -E 'version 23[.]'
 
       - name: Checkout package infrastructure
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -88,7 +88,7 @@ jobs:
             >> "$GITHUB_ENV"
 
       - name: Checkout Noctalia source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: T4T3Z0R/noctalia
           ref: ${{ env.SOURCE_SHA }}
@@ -261,7 +261,7 @@ jobs:
       - name: Upload unsigned candidate and evidence
         id: candidate
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: noctalia-custom-${{ github.run_id }}-${{ github.run_attempt }}-candidate
           path: |
@@ -273,7 +273,7 @@ jobs:
       - name: Upload unsigned build diagnostics
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: noctalia-custom-${{ github.run_id }}-${{ github.run_attempt }}-diagnostics
           path: |
@@ -369,7 +369,7 @@ jobs:
 
       - name: Checkout package infrastructure
         id: checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
