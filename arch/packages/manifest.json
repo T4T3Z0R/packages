@@ -30,7 +30,7 @@
     },
     "syncthing": {
       "upstream": "syncthing/syncthing",
-      "source_ref": "v2.1.7",
+      "source_ref": "v2.2.0",
       "release_policy": "stable-tag",
       "license": "MPL-2.0",
       "recipe": "arch/syncthing/PKGBUILD",
