@@ -110,7 +110,7 @@
     },
     "mousepad": {
       "upstream": "https://gitlab.xfce.org/apps/mousepad.git",
-      "source_ref": "mousepad-0.7.0",
+      "source_ref": "mousepad-0.7.1",
       "release_policy": "stable-xfce-git-tag",
       "license": "GPL-2.0-or-later",
       "recipe": "arch/mousepad/PKGBUILD",
