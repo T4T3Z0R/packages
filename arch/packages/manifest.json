@@ -60,9 +60,9 @@
     },
     "noctalia-greeter-t4t3z0r": {
       "upstream": "noctalia-dev/noctalia-greeter",
-      "source_ref": "v1.7.1",
-      "source_tag_object": "985eda0f7df3b1d3457443be1e4168b2d4532352",
-      "source_commit": "2726e75375d95d5458d021f76c330ab14f6a5d03",
+      "source_ref": "v1.7.3",
+      "source_tag_object": "0fb83bc3ff616af4d54e451bca67ad1317b302e7",
+      "source_commit": "559bb9691e0ead9fecc19a7e6bc3dcb176ee10bf",
       "release_policy": "stable-git-tag",
       "license": "MIT",
       "recipe": "arch/noctalia-greeter-t4t3z0r/PKGBUILD.in",
