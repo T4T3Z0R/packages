@@ -1,8 +1,8 @@
 # Maintainer:  Orhun Parmaksız <orhun@archlinux.org>
 
 pkgname=wezterm
-pkgver=20240203.110809.5046fc22.r985.g89e01990a
-_commit=89e01990a5ad0b30e67d84d68b2fc4ad4eb71276
+pkgver=20240203.110809.5046fc22.r1024.g5bd1a6af0
+_commit=5bd1a6af071cb65279e1bd0bd2aa2b455adb0050
 pkgrel=1
 pkgdesc="A GPU-accelerated cross-platform terminal emulator and multiplexer"
 arch=('x86_64')
