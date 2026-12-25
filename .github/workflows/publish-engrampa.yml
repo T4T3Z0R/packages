@@ -78,7 +78,14 @@ jobs:
           test -s arch/engrampa/LICENSES/0BSD.txt
           test -s arch/engrampa/LICENSES/GPL-2.0-or-later.txt
           test -s arch/engrampa/REUSE.toml
-          test -s arch/engrampa/engrampa-fix-window-size.patch
+          patch=arch/engrampa/engrampa-fix-window-size.patch
+          if grep -Fxq '  engrampa-fix-window-size.patch' arch/engrampa/PKGBUILD; then
+            test -s "$patch"
+            test ! -L "$patch"
+          else
+            test ! -e "$patch"
+            test ! -L "$patch"
+          fi
 
       - name: Build as unprivileged user
         run: |
@@ -214,7 +221,7 @@ jobs:
             echo '## Unsigned Engrampa candidate'
             echo
             echo "- Package count: ${#names[@]}"
-            echo '- Pinned upstream BLAKE2b, local patch and package build: **verified by makepkg**'
+            echo '- Pinned upstream BLAKE2b, required source inputs and package build: **verified by makepkg**'
             echo '- Package identities, executables, Caja extension, schemas and desktop integration: **validated**'
             echo '- Parent Git source and submodule checkout: **verified**'
             echo '- Repository-signed: **NO**'

@@ -293,6 +293,9 @@ def render_recipe(
         "Proposed package version is not newer",
     )
 
+    if package == mate_source.PACKAGE:
+        updated = mate_source.transition_recipe(updated, version)
+
     updated = replace_assignment(
         updated, "pkgver", version
     )
@@ -300,5 +303,8 @@ def render_recipe(
     updated = replace_assignment(
         updated, "pkgrel", "1"
     )
+
+    if package == mate_source.PACKAGE:
+        mate_source.verify_recipe_layout(updated)
 
     return updated

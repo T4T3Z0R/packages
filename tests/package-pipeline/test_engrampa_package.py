@@ -31,6 +31,7 @@ import verify_source_contract as contract
 PACKAGE = "engrampa"
 DIRECTORY = ROOT / "arch" / PACKAGE
 RECIPE = DIRECTORY / "PKGBUILD"
+HISTORICAL = Path(__file__).parent / "fixtures/engrampa-1.28.5"
 PUBLISHER = ROOT / ".github/workflows/publish-engrampa.yml"
 MANIFEST = ROOT / "arch/packages/manifest.json"
 
@@ -324,23 +325,26 @@ class EngrampaTests(unittest.TestCase):
             self.source.replace(
                 self.match.group(1), "SKIP", 1
             ),
-            self.source.replace(
-                self.match.group(2), "SKIP", 1
+            *(
+                (self.source.replace(self.match.group(2), "SKIP", 1),)
+                if self.match.group(2) is not None else ()
             ),
             self.source + "\nsource=('unexpected')\n",
             self.source + "\nsha256sums=('SKIP')\n",
             self.source + "\nsource_x86_64=('unexpected')\n",
         ):
             with self.subTest(source=source):
+                self.assertNotEqual(source, self.source)
                 with self.assertRaises(ValueError):
                     mate_source.verify_recipe_layout(source)
 
     def test_patch_integrity(self):
+        source = (HISTORICAL / "PKGBUILD").read_text()
+        match = mate_source.verify_recipe_layout(source)
+
         self.assertEqual(
-            mate_source.verify_patch(
-                self.source, DIRECTORY
-            ),
-            self.match.group(2),
+            mate_source.verify_patch(source, HISTORICAL),
+            match.group(2),
         )
 
         with tempfile.TemporaryDirectory() as temp:
@@ -350,23 +354,23 @@ class EngrampaTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 mate_source.verify_patch(
-                    self.source, path.parent
+                    source, path.parent
                 )
 
             path.unlink()
 
             with self.assertRaises(ValueError):
                 mate_source.verify_patch(
-                    self.source, path.parent
+                    source, path.parent
                 )
 
             path.symlink_to(
-                DIRECTORY / mate_source.PATCH_NAME
+                HISTORICAL / mate_source.PATCH_NAME
             )
 
             with self.assertRaises(ValueError):
                 mate_source.verify_patch(
-                    self.source, path.parent
+                    source, path.parent
                 )
 
     def test_primary_checksum_replacement(self):
@@ -426,7 +430,79 @@ class EngrampaTests(unittest.TestCase):
             flags=re.MULTILINE,
         )
 
+        if (
+            self.match.group(2) is not None
+            and not mate_source.patch_required(proposed["pkgver"])
+        ):
+            expected = expected.replace(
+                "  engrampa-fix-window-size.patch\n", "", 1
+            ).replace(
+                "  " + self.match.group(2) + "\n", "", 1
+            ).replace(
+                mate_source.PATCH_PREPARE_BLOCK, "", 1
+            )
+
         self.assertEqual(rendered, expected)
+
+    def test_upstream_patch_retirement(self):
+        original = (HISTORICAL / "PKGBUILD").read_text()
+        old_match = mate_source.verify_recipe_layout(original)
+
+        self.assertEqual(
+            hashlib.sha256(original.encode()).hexdigest(),
+            SOURCE_SHA256,
+        )
+        self.assertEqual(
+            hashlib.sha256(
+                (HISTORICAL / mate_source.PATCH_NAME).read_bytes()
+            ).hexdigest(),
+            PATCH_SHA256,
+        )
+
+        proposed = {
+            "package": PACKAGE,
+            "candidate": "v1.28.7",
+            "pkgver": "1.28.7",
+            "b2": self.digest,
+        }
+
+        rendered = selection.render_recipe(
+            PACKAGE, BOOTSTRAP, "v1.28.7",
+            original, proposed, compare=compare,
+        )
+
+        match = mate_source.verify_recipe_layout(rendered)
+        self.assertEqual(match.group(1), self.digest)
+        self.assertIsNone(match.group(2))
+        self.assertIsNotNone(old_match.group(2))
+        self.assertNotIn(mate_source.PATCH_NAME, rendered)
+        self.assertIn(
+            "git+https://github.com/mate-desktop/mate-submodules.git",
+            rendered,
+        )
+        self.assertIn("submodule update", rendered)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            recipe = root / BOOTSTRAP["recipe"]
+            recipe.parent.mkdir(parents=True)
+            recipe.write_text(rendered)
+
+            config = dict(BOOTSTRAP, source_ref="v1.28.7")
+            self.assertTrue(
+                contract.verify(PACKAGE, config, root)["verified"]
+            )
+
+        for invalid in (
+            rendered.replace("pkgver=1.28.7", "pkgver=1.28.5"),
+            original.replace("pkgver=1.28.5", "pkgver=1.28.7"),
+            rendered.replace(self.digest, "SKIP", 1),
+            rendered + "\ngit apply ../engrampa-fix-window-size.patch\n",
+        ):
+            with self.subTest(recipe=invalid):
+                self.assertNotEqual(rendered, invalid)
+                with self.assertRaises(ValueError):
+                    mate_source.verify_recipe_layout(invalid)
 
     def test_candidate_metadata_restrictions(self):
         proposed = self.proposed_metadata()

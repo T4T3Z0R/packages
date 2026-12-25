@@ -57,13 +57,31 @@ SOURCE_BLOCK = """source=(
 
 PATCH_NAME = "engrampa-fix-window-size.patch"
 
+# First independently qualified release containing upstream PR #559.
+PATCH_RETIREMENT_VERSION = (1, 28, 7)
+
+PATCHLESS_SOURCE_BLOCK = SOURCE_BLOCK.replace(
+    "  engrampa-fix-window-size.patch\n", ""
+)
+
+PATCH_PREPARE_BLOCK = (
+    "  # Fix window size growing with client-side decorations\n"
+    "  # https://github.com/mate-desktop/engrampa/pull/559\n"
+    "  git apply -3 ../engrampa-fix-window-size.patch\n\n"
+)
+
+
+def patch_required(version):
+    canonical = stable_version("v" + version)
+    return tuple(map(int, canonical.split("."))) < PATCH_RETIREMENT_VERSION
+
 B2 = re.compile(r"[0-9a-f]{128}", re.ASCII)
 
 CHECKSUM_BLOCK = re.compile(
     r"^b2sums=\(\n"
     r"  ([0-9a-f]{128})\n"
     r"  SKIP\n"
-    r"  ([0-9a-f]{128})\n"
+    r"(?:  ([0-9a-f]{128})\n)?"
     r"\)$",
     re.MULTILINE | re.ASCII,
 )
@@ -80,7 +98,30 @@ def verify_recipe_layout(source):
     if len(declarations) != 1:
         raise ValueError("Engrampa: unexpected source declarations")
 
-    if source.count(SOURCE_BLOCK + "\n") != 1:
+    versions = re.findall(
+        r"^pkgver=([0-9]+\.[0-9]+\.[0-9]+)$",
+        source,
+        re.MULTILINE,
+    )
+
+    if len(versions) != 1:
+        raise ValueError("Engrampa: invalid recipe version")
+
+    patched = patch_required(versions[0])
+    expected_source = (
+        SOURCE_BLOCK if patched else PATCHLESS_SOURCE_BLOCK
+    )
+
+    if patched:
+        if (
+            source.count(PATCH_PREPARE_BLOCK) != 1
+            or source.count(PATCH_NAME) != 2
+        ):
+            raise ValueError("Engrampa: invalid patch preparation")
+    elif PATCH_NAME in source:
+        raise ValueError("Engrampa: retired patch still referenced")
+
+    if source.count(expected_source + "\n") != 1:
         raise ValueError("Engrampa: unexpected source layout")
 
     checksum_declarations = re.findall(
@@ -98,7 +139,12 @@ def verify_recipe_layout(source):
     if len(matches) != 1:
         raise ValueError("Engrampa: invalid BLAKE2b checksum layout")
 
-    return matches[0]
+    match = matches[0]
+
+    if (match.group(2) is not None) != patched:
+        raise ValueError("Engrampa: checksum layout/version mismatch")
+
+    return match
 
 
 def replace_primary_checksum(source, checksum):
@@ -112,11 +158,31 @@ def replace_primary_checksum(source, checksum):
     return source[:start] + checksum + source[end:]
 
 
+def transition_recipe(source, candidate_version):
+    """Retire only the known upstreamed window-size patch."""
+    match = verify_recipe_layout(source)
+
+    if match.group(2) is None or patch_required(candidate_version):
+        return source
+
+    source = source[:match.start(2) - 2] + source[match.end(2) + 1:]
+    source = source.replace(SOURCE_BLOCK, PATCHLESS_SOURCE_BLOCK, 1)
+    source = source.replace(PATCH_PREPARE_BLOCK, "", 1)
+
+    return source
+
+
 def verify_patch(source, directory):
     """Verify the local patch against its declared BLAKE2b checksum."""
     import hashlib
 
     match = verify_recipe_layout(source)
+
+    if match.group(2) is None:
+        # Draft selection may retain the historical file temporarily.
+        # The publisher independently requires its removal.
+        return None
+
     patch = directory / PATCH_NAME
 
     if not patch.is_file() or patch.is_symlink():
