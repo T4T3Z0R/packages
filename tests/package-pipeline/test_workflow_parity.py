@@ -241,6 +241,37 @@ class WorkflowParityTests(unittest.TestCase):
                     if (family not in affected or family == "wezterm") and original.get(name, "").rstrip() == "        uses: actions/checkout@v6":
                         step = step.replace("        with:\n          persist-credentials: false\n", "", 1)
                     current[name] = step
+                if family == "engrampa":
+                    transitions = (
+                        (
+                            "Verify pinned Engrampa recipe",
+                            "          test -s arch/engrampa/engrampa-fix-window-size.patch",
+                            "\n".join((
+                                "          patch=arch/engrampa/engrampa-fix-window-size.patch",
+                                "          if grep -Fxq '  engrampa-fix-window-size.patch' arch/engrampa/PKGBUILD; then",
+                                '            test -s "$patch"',
+                                '            test ! -L "$patch"',
+                                "          else",
+                                '            test ! -e "$patch"',
+                                '            test ! -L "$patch"',
+                                "          fi",
+                            )),
+                        ),
+                        (
+                            "Inspect candidate and record checksums",
+                            "Pinned upstream BLAKE2b, local patch and package build",
+                            "Pinned upstream BLAKE2b, required source inputs and package build",
+                        ),
+                    )
+
+                    for name, old, new in transitions:
+                        self.assertEqual(original[name].count(old), 1)
+                        self.assertEqual(
+                            current[name].rstrip(),
+                            original[name].replace(old, new, 1).rstrip(),
+                        )
+                        current[name] = original[name]
+
                 differences = {name for name in original.keys() & current.keys()
                                if original[name].rstrip() != current[name].rstrip()}
                 source = next(name for name in original if name.startswith("Load verified ")

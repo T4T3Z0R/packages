@@ -195,6 +195,7 @@ jobs:
 
           sys.path.insert(0, str(Path("scripts/package-pipeline").resolve()))
           from select_package_validation import changed_paths, read_manifest, select
+          import mate_source
 
           output = Path(sys.argv[1])
 
@@ -265,12 +266,9 @@ jobs:
               if package != "wezterm":
                   if package == "engrampa":
                       algorithm = "b2"
-                      digest = re.findall(
-                          r"^b2sums=\(\n  ([0-9a-f]{128})\n"
-                          r"  SKIP\n  [0-9a-f]{128}\n\)$",
-                          source,
-                          re.MULTILINE,
-                      )
+                      digest = [
+                          mate_source.verify_recipe_layout(source).group(1)
+                      ]
                   else:
                       algorithm = (
                           "sha512" if package == "moonlight-qt"
