@@ -1,5 +1,8 @@
 # Protected package operations
 
+**Production status:** R07 activation is complete. See the [current production operations addendum](package-operations-r07.md) for the activated architecture, retained compatibility infrastructure and outstanding obligations.
+Historical transition instructions below do not authorize a new migration or retirement operation.
+
 The final candidate publishes approved unsigned ZIPs through the shared package publisher. It signs package assets, verifies their delivery, and conditionally advances signed `repo-metadata`. This candidate removes the legacy release writer and its maintenance registration. The pre-bootstrap migration stage has its own [production dependency inventory](package-infrastructure-removal-r04-d.md).
 
 The restoration, pool maintenance and history migration dispatches use the owner-reviewed `arch-repo-publish` environment, main-only eligibility and the same serialized queue as the thirteen replacement publishers. They install native Arch tools, check out the exact workflow revision and verify signatures with the public key from that revision. The shared local action hands the typed dispatch to the respective R03 callable and preserves its exit status. Recovery retains its own verification status with `publication_verified: false`.
