@@ -62,7 +62,7 @@ def candidate_metadata():
 class XfceSourceTests(unittest.TestCase):
     def setUp(self):
         self.config = copy.deepcopy(CONFIG)
-        self.source = (ROOT / CONFIG["recipe"]).read_text()
+        self.source = (Path(__file__).parent / "fixtures" / "thunar-4.20.10.PKGBUILD").read_text()
 
     def test_stable_tags(self):
         for tag, version in (
@@ -310,9 +310,14 @@ class XfceSourceTests(unittest.TestCase):
             )
 
     def test_original_source_contract(self):
-        result = verify_source_contract.verify(
-            "thunar", self.config, ROOT
-        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            recipe = root / CONFIG["recipe"]
+            recipe.parent.mkdir(parents=True)
+            recipe.write_text(self.source)
+            result = verify_source_contract.verify(
+                "thunar", self.config, root
+            )
 
         self.assertTrue(result["verified"])
         self.assertEqual(result["pkgver"], "4.20.10")
@@ -343,6 +348,7 @@ class XfceSourceTests(unittest.TestCase):
 
             for source in variants:
                 with self.subTest(source=source):
+                    self.assertNotEqual(source, self.source)
                     recipe.write_text(source)
 
                     with self.assertRaises(ValueError):
