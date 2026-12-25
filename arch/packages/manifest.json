@@ -119,7 +119,7 @@
     },
     "engrampa": {
       "upstream": "mate-desktop/engrampa",
-      "source_ref": "v1.28.5",
+      "source_ref": "v1.28.7",
       "release_policy": "stable-mate-git-tag",
       "license": "GPL-2.0-or-later",
       "recipe": "arch/engrampa/PKGBUILD",

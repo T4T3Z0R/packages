@@ -1,28 +1,36 @@
 # Engrampa packaging provenance
 
-This package uses the official Arch Linux Engrampa packaging
-recipe and window-sizing patch without modification.
+This package is derived from the official Arch Linux Engrampa
+packaging recipe originally imported at version 1.28.5-3.
 
-- Packaging repository:
+- Original packaging repository:
   https://gitlab.archlinux.org/archlinux/packaging/packages/engrampa
-- Packaging revision:
+- Original packaging revision:
   e442041cc10c4080d78473a9fcdec75872b34688
-- Packaging tag: 1.28.5-3
+- Original packaging tag: 1.28.5-3
 - Packaging licensing: see LICENSE.packaging, LICENSES and REUSE.toml
 - Upstream: https://github.com/mate-desktop/engrampa
-- Upstream source tag: v1.28.5
+- Selected upstream source tag: v1.28.7
 - Upstream license: GPL-2.0-or-later
 - Auxiliary source: https://github.com/mate-desktop/mate-submodules
-- Official patch: engrampa-fix-window-size.patch
 
-The original PKGBUILD attribution, source integrity checksums,
-submodule checkout, patch, build configuration and package
-version are preserved.
+The original PKGBUILD attribution, build configuration and
+submodule checkout procedure are preserved. The package version
+and primary source checksum have been updated for v1.28.7.
 
-The official Arch patch addresses window growth when using
-client-side decorations:
+The original Arch packaging included a window-sizing patch
+addressing growth when using client-side decorations:
 
 https://github.com/mate-desktop/engrampa/pull/559
+
+This fix is incorporated upstream in v1.28.7. The redundant
+local patch and its active packaging annotation are retired.
+
+The original recipe and patch are preserved byte-for-byte in
+tests/package-pipeline/fixtures/engrampa-1.28.5/ for regression
+testing. The historical recipe is attributed to Arch Linux
+contributors under 0BSD; the historical patch is attributed to
+Engrampa contributors under GPL-2.0-or-later.
 
 Repository build, validation, signing and publication are
 managed by the T4T3Z0R shared package pipeline.
