@@ -101,7 +101,7 @@
     },
     "thunar": {
       "upstream": "https://gitlab.xfce.org/xfce/thunar.git",
-      "source_ref": "thunar-4.20.10",
+      "source_ref": "thunar-4.20.11",
       "release_policy": "stable-xfce-git-tag",
       "license": "GPL-2.0-or-later AND LGPL-2.1-only",
       "recipe": "arch/thunar/PKGBUILD",
