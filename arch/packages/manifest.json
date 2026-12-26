@@ -48,15 +48,16 @@
     },
     "noctalia-custom": {
       "upstream": "T4T3Z0R/noctalia",
-      "source_ref": "23080f658aa845feeda54cf72cb842700c8bad8e",
-      "version_base": "5.6.0",
-      "version_base_commit": "a5444b9a2c2bc7c1aed5c59298a268e45de14055",
+      "source_ref": "d9d10e79611aab226e51ee0c5bfb4759413d609e",
+      "version_base": "5.8.0",
+      "version_base_commit": "102ad37c506cfa11607b041bb1f32e9c1cac1b36",
       "release_policy": "reviewed-commit",
       "tracking_ref": "refs/heads/custom",
       "license": "MIT AND Apache-2.0",
       "recipe": "arch/noctalia-custom/PKGBUILD.in",
       "status": "approved",
-      "auto_publish": false
+      "auto_publish": false,
+      "version_sequence": 100000000
     },
     "noctalia-greeter-t4t3z0r": {
       "upstream": "noctalia-dev/noctalia-greeter",
