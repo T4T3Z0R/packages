@@ -23,7 +23,14 @@ class FixedRecipeTests(unittest.TestCase):
 
     def fixture(self, package):
         config = copy.deepcopy(MANIFEST[package])
-        source = (ROOT / config["recipe"]).read_text()
+        if package == "ghostty":
+            config["source_ref"] = "v1.4.0"
+            source = (
+                Path(__file__).with_name("fixtures")
+                / "ghostty-m17/PKGBUILD.unpatched"
+            ).read_text()
+        else:
+            source = (ROOT / config["recipe"]).read_text()
 
         if package == "wezterm":
             candidate = "a" * 40
@@ -147,6 +154,18 @@ class FixedRecipeTests(unittest.TestCase):
         args[3] += "\nsha512sums=('" + "c" * 128 + "')\n"
 
         with self.assertRaises(ValueError):
+            self.render(*args)
+
+    def test_ghostty_backport_transition_requires_review(self):
+        args = list(self.fixture("ghostty"))
+        args[3] = (
+            Path(__file__).with_name("fixtures")
+            / "ghostty-m17/PKGBUILD.patched"
+        ).read_text()
+
+        with self.assertRaisesRegex(
+            ValueError, "backport retirement"
+        ):
             self.render(*args)
 
     def test_invalid_checksum_rejected(self):

@@ -5,7 +5,7 @@ import re
 import xfce_source
 import mate_source
 
-from verify_source_contract import assignment
+from verify_source_contract import assignment, ghostty_backport_active
 from resolve_candidate import compare_versions
 
 FIXED_PACKAGES = frozenset({
@@ -190,6 +190,12 @@ def render_recipe(
         and metadata.get("candidate") == candidate,
         "Source metadata identity mismatch",
     )
+
+    if package == "ghostty" and ghostty_backport_active(source):
+        raise ValueError(
+            "Ghostty backport retirement requires verified upstream "
+            "inclusion and separate review"
+        )
 
     selected = config.get("source_ref")
 
