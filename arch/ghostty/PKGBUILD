@@ -4,7 +4,7 @@
 pkgbase=ghostty
 pkgname=(ghostty ghostty-shell-integration ghostty-terminfo ghostty-nautilus)
 pkgver=1.4.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Fast, native, feature-rich terminal emulator pushing modern features'
 arch=(x86_64 aarch64 i686)
 url="https://github.com/ghostty-org/$pkgbase"
@@ -29,12 +29,15 @@ makedepends=(blueprint-compiler
              zig)
 optdepends=()
 _archive="$pkgname-$pkgver"
-source=("$url/archive/v$pkgver/$_archive.tar.gz")
-sha256sums=('2e2a2516f9bea89a4991ad7c9401b77682eed366387a5b1d7c629472b5d11a43')
+source=("$url/archive/v$pkgver/$_archive.tar.gz" "ghostty-clear-screen.patch")
+sha256sums=('2e2a2516f9bea89a4991ad7c9401b77682eed366387a5b1d7c629472b5d11a43' 'e698770859b82ebc920a77cfce3b5a2f38b6eea5ee2a51dd2a7d9dad257cfdc9')
 
 prepare() {
 	local zigdir="$srcdir/zig-global-cache" f d n
 	cd "$_archive"
+	# Backport upstream b3210e27 to stable v1.4.0.
+	patch --batch --forward --fuzz=0 -p1 --dry-run < "$srcdir/ghostty-clear-screen.patch"
+	patch --batch --forward --fuzz=0 -p1 < "$srcdir/ghostty-clear-screen.patch"
 	ZIG_GLOBAL_CACHE_DIR="$zigdir/" ./nix/build-support/fetch-zig-cache.sh
 	for f in "$zigdir"/p/*.tar.gz; do
 		d="${f%.tar.gz}"
