@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/package-pipeline"))
 
-from candidate_selection_pr_writer import render
+from candidate_selection_pr_writer import render, verify_noctalia_manifest_delta
 from verify_validation_source import next_noctalia_sequence, noctalia_version
 
 MANIFEST = json.loads(
@@ -87,6 +87,61 @@ class SourceSelectionWriterTests(unittest.TestCase):
                 render(ORIGINAL, plan | mutation, compare=lambda old, new: -1)
         with self.assertRaisesRegex(ValueError, "does not increase"):
             render(ORIGINAL, plan, compare=lambda old, new: 0)
+
+
+    def test_noctalia_first_sequence_and_upstream_upgrade_guard(self):
+        original = copy.deepcopy(MANIFEST)
+        config = original["packages"]["noctalia-custom"]
+        config.pop("version_sequence", None)
+        before = json.dumps(original, indent=2) + "\n"
+
+        plan = fixture("noctalia-custom", "e" * 40)
+        higher = str(int(config["version_base"].split(".")[0]) + 1) + ".0.0"
+        plan.update(
+            version_base=higher,
+            version_base_commit="d" * 40,
+            version_sequence=next_noctalia_sequence(config),
+        )
+
+        updated, _ = render(before, plan, compare=lambda a, b: -1)
+        verify_noctalia_manifest_delta(before, updated, plan)
+
+        mutations = (
+            ("noctalia-custom", "auto_publish", True),
+            ("noctalia-custom", "version_sequence", plan["version_sequence"] + 1),
+            ("noctalia-custom", "version_base_commit", "f" * 40),
+            ("noctalia-custom", "source_ref", "a" * 40),
+            ("noctalia-custom", "unexpected_field", True),
+            ("ghostty", "source_ref", "v99.0.0"),
+        )
+
+        for package, field, value in mutations:
+            with self.subTest(package=package, field=field):
+                altered = json.loads(updated)
+                altered["packages"][package][field] = value
+                with self.assertRaises(ValueError):
+                    verify_noctalia_manifest_delta(
+                        before, json.dumps(altered, indent=2) + "\n", plan
+                    )
+
+        with self.assertRaises(ValueError):
+            verify_noctalia_manifest_delta(
+                before, json.dumps(json.loads(updated)), plan
+            )
+
+        # Future selections with an existing sequence must also work.
+        subsequent = dict(plan)
+        subsequent.update(
+            selected=plan["candidate"],
+            candidate="a" * 40,
+            version_sequence=plan["version_sequence"] + 1,
+            pr_marker=plan["pr_marker"].replace("e" * 40, "a" * 40),
+            pr_title=plan["pr_title"].replace("e" * 40, "a" * 40),
+        )
+        next_manifest, _ = render(
+            updated, subsequent, compare=lambda a, b: -1
+        )
+        verify_noctalia_manifest_delta(updated, next_manifest, subsequent)
 
     def test_fixed_recipe_packages_rejected(self):
         for package in ("ghostty", "keepassxc", "syncthing", "wezterm"):
