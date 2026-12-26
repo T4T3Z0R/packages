@@ -78,9 +78,9 @@ class ActivationTests(unittest.TestCase):
         self.assertFalse(state.enabled)
         self.assertIsNone(state.ledger)
 
-        self.assertEqual(
-            json.loads((ROOT / CONFIG).read_text()),
-            DISABLED,
+    def test_repository_configuration_is_valid(self):
+        activation(
+            json.loads((ROOT / CONFIG).read_text())
         )
 
     def test_enabled_requires_ledger_and_cutoff(self):

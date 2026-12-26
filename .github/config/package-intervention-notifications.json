@@ -1,7 +1,10 @@
 {
   "schema_version": 1,
-  "enabled": false,
-  "activation_after": null,
-  "ledger": null,
+  "enabled": true,
+  "activation_after": "2026-12-26T20:23:37Z",
+  "ledger": {
+    "number": 78,
+    "issue_id": 7297345219
+  },
   "historical_attempts": []
 }
