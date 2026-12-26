@@ -15,6 +15,9 @@ on:
       - ".github/actions/package-operation/**"
       - "arch/packages/**"
       - ".github/workflows/test-package-pipeline.yml"
+      - ".github/workflows/notify-source-selection.yml"
+      - ".github/workflows/notify-package-intervention.yml"
+      - ".github/config/package-intervention-notifications.json"
       - ".github/workflows/review-arch-image.yml"
       - ".github/dependabot.yml"
       - ".github/workflows/recover-package-publication.yml"
@@ -127,6 +130,18 @@ jobs:
           python -m unittest discover -s tests/package-pipeline -p 'test_candidate_selection_pr_writer.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_dispatch.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_behavior.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_ci_qualification.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_pr_eligibility.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_owner_delivery.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_notification_io.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_notification_collect.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_notification_controller.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_selection_intervention.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_intervention_plan.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_intervention_admission.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_intervention_delivery.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_intervention_controller.py' -v
+          python -m unittest discover -s tests/package-pipeline -p 'test_package_operational_alerts.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_selection.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_fixed_recipe_metadata.py' -v
           python -m unittest discover -s tests/package-pipeline -p 'test_merged_selection_validation.py' -v

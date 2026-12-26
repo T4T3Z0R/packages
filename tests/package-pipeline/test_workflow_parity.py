@@ -749,6 +749,8 @@ class WorkflowParityTests(unittest.TestCase):
         )
         self.assertEqual(scheduled, [
             "check-package-upstream.yml",
+            "notify-package-intervention.yml",
+            "notify-source-selection.yml",
             "reconcile-package-candidates.yml",
             "review-arch-image.yml",
         ])
