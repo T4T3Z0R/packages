@@ -1,0 +1,93 @@
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+index 8b2db5654517218cdbd8d8b5516f5347cbd16a98..07a77800e2d04564f80f55ac29c9bffb480817c5 100644
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -3728,7 +3728,11 @@ pub fn eraseDisplay(
+             // at a prompt scrolls the screen contents prior to clearing.
+             // Most shells send `ESC [ H ESC [ 2 J` so we can't just check
+             // our current cursor position. See #905
+-            if (self.screens.active_key == .primary) at_prompt: {
++            // Do not scroll on ED2 from a running command.
++            // OSC 133;C marks command output, not prompt input.
++            if (self.screens.active_key == .primary and
++                self.screens.active.cursor.semantic_content != .output)
++            at_prompt: {
+                 // Go from the bottom of the active up and see if we're
+                 // at a prompt.
+                 const active_br = self.screens.active.pages.getBottomRight(
+@@ -17549,3 +17553,37 @@ test "Terminal: eraseDisplay complete at prompt not on last row scrolls" {
+ 
+     try testing.expect(t.screens.active.pages.total_rows > t.screens.active.pages.rows);
+ }
++
++test "Terminal: eraseDisplay complete while a command runs does not scroll" {
++    const alloc = testing.allocator;
++    const io_impl = testing.io;
++    var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 15 });
++    defer t.deinit(alloc);
++
++    // Command output, then `clear` typed at a prompt and run. Everything
++    // below the `clear` line is blank, so the prompt it was typed at is
++    // the last non-blank row.
++    for (0..10) |_| {
++        try t.printString("x");
++        t.carriageReturn();
++        try t.linefeed();
++    }
++    try t.semanticPrompt(.init(.prompt_start));
++    try t.printString("$ ");
++    try t.semanticPrompt(.init(.end_prompt_start_input));
++    try t.printString("clear");
++    t.carriageReturn();
++    try t.linefeed();
++    try t.semanticPrompt(.init(.end_input_start_output));
++
++    // What macOS `clear` sends: erase the scrollback, then the screen.
++    t.eraseDisplay(.scrollback, false);
++    t.setCursorPos(1, 1);
++    t.eraseDisplay(.complete, false);
++
++    // The screen was erased, not scrolled into the scrollback.
++    try testing.expectEqual(t.screens.active.pages.rows, t.screens.active.pages.total_rows);
++    const str = try t.plainString(alloc);
++    defer alloc.free(str);
++    try testing.expectEqualStrings("", str);
++}
+diff --git a/src/termio/Termio.zig b/src/termio/Termio.zig
+index 49bd6e0cdf656796714581879b6263abee84a324..0ec0d3860889250aee3a0976e721f11c68e2d7d6 100644
+--- a/src/termio/Termio.zig
++++ b/src/termio/Termio.zig
+@@ -616,11 +616,11 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
+         // Clear our selection
+         self.terminal.screens.active.clearSelection();
+ 
+-        // Clear our scrollback
+-        if (history) self.terminal.eraseDisplay(.scrollback, false);
+-
+         // If we're not at a prompt, we just delete above the cursor.
+         if (!self.terminal.cursorIsAtPrompt()) {
++            // Clear our scrollback
++            if (history) self.terminal.eraseDisplay(.scrollback, false);
++
+             if (self.terminal.screens.active.cursor.y > 0) {
+                 self.terminal.screens.active.eraseActive(
+                     self.terminal.screens.active.cursor.y - 1,
+@@ -645,12 +645,13 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
+ 
+         // At a prompt, we want to first fully clear the screen, and then after
+         // send a FF (0x0C) to the shell so that it can repaint the screen.
+-        // Mark the current row as a not a prompt so we can properly
+-        // clear the full screen in the next eraseDisplay call.
+-        // TODO: fix this
+-        // self.terminal.markSemanticPrompt(.command);
+-        // assert(!self.terminal.cursorIsAtPrompt());
++        //
++        // Here a complete erase scrolls the screen into the scrollback
++        // rather than erasing it (see Terminal.eraseDisplay), so the
++        // scrollback must be erased after the screen. Erasing it first
++        // would leave the screen behind in the scrollback.
+         self.terminal.eraseDisplay(.complete, false);
++        if (history) self.terminal.eraseDisplay(.scrollback, false);
+     }
+ 
+     // If we reached here it means we're at a prompt, so we send a form-feed.

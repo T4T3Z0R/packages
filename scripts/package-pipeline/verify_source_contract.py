@@ -2,6 +2,7 @@
 """Verify selected upstream source against an existing PKGBUILD."""
 
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -25,6 +26,69 @@ def assignment(source, variable):
             f"Expected exactly one literal {variable} assignment"
         )
     return matches[0]
+
+
+# Temporary M17 Ghostty stable backport.
+# Upstream: b3210e27a30ea69bbf490397411f1104ad8fc892
+# Retirement requires verified upstream inclusion and separate review.
+GHOSTTY_BACKPORT_NAME = "ghostty-clear-screen.patch"
+GHOSTTY_BACKPORT_SHA256 = 'e698770859b82ebc920a77cfce3b5a2f38b6eea5ee2a51dd2a7d9dad257cfdc9'
+GHOSTTY_BACKPORT_RECIPE_SHA256 = 'a89f5ef4d3d5ef4fb8c8536468260126c1ea4f24c5938b4d6e587150b9d6f43f'
+
+
+def ghostty_backport_active(source):
+    """Recognize the temporary backport or an incomplete removal."""
+    if GHOSTTY_BACKPORT_NAME in source:
+        return True
+
+    version = assignment(source, "pkgver")
+    release = assignment(source, "pkgrel")
+
+    return (
+        version == "1.4.0"
+        and re.fullmatch(r"[1-9][0-9]*", release) is not None
+        and int(release) >= 2
+    )
+
+
+def verify_ghostty_backport(source, path, config):
+    """Permit only the exact reviewed M17 recipe and patch bytes."""
+    if (
+        config.get("upstream") != "ghostty-org/ghostty"
+        or config.get("source_ref") != "v1.4.0"
+        or config.get("release_policy") != "stable-git-tag"
+        or config.get("auto_publish") is not False
+        or assignment(source, "pkgver") != "1.4.0"
+        or assignment(source, "pkgrel") != "2"
+    ):
+        raise ValueError("Ghostty: unexpected backport identity")
+
+    if (
+        path.is_symlink()
+        or hashlib.sha256(path.read_bytes()).hexdigest()
+        != GHOSTTY_BACKPORT_RECIPE_SHA256
+    ):
+        raise ValueError("Ghostty: unapproved backport recipe bytes")
+
+    patch_files = {
+        item.name
+        for item in path.parent.iterdir()
+        if item.suffix.lower() in (".patch", ".diff")
+    }
+
+    if patch_files != {GHOSTTY_BACKPORT_NAME}:
+        raise ValueError("Ghostty: unexpected backport patch inventory")
+
+    patch = path.parent / GHOSTTY_BACKPORT_NAME
+
+    if patch.is_symlink() or not patch.is_file():
+        raise ValueError("Ghostty: invalid local backport patch")
+
+    if (
+        hashlib.sha256(patch.read_bytes()).hexdigest()
+        != GHOSTTY_BACKPORT_SHA256
+    ):
+        raise ValueError("Ghostty: backport patch checksum mismatch")
 
 
 def verify(name, config, root=ROOT):
@@ -85,7 +149,16 @@ def verify(name, config, root=ROOT):
 
         mate_source.verify_patch(source, path.parent)
 
-    if name in ("ghostty", "yazi", "broot", "thunar", "mousepad"):
+    if name == "ghostty" and (
+        ghostty_backport_active(source)
+        or any(
+            item.suffix.lower() in (".patch", ".diff")
+            for item in path.parent.iterdir()
+        )
+    ):
+        verify_ghostty_backport(source, path, config)
+
+    elif name in ("ghostty", "yazi", "broot", "thunar", "mousepad"):
         pinned = re.findall(
             r"^sha256sums=\('[0-9a-f]{64}'\)$",
             source, re.MULTILINE

@@ -116,6 +116,34 @@ class FingerprintTests(unittest.TestCase):
             before, fingerprint(self.root, revision, "ghostty")
         )
 
+    def test_ghostty_local_patch_is_bound(self):
+        patch = self.recipe_path.parent / "ghostty-clear-screen.patch"
+
+        before = fingerprint(
+            self.root, self.base, "ghostty"
+        )
+
+        patch.write_text("first patch\n")
+        added = self.commit("add local patch")
+
+        first = fingerprint(self.root, added, "ghostty")
+        self.assertNotEqual(before, first)
+        self.assertEqual(
+            select_revisions(self.root, self.base, added),
+            ["ghostty"],
+        )
+
+        patch.write_text("modified patch\n")
+        changed = self.commit("modify local patch")
+
+        self.assertNotEqual(
+            first, fingerprint(self.root, changed, "ghostty")
+        )
+        self.assertEqual(
+            select_revisions(self.root, added, changed),
+            ["ghostty"],
+        )
+
     def test_workflow_changes_fingerprint(self):
         before = fingerprint(
             self.root, self.base, "ghostty"
@@ -293,6 +321,16 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(planned("pull_request", current, {"pull_request": {"base": {"sha": baseline}}},
                                  "refs/pull/1/merge"), set())
         self.assertEqual(planned("workflow_dispatch", current, {}, "refs/heads/feature"), expected)
+
+        ghostty_metadata = json.loads(
+            (self.root / "expected.json").read_text()
+        )["ghostty"]
+
+        if manifest["packages"]["ghostty"]["source_ref"] == "v1.4.0":
+            self.assertEqual(
+                ghostty_metadata["checksum"],
+                "2e2a2516f9bea89a4991ad7c9401b77682eed366387a5b1d7c629472b5d11a43",
+            )
 
         thunar = self.root / manifest["packages"]["thunar"]["recipe"]
         thunar.write_text(thunar.read_text() + "\n# New committed recipe input\n")

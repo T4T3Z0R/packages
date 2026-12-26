@@ -4,6 +4,7 @@ import sys
 import json
 import re
 import tempfile
+import shutil
 import unittest
 from pathlib import Path
 
@@ -17,6 +18,11 @@ spec.loader.exec_module(contract)
 
 MANIFEST = json.loads(
     (ROOT / "arch/packages/manifest.json").read_text()
+)
+
+
+GHOSTTY_FIXTURES = (
+    Path(__file__).with_name("fixtures") / "ghostty-m17"
 )
 
 
@@ -35,7 +41,13 @@ class SourceContractTests(unittest.TestCase):
         config = copy.deepcopy(MANIFEST["packages"][name])
         recipe = root / config["recipe"]
         recipe.parent.mkdir(parents=True)
-        original = (ROOT / config["recipe"]).read_text()
+        if name == "ghostty":
+            config["source_ref"] = "v1.4.0"
+            original = (
+                GHOSTTY_FIXTURES / "PKGBUILD.unpatched"
+            ).read_text()
+        else:
+            original = (ROOT / config["recipe"]).read_text()
         recipe.write_text(original)
         return root, config, recipe
 
@@ -111,6 +123,166 @@ class SourceContractTests(unittest.TestCase):
             ValueError, "literal pinned SHA-256"
         ):
             contract.verify("ghostty", config, root)
+
+    def backport_fixture(self):
+        root, config, recipe = self.fixture()
+
+        shutil.copyfile(
+            GHOSTTY_FIXTURES / "PKGBUILD.patched", recipe,
+        )
+
+        patch = recipe.parent / "ghostty-clear-screen.patch"
+
+        shutil.copyfile(
+            GHOSTTY_FIXTURES / patch.name, patch,
+        )
+
+        return root, config, recipe, patch
+
+    def test_ghostty_exact_backport_accepted(self):
+        root, config, _, _ = self.backport_fixture()
+        result = contract.verify("ghostty", config, root)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["pkgver"], "1.4.0")
+        self.assertEqual(result["pkgrel"], 2)
+
+    def test_ghostty_backport_mutations_rejected(self):
+        for mutation in (
+            "missing",
+            "modified",
+            "extra",
+            "patch-symlink",
+            "recipe-symlink",
+            "recipe-modified",
+            "archive-substitution",
+            "patch-checksum-substitution",
+            "removed-application",
+            "unpatched-release-2",
+            "wrong-release",
+            "wrong-version",
+            "wrong-policy",
+            "wrong-upstream",
+            "automatic-publication",
+        ):
+            with self.subTest(mutation=mutation):
+                root, config, recipe, patch = (
+                    self.backport_fixture()
+                )
+                original = recipe.read_text()
+
+                if mutation == "missing":
+                    patch.unlink()
+                elif mutation == "modified":
+                    patch.write_bytes(
+                        patch.read_bytes() + b"\n"
+                    )
+                elif mutation == "extra":
+                    (recipe.parent / "unexpected.diff").write_text(
+                        "unexpected"
+                    )
+                elif mutation == "patch-symlink":
+                    target = root / "patch-copy"
+                    target.write_bytes(patch.read_bytes())
+                    patch.unlink()
+                    patch.symlink_to(target)
+                elif mutation == "recipe-symlink":
+                    target = root / "recipe-copy"
+                    target.write_bytes(recipe.read_bytes())
+                    recipe.unlink()
+                    recipe.symlink_to(target)
+                elif mutation == "recipe-modified":
+                    recipe.write_text(original + "# changed\n")
+                elif mutation == "archive-substitution":
+                    recipe.write_text(
+                        original.replace(
+                            "$url/archive/",
+                            "https://example.invalid/archive/",
+                            1,
+                        )
+                    )
+                elif mutation == "patch-checksum-substitution":
+                    recipe.write_text(
+                        original.replace(
+                            contract.GHOSTTY_BACKPORT_SHA256,
+                            "a" * 64,
+                            1,
+                        )
+                    )
+                elif mutation == "removed-application":
+                    recipe.write_text(
+                        "\n".join(
+                            line for line in original.split("\n")
+                            if not line.lstrip().startswith(
+                                "patch --batch"
+                            )
+                        )
+                    )
+                elif mutation == "unpatched-release-2":
+                    historical = (
+                        GHOSTTY_FIXTURES / "PKGBUILD.unpatched"
+                    ).read_text()
+                    recipe.write_text(
+                        historical.replace(
+                            "pkgrel=1\n", "pkgrel=2\n", 1,
+                        )
+                    )
+                    patch.unlink()
+                elif mutation == "wrong-release":
+                    recipe.write_text(
+                        original.replace(
+                            "pkgrel=2\n", "pkgrel=3\n", 1,
+                        )
+                    )
+                elif mutation == "wrong-version":
+                    config["source_ref"] = "v1.4.1"
+                    recipe.write_text(
+                        original.replace(
+                            "pkgver=1.4.0\n",
+                            "pkgver=1.4.1\n", 1,
+                        )
+                    )
+                elif mutation == "wrong-policy":
+                    config["release_policy"] = "stable-tag"
+                elif mutation == "wrong-upstream":
+                    config["upstream"] = "example/ghostty"
+                elif mutation == "automatic-publication":
+                    config["auto_publish"] = True
+                else:
+                    self.fail("Missing mutation")
+
+                with self.assertRaises(ValueError):
+                    contract.verify("ghostty", config, root)
+
+    def test_ghostty_orphan_patch_rejected(self):
+        root, config, recipe = self.fixture()
+
+        shutil.copyfile(
+            GHOSTTY_FIXTURES / "ghostty-clear-screen.patch",
+            recipe.parent / "ghostty-clear-screen.patch",
+        )
+
+        with self.assertRaises(ValueError):
+            contract.verify("ghostty", config, root)
+
+    def test_ghostty_live_backport_matches_fixture(self):
+        config = MANIFEST["packages"]["ghostty"]
+        recipe = ROOT / config["recipe"]
+        source = recipe.read_text()
+
+        if contract.ghostty_backport_active(source):
+            self.assertEqual(
+                recipe.read_bytes(),
+                (GHOSTTY_FIXTURES / "PKGBUILD.patched").read_bytes(),
+            )
+            patch = recipe.parent / "ghostty-clear-screen.patch"
+            self.assertEqual(
+                patch.read_bytes(),
+                (GHOSTTY_FIXTURES / patch.name).read_bytes(),
+            )
+
+        self.assertTrue(
+            contract.verify("ghostty", config)["verified"]
+        )
 
     def test_ghostty_workflow_uses_contract_not_fixed_digest(self):
         source = (
@@ -243,22 +415,21 @@ class SourceContractTests(unittest.TestCase):
         result = contract.verify("ghostty", config)
         self.assertTrue(result["verified"])
         self.assertEqual(result["source_field"], "pkgver")
-        self.assertEqual(result["source_value"], "1.4.0")
+        self.assertEqual(
+            result["source_value"],
+            config["source_ref"].removeprefix("v"),
+        )
 
     def test_release_based_stable_tag_remains_supported(self):
-        config = copy.deepcopy(
-            MANIFEST["packages"]["ghostty"]
-        )
+        root, config, _ = self.fixture()
         config["release_policy"] = "stable-tag"
-        result = contract.verify("ghostty", config)
+        result = contract.verify("ghostty", config, root)
         self.assertTrue(result["verified"])
 
     def test_pinned_tag_remains_supported(self):
-        config = copy.deepcopy(
-            MANIFEST["packages"]["ghostty"]
-        )
+        root, config, _ = self.fixture()
         config["release_policy"] = "pinned-tag"
-        result = contract.verify("ghostty", config)
+        result = contract.verify("ghostty", config, root)
         self.assertTrue(result["verified"])
 
     def test_unknown_policy_still_rejected(self):

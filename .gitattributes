@@ -1,0 +1,3 @@
+# Preserve exact unified-diff context whitespace for the M17 backport.
+arch/ghostty/ghostty-clear-screen.patch whitespace=-blank-at-eol
+tests/package-pipeline/fixtures/ghostty-m17/ghostty-clear-screen.patch whitespace=-blank-at-eol

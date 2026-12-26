@@ -165,9 +165,18 @@ class SourceSelectionWriterTests(unittest.TestCase):
                 plan["status"] = "fixed_pr_ready"
 
                 config = MANIFEST["packages"][package]
-                original = (
-                    ROOT / config["recipe"]
-                ).read_text()
+                if (
+                    package == "ghostty"
+                    and config["source_ref"] == "v1.4.0"
+                ):
+                    original = (
+                        Path(__file__).with_name("fixtures")
+                        / "ghostty-m17/PKGBUILD.unpatched"
+                    ).read_text()
+                else:
+                    original = (
+                        ROOT / config["recipe"]
+                    ).read_text()
 
                 metadata = {
                     "package": package,
@@ -212,6 +221,38 @@ class SourceSelectionWriterTests(unittest.TestCase):
                 self.assertIn(
                     "No signing or publication", body
                 )
+
+    def test_ghostty_backport_writer_blocks_transition(self):
+        manifest = copy.deepcopy(MANIFEST)
+        manifest["packages"]["ghostty"]["source_ref"] = "v1.4.0"
+
+        candidate = "v9.9.9"
+        plan = fixture("ghostty", candidate)
+        plan["selected"] = "v1.4.0"
+        plan["status"] = "fixed_pr_ready"
+
+        recipe = (
+            Path(__file__).with_name("fixtures")
+            / "ghostty-m17/PKGBUILD.patched"
+        ).read_text()
+
+        metadata = {
+            "package": "ghostty",
+            "candidate": candidate,
+            "pkgver": "9.9.9",
+            "sha256": "a" * 64,
+        }
+
+        with self.assertRaisesRegex(
+            ValueError, "backport retirement"
+        ):
+            render(
+                json.dumps(manifest, indent=2) + "\n",
+                plan,
+                recipe_source=recipe,
+                metadata=metadata,
+                compare=lambda old, new: -1,
+            )
 
     def test_fixed_selection_requires_metadata(self):
         plan = fixture("wezterm", "d" * 40)
