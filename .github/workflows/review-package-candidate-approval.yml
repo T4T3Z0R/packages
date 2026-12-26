@@ -309,8 +309,22 @@ jobs:
             [[ "$manifest_diff" == "$(printf '2\t2\tarch/packages/manifest.json')" ||
                "$manifest_diff" == "$(printf '3\t3\tarch/packages/manifest.json')" ]]
           elif [[ "$package" == noctalia-custom ]]; then
-            # Source + sequence, optionally new version and upstream base commit.
-            [[ "$manifest_diff" =~ ^[2-4]$'\t'[1-4]$'\t'arch/packages/manifest\.json$ ]]
+            # Verify exact authorized values, including initial sequence insertion.
+            python3 - "$scratch/main-manifest.json" arch/packages/manifest.json "$scratch/initial-plan.json" <<'VERIFY_NOCTALIA'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/package-pipeline")
+          from candidate_selection_pr_writer import verify_noctalia_manifest_delta
+
+          verify_noctalia_manifest_delta(
+              Path(sys.argv[1]).read_text(),
+              Path(sys.argv[2]).read_text(),
+              json.loads(Path(sys.argv[3]).read_text()),
+          )
+          print("PASS: Exact authorized Noctalia manifest transformation")
+          VERIFY_NOCTALIA
           else
             test "$manifest_diff" = "$(printf '1\t1\tarch/packages/manifest.json')"
           fi

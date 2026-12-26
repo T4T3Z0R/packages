@@ -28,6 +28,37 @@ def require(condition, message):
         raise ValueError(message)
 
 
+
+def verify_noctalia_manifest_delta(before, after, decision):
+    """Require the exact authorized Noctalia selection transformation."""
+    require(decision.get("package") == NOCTALIA,
+            "Unexpected selection package")
+    require(decision.get("status") == "template_pr_ready",
+            "Unexpected selection status")
+
+    original = json.loads(before)
+    expected = copy.deepcopy(original)
+    previous = original["packages"][NOCTALIA]
+    proposed = expected["packages"][NOCTALIA]
+
+    require(before == json.dumps(original, indent=2) + "\n",
+            "Unexpected original manifest formatting")
+    require(previous["source_ref"] == decision.get("selected"),
+            "Selected Noctalia source changed")
+    require(previous["source_ref"] != decision.get("candidate"),
+            "Noctalia candidate already selected")
+
+    proposed["source_ref"] = decision.get("candidate")
+    for field in ("version_base", "version_base_commit", "version_sequence"):
+        proposed[field] = decision.get(field)
+
+    selection(expected, NOCTALIA, proposed["source_ref"])
+    validate_noctalia_transition(previous, proposed)
+
+    require(after == json.dumps(expected, indent=2) + "\n",
+            "Unexpected Noctalia manifest transformation")
+
+
 def render(
     manifest_text, decision, *,
     recipe_source=None, metadata=None,
