@@ -1,0 +1,130 @@
+name: Notify package intervention owner action
+
+on:
+  schedule:
+    - cron: "10,40 * * * *"
+  workflow_dispatch:
+    inputs:
+      expected_revision:
+        description: Exact trusted main revision
+        required: true
+        type: string
+      deliver:
+        description: Permit delivery when activation is enabled
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  reconcile:
+    name: Reconcile package owner interventions
+
+    if: >-
+      github.repository == 'T4T3Z0R/packages' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      (
+        github.event_name == 'schedule' ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          github.actor == 'T4T3Z0R' &&
+          github.triggering_actor == 'T4T3Z0R'
+        )
+      )
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    environment: packages-notifications
+
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+
+    concurrency:
+      group: package-intervention-owner-notifications
+      cancel-in-progress: false
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout trusted production history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify trusted notification revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          for tool in python3 git gh curl; do
+            command -v "$tool" >/dev/null
+          done
+
+          test "$GITHUB_REPOSITORY" = T4T3Z0R/packages
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+          test "$(gh api repos/T4T3Z0R/packages/git/ref/heads/main --jq .object.sha)" = "$GITHUB_SHA"
+
+      - name: Verify notification activation
+        id: activation
+        run: |
+          set -euo pipefail
+
+          enabled="$(python3 scripts/package-pipeline/package_intervention_controller.py --check-config)"
+
+          case "$enabled" in
+            true|false) ;;
+            *) exit 1 ;;
+          esac
+
+          printf 'enabled=%s\n' "$enabled" >> "$GITHUB_OUTPUT"
+
+          if [[ "$enabled" = false ]]; then
+            echo 'Intervention notification delivery is disabled.'
+          fi
+
+      - name: Reconcile package interventions
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          steps.activation.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSHOVER_APP_TOKEN: ${{ steps.activation.outputs.enabled == 'true' && (github.event_name == 'schedule' || inputs.deliver) && secrets.PUSHOVER_APP_TOKEN || '' }}
+          PUSHOVER_USER_KEY: ${{ steps.activation.outputs.enabled == 'true' && (github.event_name == 'schedule' || inputs.deliver) && secrets.PUSHOVER_USER_KEY || '' }}
+          GH_PROMPT_DISABLED: "1"
+          GIT_TERMINAL_PROMPT: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+
+          python3 scripts/package-pipeline/package_intervention_controller.py \
+            --output "$RUNNER_TEMP/package-intervention-result.json"
+
+      - name: Preserve intervention reconciliation evidence
+        if: >-
+          always() &&
+          (
+            github.event_name == 'workflow_dispatch' ||
+            steps.activation.outputs.enabled == 'true'
+          )
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-interventions-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/package-intervention-result.json
+          if-no-files-found: warn
+          retention-days: 14
