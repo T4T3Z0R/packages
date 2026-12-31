@@ -4,7 +4,7 @@
 # Contributor: Daniel M. Capella <polyzen@archlinux.org>
 
 pkgname=broot
-pkgver=1.63.0
+pkgver=1.64.0
 pkgrel=1
 pkgdesc='Fuzzy Search + tree + cd'
 arch=('x86_64')
@@ -13,7 +13,7 @@ license=('MIT')
 depends=('glibc' 'libgcc' 'zlib' 'libgit2' 'libxcb')
 makedepends=('rust')
 source=("https://github.com/Canop/broot/archive/v$pkgver/$pkgname-v$pkgver.tar.gz")
-sha256sums=('e3543b9946ec281a30168ff8e5781775b9d5a7be38741ea56bd5edf2a7f2480a')
+sha256sums=('bbe18883071cdef0e227768e89ff1c797450cd97449e02b007aab322ad3d9f44')
 
 prepare() {
   cd $pkgname-$pkgver
